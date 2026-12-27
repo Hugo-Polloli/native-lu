@@ -9,7 +9,7 @@ Host telemetry provenance: `benches/bench_env_v10.json` (`2026-12-27T12:43:51`, 
 - Host CPU: AMD Ryzen 7 9800X3D (8 cores / 16 threads, Zen 5 with native 512-bit AVX-512F, 96 MiB 3D V-Cache L3), 64 GB DDR5 RAM, native Windows 11.
 - GPU Baseline Hardware: NVIDIA GeForce RTX 3070 (8 GB VRAM) for `cuDSS` general unsymmetric (`"G"`).
 - Intel MKL AMD AVX2 Dispatch: On AMD Ryzen 7 9800X3D, Intel oneMKL dispatches 256-bit AVX2 BLAS-3 DGEMM kernels (architectural ceiling 665.6 GFLOP/s 8T / 83.2 GFLOP/s 1T at 5.2 GHz) instead of Zen 5 512-bit AVX-512 (architectural ceiling 1,331.2 GFLOP/s 8T / 166.4 GFLOP/s 1T). Every MKL PARDISO 8T comparison below compares `native-lu` executing native Zen 5 AVX-512 against MKL PARDISO executing AVX2 kernels on the same physical CPU.
-- Per-Solver Timeouts and Refinement Settings: On AMD, `native-lu` and MKL PARDISO 8T run with a 60 s per-matrix timeout, while KLU, UMFPACK, `faer`, and SciPy/SuperLU run with a 30 s timeout; on Intel Xeon 8581C, both `native-lu` and MKL run with a 45 s timeout (`10` timed refactor iterations for `native-lu` vs `3` for MKL). MKL PARDISO uses `iparm[7] = 2` (2-step iterative refinement cap) whereas `native-lu` defaults to up to 5 classical IR iterations plus GMRES-IR fallback. Structurally singular matrices are rejected via exact bipartite matching, while numerically singular detection is tolerance-based (matching standard direct solvers such as SuperLU/SciPy).
+- Per-Solver Timeouts and Refinement Settings: On AMD 116-matrix, `native-lu` and MKL PARDISO 8T run with a 60 s per-matrix timeout, while KLU, UMFPACK, `faer`, and SciPy/SuperLU run with a 30 s timeout; on the AMD 48-matrix held-out corpus and on both Intel Xeon 8581C corpora (116-matrix and 48-matrix held-out), all solvers run with an equal 60 s timeout and equal 3 timed refactor iterations. MKL PARDISO uses `iparm[7] = 2` (2-step iterative refinement cap) whereas `native-lu` defaults to up to 5 classical IR iterations plus GMRES-IR fallback. Structurally singular matrices are rejected via exact bipartite matching, while numerically singular detection is tolerance-based (matching standard direct solvers such as SuperLU/SciPy).
 - Measured MKL runtime (`benches/mkl_dgemm_amd_cap.json`): `mkl_rt.3.dll` (Intel(R) oneAPI Math Kernel Library Version 2026.3-Product Build 20261215 for Intel(R) 64 architecture applications).
 
 | Kernel | Threads | Shape (M x N x K) | Median (ms) | Best (ms) | Median (GFLOP/s) | Best (GFLOP/s) |
@@ -32,12 +32,12 @@ Host telemetry provenance: `benches/bench_env_v10.json` (`2026-12-27T12:43:51`, 
 | native-lu FP64 (Zen 5 AVX-512) | 8 | 2048x2048x2048 | 18.510 | 18.510 | 927.90 | 927.90 |
 | native-lu FP32 (Zen 5 AVX-512) | 1 | 2048x2048x2048 | 58.610 | 58.610 | 293.10 | 293.10 |
 | native-lu FP32 (Zen 5 AVX-512) | 8 | 2048x2048x2048 | 7.800 | 7.800 | 2202.50 | 2202.50 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 1024x1024x256 | 4.828 | 4.754 | 111.19 | 112.94 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 2048x2048x512 | 38.703 | 38.567 | 110.97 | 111.36 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 2048x2048x2048 | 155.859 | 155.073 | 110.23 | 110.79 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 1024x1024x256 | 0.804 | 0.689 | 667.64 | 778.68 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 2048x2048x512 | 5.334 | 5.143 | 805.17 | 835.13 |
-| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 2048x2048x2048 | 21.819 | 21.378 | 787.38 | 803.64 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 1024x1024x256 | 5.170 | 4.841 | 103.85 | 110.90 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 2048x2048x512 | 42.794 | 39.295 | 100.36 | 109.30 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 1 | 2048x2048x2048 | 172.796 | 165.687 | 99.42 | 103.69 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 1024x1024x256 | 1.721 | 1.698 | 311.92 | 316.15 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 2048x2048x512 | 6.416 | 5.909 | 669.38 | 726.83 |
+| MKL `cblas_dgemm` (Intel Xeon 8581C AVX-512) | 8 | 2048x2048x2048 | 26.658 | 26.278 | 644.45 | 653.78 |
 
 ## 1. Overall Reliability, Accuracy, and 5-Phase Geometric Means
 
@@ -97,15 +97,20 @@ Speedup = `baseline_ms / native_lu_8t_ms` (`> 1.00x` means default FP64 `native_
 
 On the 24 common PASS circuits vs KLU 1T (`benches/results_116_v10.csv`), `native_lu_8t` achieves **1.05x Total / 1.46x Solve / 3.33x Factor / 6.01x Refactor** (`0.37x` Analyze).
 
-## 4. Unthrottled Intel Xeon Platinum 8581C Verification (MKL AVX-512, Pre-Optimization Baseline `bfa2dae`)
+## 4. Unthrottled Intel Xeon Platinum 8581C Verification (MKL AVX-512, Core 116 + Held-Out 48)
 
-To separate algorithmic behavior from Intel MKL's AVX2 dispatch on AMD, the identical 116-matrix corpus and `smoke_20` subset were benchmarked on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, Ubuntu 24.04 LTS, `rustc 1.101.0`, Intel oneMKL 2026.3 with `MKL_VERBOSE=1` confirming unthrottled Intel AVX-512 FP64 dispatch at 787.4-805.2 GFLOP/s median / 835.1 GFLOP/s peak 8T DGEMM; 45 s per-matrix timeout, 10 timed refactor iterations for `native-lu` vs 3 for MKL). These Intel Xeon numbers reflect the pre-optimization `bfa2dae` baseline (re-verification on Intel Xeon with the parallel solve, BTF-first, post-Ruiz, and ordering improvements is pending). Raw artifacts live in `benches/intel_xeon_8581c/`.
+To separate algorithmic behavior from Intel MKL's AVX2 dispatch on AMD, both the 116-matrix core corpus and the 48-matrix strictly-disjoint unseen held-out corpus were benchmarked on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, Ubuntu 24.04 LTS, `rustc 1.101.0`, Intel oneMKL 2026.3 with `MKL_VERBOSE=1` confirming unthrottled Intel AVX-512 FP64 dispatch at 644.5-669.4 GFLOP/s median / 726.8 GFLOP/s peak 8T DGEMM). All 5 solvers (`native_lu_1t`, `native_lu_8t`, `native_lu_8t_fp32`, `mkl_pardiso_8t` `iparm[23]=0`, and `mkl_pardiso_8t_ip24_10` `iparm[23]=10`) ran under identical rules: equal 60 s per-matrix timeout, 1 warmup, equal timed repeats, and equal 3 timed refactor iterations. Raw artifacts live in `benches/intel_xeon_8581c/`.
 
-| Subset | `native_lu_8t` GOLD | `mkl_pardiso_8t` PASS (GOLD) | Common PASS | Analyze | Factor | Refactor | Solve | Total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| All 116 matrices | 112/116 | 104/116 (102) | 102 | 1.15x | 1.17x | 1.21x | 0.80x | 1.12x |
-| Large/Hard (`n=51`) | 50/51 | 44/51 | 44 | 0.93x | 1.12x | 1.11x | 0.60x | 0.92x |
-| `smoke_20` | 20/20 | 20/20 (20) | 20 | 1.40x | 1.10x | 1.38x | 0.92x | 1.28x |
+| Corpus & Comparison (`native_lu_8t` vs Baseline) | `native-lu` GOLD | Baseline PASS (GOLD) | Common PASS | Analyze | Factor | Refactor | Solve | Total (GM / Med / Wins) | Summed Wall Time (native vs base) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Core 116 vs MKL `iparm[23]=0` | 113/116 | 104/116 (102) | 102 | 1.31x | 1.14x | 1.16x | 1.28x | 1.26x / 1.07x (61/102) | 28.07s vs 25.19s (0.90x) |
+| Core 116 Large/Hard (`n=51`) vs MKL `iparm[23]=0` | 50/51 | 44/51 | 44 | 0.98x | 1.08x | 1.08x | 1.26x | 0.99x / 0.96x (21/44) | 25.70s vs 22.73s (0.88x) |
+| Core 116 vs MKL `iparm[23]=10` | 113/116 | 91/116 (91) | 91 | 1.30x | 0.93x | 0.91x | 1.61x | 1.28x / 1.07x (50/91) | 21.90s vs 20.52s (0.94x) |
+| Core 116 Large/Hard vs MKL `iparm[23]=10` | 50/51 | 41/51 | 41 | 0.97x | 0.83x | 0.81x | 1.57x | 0.99x / 0.96x (17/41) | 19.94s vs 18.45s (0.93x) |
+| Held-Out 48 vs MKL `iparm[23]=0` | 46/48 | 45/48 (42) | 43 | 1.42x | 1.03x | 1.03x | 1.19x | 1.32x / 1.07x (25/43) | 15.64s vs 14.73s (0.94x) |
+| Held-Out 48 Large/Hard (`n=21`) vs MKL `iparm[23]=0` | 21/21 | 19/21 | 19 | 1.06x | 1.20x | 1.20x | 1.24x | 1.07x / 0.96x (9/19) | 14.67s vs 13.75s (0.94x) |
+| Held-Out 48 vs MKL `iparm[23]=10` | 46/48 | 38/48 (38) | 38 | 1.44x | 0.76x | 0.74x | 1.53x | 1.32x / 1.04x (23/38) | 15.52s vs 15.00s (0.97x) |
+| Held-Out 48 Large/Hard vs MKL `iparm[23]=10` | 21/21 | 19/21 | 19 | 1.06x | 0.91x | 0.93x | 1.69x | 1.07x / 1.01x (10/19) | 14.67s vs 14.21s (0.97x) |
 
 ## 5. Unseen Held-Out 48-Matrix SuiteSparse Unsymmetric Corpus (Strictly Disjoint)
 

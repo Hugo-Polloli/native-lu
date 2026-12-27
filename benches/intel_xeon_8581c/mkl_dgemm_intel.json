@@ -9,60 +9,60 @@
       "m": 1024,
       "n": 1024,
       "k": 256,
-      "median_ms": 4.828,
-      "best_ms": 4.754,
-      "median_gflops": 111.19,
-      "best_gflops": 112.94
+      "median_ms": 5.17,
+      "best_ms": 4.841,
+      "median_gflops": 103.85,
+      "best_gflops": 110.9
     },
     {
       "threads": 1,
       "m": 2048,
       "n": 2048,
       "k": 512,
-      "median_ms": 38.703,
-      "best_ms": 38.567,
-      "median_gflops": 110.97,
-      "best_gflops": 111.36
+      "median_ms": 42.794,
+      "best_ms": 39.295,
+      "median_gflops": 100.36,
+      "best_gflops": 109.3
     },
     {
       "threads": 1,
       "m": 2048,
       "n": 2048,
       "k": 2048,
-      "median_ms": 155.859,
-      "best_ms": 155.073,
-      "median_gflops": 110.23,
-      "best_gflops": 110.79
+      "median_ms": 172.796,
+      "best_ms": 165.687,
+      "median_gflops": 99.42,
+      "best_gflops": 103.69
     },
     {
       "threads": 8,
       "m": 1024,
       "n": 1024,
       "k": 256,
-      "median_ms": 0.804,
-      "best_ms": 0.689,
-      "median_gflops": 667.64,
-      "best_gflops": 778.68
+      "median_ms": 1.721,
+      "best_ms": 1.698,
+      "median_gflops": 311.92,
+      "best_gflops": 316.15
     },
     {
       "threads": 8,
       "m": 2048,
       "n": 2048,
       "k": 512,
-      "median_ms": 5.334,
-      "best_ms": 5.143,
-      "median_gflops": 805.17,
-      "best_gflops": 835.13
+      "median_ms": 6.416,
+      "best_ms": 5.909,
+      "median_gflops": 669.38,
+      "best_gflops": 726.83
     },
     {
       "threads": 8,
       "m": 2048,
       "n": 2048,
       "k": 2048,
-      "median_ms": 21.819,
-      "best_ms": 21.378,
-      "median_gflops": 787.38,
-      "best_gflops": 803.64
+      "median_ms": 26.658,
+      "best_ms": 26.278,
+      "median_gflops": 644.45,
+      "best_gflops": 653.78
     }
   ]
 }
