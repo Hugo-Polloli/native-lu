@@ -152,11 +152,44 @@ pub struct SolveSchedule {
     pub p_orig_col: Vec<usize>,
 }
 
+/// Front dimension and index metadata shared by FP64 (`FrontLuData`) and FP32 (`FrontLuDataF32`)
+/// for constructing two-level parallel [`SolveSchedule`]s.
+pub(crate) trait FrontMeta {
+    fn k_elim(&self) -> usize;
+    fn m_f(&self) -> usize;
+    fn n_f(&self) -> usize;
+    fn front_rows(&self) -> &[usize];
+    fn front_cols(&self) -> &[usize];
+}
+
+impl FrontMeta for FrontLuData {
+    #[inline]
+    fn k_elim(&self) -> usize {
+        self.k_elim
+    }
+    #[inline]
+    fn m_f(&self) -> usize {
+        self.m_f
+    }
+    #[inline]
+    fn n_f(&self) -> usize {
+        self.n_f
+    }
+    #[inline]
+    fn front_rows(&self) -> &[usize] {
+        &self.front_rows
+    }
+    #[inline]
+    fn front_cols(&self) -> &[usize] {
+        &self.front_cols
+    }
+}
+
 /// Build a two-level parallel solve schedule from postordered `fronts` and `snode_parent`.
 /// Returns `None` for small factorizations (`nnz_lu < 300_000`) so tiny solves stay inline.
-pub(crate) fn build_solve_schedule(
+pub(crate) fn build_solve_schedule<F: FrontMeta>(
     n: usize,
-    fronts: &[FrontLuData],
+    fronts: &[F],
     snode_parent: &[usize],
 ) -> Option<Arc<SolveSchedule>> {
     let num_sn = fronts.len();
@@ -173,8 +206,8 @@ pub(crate) fn build_solve_schedule(
 
     for s in 0..num_sn {
         let f = &fronts[s];
-        let k = f.k_elim;
-        let nnz = (f.m_f * k + k * f.n_f.saturating_sub(k)) as f64;
+        let k = f.k_elim();
+        let nnz = (f.m_f() * k + k * f.n_f().saturating_sub(k)) as f64;
         node_nnz[s] = nnz;
         sub_nnz[s] += nnz;
         total_nnz += nnz;
@@ -286,8 +319,9 @@ pub(crate) fn build_solve_schedule(
         p_row_prefix.push(p_orig_row.len());
         for &s in level {
             let f = &fronts[s];
-            p_orig_row.extend_from_slice(&f.front_rows[..f.k_elim]);
-            p_orig_col.extend_from_slice(&f.front_cols[..f.k_elim]);
+            let k = f.k_elim();
+            p_orig_row.extend_from_slice(&f.front_rows()[..k]);
+            p_orig_col.extend_from_slice(&f.front_cols()[..k]);
         }
     }
 
@@ -327,7 +361,7 @@ pub(crate) fn build_solve_schedule(
         let prefix = p_row_prefix[d];
         for &s in level {
             let f = &fronts[s];
-            for &r in &f.front_rows[f.k_elim..f.m_f] {
+            for &r in &f.front_rows()[f.k_elim()..f.m_f()] {
                 let pid = p_row_id[r];
                 if pid == u32::MAX || (pid as usize) >= prefix {
                     levels_valid = false;
@@ -2042,6 +2076,8 @@ fn factor_supernode(
     debug_assert_eq!(front_cols.len(), n_f);
 
     // 3. Prepare 64-byte aligned dense frontal matrix and handle single-child DirectDense fast path.
+    let mut front_ld = ld;
+    let mut front_offset = 0usize;
     let used_direct_dense = if fws.child_blocks.len() == 1
         && matches!(fws.child_blocks[0].1, ChildHandoff::DirectDense { .. })
     {
@@ -2049,7 +2085,7 @@ fn factor_supernode(
         let ChildHandoff::DirectDense {
             buf: child_buf,
             ld: child_ld,
-            k_elim: child_k,
+            offset: child_offset,
             m_cb,
             n_cb,
         } = handoff
@@ -2063,18 +2099,20 @@ fn factor_supernode(
         let exact_match =
             m_cb == m_f && m_cb > 0 && rel_map[0] == 0 && rel_map[m_cb - 1] == m_cb - 1;
 
-        if exact_match && child_k == 0 && child_ld == ld {
-            // True zero-copy ownership transfer!
+        if exact_match && child_ld <= ld.saturating_mul(2) {
+            // True zero-copy ownership transfer across single-child chains (even when child_k > 0)!
             let old = std::mem::replace(&mut fws.front, child_buf);
             large_front_pool.release(old);
-            fws.last_front_bytes = ld * n_f * size_of::<f64>();
+            front_ld = child_ld;
+            front_offset = child_offset;
+            fws.last_front_bytes = fws.front.capacity_bytes();
         } else if exact_match {
-            // Single-pass parallel compaction directly into `fws.front` (skips pack, zero, extend_add).
+            // Single-pass parallel compaction directly into `fws.front` when stride shrunk >2x.
             fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
             direct_compact_rect_par(
                 child_buf.as_slice(),
                 child_ld,
-                child_k,
+                child_offset,
                 fws.front.as_mut_slice(),
                 ld,
                 m_cb,
@@ -2091,7 +2129,7 @@ fn factor_supernode(
                 ld,
                 child_buf.as_slice(),
                 child_ld,
-                child_k,
+                child_offset,
                 m_cb,
                 n_cb,
                 rel_map,
@@ -2108,7 +2146,7 @@ fn factor_supernode(
 
     // 4. Assemble original matrix entries for supernode `s` (zero binary searches!).
     {
-        let front = fws.front.as_mut_slice();
+        let front = &mut fws.front.as_mut_slice()[front_offset..];
         let low_ptr = &perm_map.lower_col_ptr;
         let low_lr = &perm_map.lower_local_row;
         let up_ptr = &perm_map.upper_row_ptr;
@@ -2116,7 +2154,7 @@ fn factor_supernode(
 
         if num_child_delayed == 0 {
             for col in col_start..col_end {
-                let col_base = (col - col_start) * ld;
+                let col_base = (col - col_start) * front_ld;
                 for k in low_ptr[col]..low_ptr[col + 1] {
                     unsafe {
                         let lr = *low_lr.get_unchecked(k) as usize;
@@ -2129,14 +2167,14 @@ fn factor_supernode(
                 for k in up_ptr[row]..up_ptr[row + 1] {
                     unsafe {
                         let lc = *up_lc.get_unchecked(k) as usize;
-                        *front.get_unchecked_mut(lc * ld + local_row) +=
+                        *front.get_unchecked_mut(lc * front_ld + local_row) +=
                             *upper_vals.get_unchecked(k);
                     }
                 }
             }
         } else {
             for col in col_start..col_end {
-                let col_base = (col - col_start) * ld;
+                let col_base = (col - col_start) * front_ld;
                 for k in low_ptr[col]..low_ptr[col + 1] {
                     unsafe {
                         let blr = *low_lr.get_unchecked(k) as usize;
@@ -2154,7 +2192,7 @@ fn factor_supernode(
                 for k in up_ptr[row]..up_ptr[row + 1] {
                     unsafe {
                         let lc = *up_lc.get_unchecked(k) as usize + num_child_delayed;
-                        *front.get_unchecked_mut(lc * ld + local_row) +=
+                        *front.get_unchecked_mut(lc * front_ld + local_row) +=
                             *upper_vals.get_unchecked(k);
                     }
                 }
@@ -2188,7 +2226,7 @@ fn factor_supernode(
                     ChildHandoff::DirectDense {
                         buf,
                         ld: child_ld,
-                        k_elim: child_k,
+                        offset: child_offset,
                         m_cb,
                         n_cb,
                     } => {
@@ -2197,7 +2235,7 @@ fn factor_supernode(
                             ld,
                             buf.as_slice(),
                             child_ld,
-                            child_k,
+                            child_offset,
                             m_cb,
                             n_cb,
                             rel_map,
@@ -2256,7 +2294,7 @@ fn factor_supernode(
     //    and AVX-512 2D parallel Schur complement update (`F22 -= L21 * U12`).
     let eff_tol = effective_pivot_tol(
         base_pivot_tol,
-        ld,
+        front_ld,
         n_f,
         num_child_delayed,
         opts.ir_max_iters > 0,
@@ -2268,8 +2306,8 @@ fn factor_supernode(
 
     let k_elim = if let Some(d) = dispatch.filter(|_| dense_threads > 1) {
         factor_front_panel_threshold_par_with(
-            fws.front.as_mut_slice(),
-            ld,
+            &mut fws.front.as_mut_slice()[front_offset..],
+            front_ld,
             m_f,
             n_f,
             k_f,
@@ -2284,8 +2322,8 @@ fn factor_supernode(
         )
     } else {
         factor_front_panel_threshold_par_with(
-            fws.front.as_mut_slice(),
-            ld,
+            &mut fws.front.as_mut_slice()[front_offset..],
+            front_ld,
             m_f,
             n_f,
             k_f,
@@ -2316,9 +2354,9 @@ fn factor_supernode(
     // Check finite diagonal pivots on eliminated columns (fast O(k_elim) guard) and reject
     // machine-noise zero pivots under strict singular mode (`small_pivot_tol == 0.0`).
     {
-        let front = fws.front.as_slice();
+        let front = &fws.front.as_slice()[front_offset..];
         for j in 0..k_elim {
-            let d = front[j * ld + j];
+            let d = front[j * front_ld + j];
             if !d.is_finite() {
                 return Err(LuError::NumericalBreakdown(format!(
                     "non-finite pivot {d} at supernode {s} col {j}"
@@ -2350,8 +2388,8 @@ fn factor_supernode(
     let mut lu_panel = std::mem::take(&mut front_slot.lu_panel);
     let mut u12 = std::mem::take(&mut front_slot.u12);
     extract_lu_panels_into_par(
-        fws.front.as_slice(),
-        ld,
+        &fws.front.as_slice()[front_offset..],
+        front_ld,
         m_f,
         n_f,
         k_elim,
@@ -2375,8 +2413,8 @@ fn factor_supernode(
                     s,
                     Some(ChildHandoff::DirectDense {
                         buf: child_buf,
-                        ld,
-                        k_elim,
+                        ld: front_ld,
+                        offset: front_offset + k_elim * front_ld + k_elim,
                         m_cb,
                         n_cb,
                     }),
@@ -2386,8 +2424,8 @@ fn factor_supernode(
             let cb_len = m_cb * n_cb;
             let mut cb_data = fws.acquire_cb_buf(cb_len, cb_pool)?;
             pack_cb_rect_into_par(
-                fws.front.as_slice(),
-                ld,
+                &fws.front.as_slice()[front_offset..],
+                front_ld,
                 k_elim,
                 m_cb,
                 n_cb,
@@ -2921,15 +2959,15 @@ fn extend_add_rect_par(
     });
 }
 
-/// Parallel unpacked extend-add directly from a child's trailing dense submatrix
-/// `child_front[child_k..child_k+m_cb, child_k..child_k+n_cb]` (stride `child_ld`).
+/// Parallel unpacked extend-add directly from a child's trailing dense submatrix starting at
+/// `child_offset` inside `child_front` (shape `m_cb x n_cb`, stride `child_ld`).
 #[allow(clippy::too_many_arguments)]
 fn extend_add_rect_unpacked_par(
     front: &mut [f64],
     ld: usize,
     child_front: &[f64],
     child_ld: usize,
-    child_k: usize,
+    child_offset: usize,
     m_cb: usize,
     n_cb: usize,
     rel_map: &[usize],
@@ -2950,7 +2988,7 @@ fn extend_add_rect_unpacked_par(
                 unsafe {
                     add_contiguous(
                         dst_base.add(c_p * ld + dst0),
-                        src_base.as_ptr().add((child_k + j) * child_ld + child_k),
+                        src_base.as_ptr().add(child_offset + j * child_ld),
                         m_cb,
                         simd,
                     );
@@ -2961,7 +2999,7 @@ fn extend_add_rect_unpacked_par(
             for j in j0..j1 {
                 let c_p = rel_map[j];
                 let col_ptr = unsafe { dst_base.add(c_p * ld) };
-                let col_src = unsafe { src_base.as_ptr().add((child_k + j) * child_ld + child_k) };
+                let col_src = unsafe { src_base.as_ptr().add(child_offset + j * child_ld) };
                 for &seg in segs {
                     match seg {
                         MapSeg::Contiguous {
@@ -2991,13 +3029,13 @@ fn extend_add_rect_unpacked_par(
     });
 }
 
-/// Single-pass parallel compaction directly from child's trailing submatrix into parent's front
-/// when child update indices match parent front indices 1-to-1.
+/// Single-pass parallel compaction directly from child's trailing submatrix starting at
+/// `child_offset` into parent's front when child update indices match parent front indices 1-to-1.
 #[allow(clippy::too_many_arguments)]
 fn direct_compact_rect_par(
     child_front: &[f64],
     child_ld: usize,
-    child_k: usize,
+    child_offset: usize,
     dst_front: &mut [f64],
     dst_ld: usize,
     m_cb: usize,
@@ -3009,7 +3047,7 @@ fn direct_compact_rect_par(
         for j in j0..j1 {
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    src_base.as_ptr().add((child_k + j) * child_ld + child_k),
+                    src_base.as_ptr().add(child_offset + j * child_ld),
                     dst_base.add(j * dst_ld),
                     m_cb,
                 );
@@ -4351,6 +4389,7 @@ pub fn hybrid_factor(
                 backward_err: 0.0,
                 ir_iters: 0,
                 ordering_used: *ordering_used,
+                ..LuStats::default()
             };
             Ok(HybridFactors::SparseGp {
                 factors,

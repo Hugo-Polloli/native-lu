@@ -186,6 +186,9 @@ pub struct SolveWorkspace {
     par_p_acc: Vec<f64>,
     par_front_a: Vec<f64>,
     par_front_b: Vec<f64>,
+    pub(crate) par_p_acc_f32: Vec<f32>,
+    pub(crate) par_front_f32_a: Vec<f32>,
+    pub(crate) par_front_f32_b: Vec<f32>,
 }
 
 impl SolveWorkspace {
@@ -356,6 +359,26 @@ impl SolveWorkspace {
     }
 
     #[inline]
+    pub(crate) fn ensure_par_solve_f32(
+        &mut self,
+        n_threads: usize,
+        num_p: usize,
+        max_front: usize,
+    ) {
+        let p_need = n_threads.saturating_mul(num_p);
+        if self.par_p_acc_f32.len() < p_need {
+            self.par_p_acc_f32.resize(p_need, 0.0);
+        }
+        let f_need = n_threads.saturating_mul(max_front);
+        if self.par_front_f32_a.len() < f_need {
+            self.par_front_f32_a.resize(f_need, 0.0);
+        }
+        if self.par_front_f32_b.len() < f_need {
+            self.par_front_f32_b.resize(f_need, 0.0);
+        }
+    }
+
+    #[inline]
     fn ensure_gmres(&mut self, n: usize, restart: usize, use_dd: bool) {
         if self.r_trial_hi.len() < n {
             self.r_trial_hi.resize(n, 0.0);
@@ -412,7 +435,10 @@ impl SolveWorkspace {
             + self.batch_y_f32.capacity()
             + self.batch_z_f32.capacity()
             + self.batch_front_f32_a.capacity()
-            + self.batch_front_f32_b.capacity();
+            + self.batch_front_f32_b.capacity()
+            + self.par_p_acc_f32.capacity()
+            + self.par_front_f32_a.capacity()
+            + self.par_front_f32_b.capacity();
         f64_cap * std::mem::size_of::<f64>() + f32_cap * std::mem::size_of::<f32>()
     }
 }
@@ -4201,6 +4227,35 @@ pub fn solve_with_gmres_ir_ws<F: LinearFactor + ?Sized>(
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
     solve_with_gmres_ir_core(a, factors, b, x, opts, transpose, false, None, None, ws)
+}
+
+/// Parallel-aware [`solve_with_gmres_ir_ws`] accepting an optional [`DagPool`] and cached
+/// `||op(A)||_inf` norm so both direct triangular solves and GMRES preconditioner calls run
+/// in parallel.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_with_gmres_ir_par_ws<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &GmresIrOptions,
+    transpose: bool,
+    pool: Option<&DagPool>,
+    cached_a_inf: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(usize, f64, GmresIrReport), LuError> {
+    solve_with_gmres_ir_core(
+        a,
+        factors,
+        b,
+        x,
+        opts,
+        transpose,
+        false,
+        pool,
+        cached_a_inf,
+        ws,
+    )
 }
 
 /// Solve `A x = b` with full hybrid Classical IR + DD-GMRES-IR telemetry.

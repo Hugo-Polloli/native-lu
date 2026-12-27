@@ -396,6 +396,7 @@ fn fail_and_exit(cli: &CliArgs, n: usize, nnz_a: usize, effective_threads: usize
              \"simd\":{},\
              \"threads\":{},\
              \"precision\":{},\
+             \"precision_used\":{},\
              \"ordering\":{},\
              \"btf\":{},\
              \"scaling\":{},\
@@ -408,6 +409,7 @@ fn fail_and_exit(cli: &CliArgs, n: usize, nnz_a: usize, effective_threads: usize
             json_escape(simd_name()),
             effective_threads,
             json_escape(cli.precision.as_str()),
+            "null",
             json_escape(cli.ordering.as_str()),
             json_escape(cli.btf.as_str()),
             json_escape(cli.scaling.as_str()),
@@ -660,6 +662,7 @@ fn main() {
              \"simd\":{},\
              \"threads\":{},\
              \"precision\":{},\
+             \"precision_used\":{},\
              \"ordering\":{},\
              \"ordering_used\":{},\
              \"btf\":{},\
@@ -692,6 +695,7 @@ fn main() {
             json_escape(simd),
             effective_threads,
             json_escape(cli.precision.as_str()),
+            json_escape(stats.precision_used.as_str()),
             json_escape(cli.ordering.as_str()),
             json_escape(stats.ordering_used.as_str()),
             json_escape(cli.btf.as_str()),
@@ -718,10 +722,11 @@ fn main() {
             stats.num_btf_blocks, stats.max_btf_block, stats.num_singletons, stats.num_supernodes
         );
         println!(
-            "Config:          simd={} threads={} precision={} ordering={}({}) btf={} scaling={}",
+            "Config:          simd={} threads={} precision={}({}) ordering={}({}) btf={} scaling={}",
             simd,
             effective_threads,
             cli.precision.as_str(),
+            stats.precision_used.as_str(),
             cli.ordering.as_str(),
             stats.ordering_used.as_str(),
             cli.btf.as_str(),

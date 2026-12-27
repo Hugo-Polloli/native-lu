@@ -1,18 +1,14 @@
 {
   "owner": "lab-native-lu",
-  "timestamp": "2026-12-27T12:43:51",
+  "timestamp": "2026-12-27T17:32:26",
   "command": [
     "uv",
     "run",
     "--no-project",
     "--with",
-    "mkl",
-    "--with",
     "numpy",
     "--with",
     "scipy",
-    "--with",
-    "kvxopt",
     "python",
     "benches/verify_and_bench.py",
     "--manifest",
@@ -30,15 +26,13 @@
     "--warmup",
     "1",
     "--native-refactor-iters",
-    "10",
+    "3",
     "--large-refactor-iters",
     "3",
     "--timeout",
     "60",
     "--merge-csv",
-    "benches/results_116_v10_cpu_baselines.csv",
-    "--merge-csv",
-    "benches/results_116_v10_cudss.csv",
+    "benches/results_116_v10.csv (sealed baseline rows from 71250a9)",
     "--run-tag",
     "v10_post_crush",
     "--csv-out",
@@ -47,22 +41,22 @@
     "benches/report_116_v10.md"
   ],
   "exit_code": 0,
-  "wall_s": 780.5873,
+  "wall_s": 578.4853,
   "quiet_verified": true,
   "pinned_physical_8c": true,
   "high_priority": false,
   "env_before": {
+    "rustc_count": 0,
     "ram_total_gb": 63.4,
-    "cpu_pct": 4.1,
-    "cargo_count": 0,
-    "ram_free_gb": 40.8,
-    "rustc_count": 0
+    "cpu_pct": 7.0,
+    "ram_free_gb": 36.0,
+    "cargo_count": 0
   },
   "env_after": {
     "ram_total_gb": 63.4,
+    "cargo_count": 0,
     "rustc_count": 0,
-    "ram_free_gb": 35.2,
-    "cpu_pct": 42.8,
-    "cargo_count": 0
+    "ram_free_gb": 36.0,
+    "cpu_pct": 3.2
   }
 }

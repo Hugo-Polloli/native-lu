@@ -729,11 +729,59 @@ pub fn dgemm_sub_par_with_level<P>(
 ) where
     P: Fn(usize, &(dyn Fn(usize) + Sync)),
 {
-    let level = clamp_simd_level(level);
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     check_gemm_bounds(layout, m, n, k, a, lda, b, ldb, c, ldc);
+    unsafe {
+        dgemm_sub_par_with_raw(
+            level,
+            layout,
+            m,
+            n,
+            k,
+            a.as_ptr(),
+            lda,
+            b.as_ptr(),
+            ldb,
+            c.as_mut_ptr(),
+            ldc,
+            num_threads,
+            par_for,
+        );
+    }
+}
+
+/// Raw-pointer parallel FP64 `C <- C - op(A) * op(B)` for strided submatrices within a shared
+/// frontal buffer whose logical footprints (`A`, `B`, `C`) are disjoint even when their backing
+/// column-major strides interleave.
+///
+/// # Safety
+/// - `a`, `b`, and `c` must be valid for reads/writes over their logical matrix footprints
+///   with leading dimensions `lda`, `ldb`, `ldc`.
+/// - The logical element set written in `c` must be strictly disjoint from the logical element
+///   sets read from `a` and `b`.
+pub(crate) unsafe fn dgemm_sub_par_with_raw<P>(
+    level: SimdLevel,
+    layout: GemmLayout,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_ptr: *const f64,
+    lda: usize,
+    b_ptr: *const f64,
+    ldb: usize,
+    c_ptr: *mut f64,
+    ldc: usize,
+    num_threads: usize,
+    par_for: P,
+) where
+    P: Fn(usize, &(dyn Fn(usize) + Sync)),
+{
+    let level = clamp_simd_level(level);
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
 
     let work = m.saturating_mul(n).saturating_mul(k);
     if num_threads <= 1
@@ -743,25 +791,11 @@ pub fn dgemm_sub_par_with_level<P>(
     {
         unsafe {
             dgemm_sub_raw(
-                level,
-                layout,
-                m,
-                n,
-                k,
-                a.as_ptr(),
-                lda,
-                b.as_ptr(),
-                ldb,
-                c.as_mut_ptr(),
-                ldc,
+                level, layout, m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc,
             );
         }
         return;
     }
-
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let c_ptr = c.as_mut_ptr();
 
     match level {
         #[cfg(target_arch = "x86_64")]
@@ -1139,11 +1173,59 @@ pub fn sgemm_sub_par_with<P>(
 ) where
     P: Fn(usize, &(dyn Fn(usize) + Sync)),
 {
-    let level = active_simd_level();
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     check_gemm_bounds(layout, m, n, k, a, lda, b, ldb, c, ldc);
+    unsafe {
+        sgemm_sub_par_with_raw(
+            active_simd_level(),
+            layout,
+            m,
+            n,
+            k,
+            a.as_ptr(),
+            lda,
+            b.as_ptr(),
+            ldb,
+            c.as_mut_ptr(),
+            ldc,
+            num_threads,
+            par_for,
+        );
+    }
+}
+
+/// Raw-pointer parallel FP32 `C <- C - op(A) * op(B)` for strided submatrices within a shared
+/// frontal buffer whose logical footprints (`A`, `B`, `C`) are disjoint even when their backing
+/// column-major strides interleave.
+///
+/// # Safety
+/// - `a_ptr`, `b_ptr`, and `c_ptr` must be valid for reads/writes over their logical matrix
+///   footprints with leading dimensions `lda`, `ldb`, `ldc`.
+/// - The logical element set written in `c_ptr` must be strictly disjoint from the logical element
+///   sets read from `a_ptr` and `b_ptr`.
+pub(crate) unsafe fn sgemm_sub_par_with_raw<P>(
+    level: SimdLevel,
+    layout: GemmLayout,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_ptr: *const f32,
+    lda: usize,
+    b_ptr: *const f32,
+    ldb: usize,
+    c_ptr: *mut f32,
+    ldc: usize,
+    num_threads: usize,
+    par_for: P,
+) where
+    P: Fn(usize, &(dyn Fn(usize) + Sync)),
+{
+    let level = clamp_simd_level(level);
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
 
     let work = m.saturating_mul(n).saturating_mul(k);
     if num_threads <= 1
@@ -1153,25 +1235,11 @@ pub fn sgemm_sub_par_with<P>(
     {
         unsafe {
             sgemm_sub_raw(
-                level,
-                layout,
-                m,
-                n,
-                k,
-                a.as_ptr(),
-                lda,
-                b.as_ptr(),
-                ldb,
-                c.as_mut_ptr(),
-                ldc,
+                level, layout, m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc,
             );
         }
         return;
     }
-
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let c_ptr = c.as_mut_ptr();
 
     match level {
         #[cfg(target_arch = "x86_64")]

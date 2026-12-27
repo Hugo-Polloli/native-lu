@@ -147,6 +147,28 @@ impl PrecisionMode {
     }
 }
 
+/// Actual numerical precision used to factor the active system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActualPrecision {
+    /// Standard FP64 factorization (requested and used).
+    #[default]
+    Fp64,
+    /// Opt-in FP32 factorization + FP64 GMRES-IR succeeded.
+    Fp32,
+    /// FP32 was requested (`PrecisionMode::Fp32Ir`), but fell back cleanly to FP64.
+    Fp64Fallback,
+}
+
+impl ActualPrecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ActualPrecision::Fp64 => "fp64",
+            ActualPrecision::Fp32 => "fp32",
+            ActualPrecision::Fp64Fallback => "fp64_fallback",
+        }
+    }
+}
+
 /// Configuration options controlling preprocessing, ordering, factorization, and refinement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LuOptions {
@@ -246,6 +268,7 @@ pub struct LuStats {
     pub backward_err: f64,
     pub ir_iters: usize,
     pub ordering_used: OrderingStrategy,
+    pub precision_used: ActualPrecision,
 }
 
 /// Output of bipartite matching (MC64 / Hopcroft-Karp) and diagonal equilibration (`D_r A D_c`).

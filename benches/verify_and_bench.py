@@ -659,7 +659,7 @@ def main() -> int:
                         res,
                         run_tag=args.run_tag,
                         solver_label=label,
-                        precision=prec,
+                        precision=str(res.get("precision_used") or prec),
                         threads=t,
                     )
                     writer.writerow(row)

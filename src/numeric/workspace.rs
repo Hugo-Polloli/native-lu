@@ -517,12 +517,13 @@ pub(crate) enum ChildHandoff {
         n_cb: usize,
         num_delayed: usize,
     },
-    /// Zero-pack direct handoff of child's `AlignedFrontBuffer` to its unique parent.
+    /// Zero-pack / zero-copy direct handoff of child's `AlignedFrontBuffer` to its unique parent.
     /// Emitted only when `num_delayed == 0` and parent has 1 child.
     DirectDense {
         buf: AlignedFrontBuffer,
         ld: usize,
-        k_elim: usize,
+        /// Linear element offset `(r0 + c0 * ld)` of `(0, 0)` of the `m_cb x n_cb` block inside `buf`.
+        offset: usize,
         m_cb: usize,
         n_cb: usize,
     },

@@ -13,16 +13,16 @@ pub mod types;
 
 pub use matrix::{CscMatrix, CsrMatrix, TripletMatrix};
 pub use types::{
-    BtfDecomposition, BtfMode, LuError, LuOptions, LuStats, MatchingResult, OrderingStrategy,
-    PrecisionMode, ScalingMode,
+    ActualPrecision, BtfDecomposition, BtfMode, LuError, LuOptions, LuStats, MatchingResult,
+    OrderingStrategy, PrecisionMode, ScalingMode,
 };
 
 use std::time::Instant;
 
 use crate::numeric::fp32::{
     Fp32FactorWorkspace, Fp32LuFactors, factor_multifrontal_fp32_with_ws,
-    fp32_ir_converged, refactor_multifrontal_fp32, solve_fp32_transpose_with_gmres_ir,
-    solve_fp32_with_gmres_ir,
+    fp32_ir_converged, refactor_multifrontal_fp32, solve_fp32_transpose_with_gmres_ir_par,
+    solve_fp32_with_gmres_ir_par,
 };
 use crate::numeric::multifrontal::{
     HybridAnalysis, HybridFactors, HybridPlan, hybrid_analyze, hybrid_factor,
@@ -81,6 +81,9 @@ pub struct LuSolver {
     stats: LuStats,
     analyzed: bool,
     factored: bool,
+    /// Remember an FP32 failure/fallback on this handle so subsequent factor/refactor calls
+    /// skip retrying FP32 and go directly to FP64.
+    fp32_failed: bool,
 }
 
 impl LuSolver {
@@ -98,6 +101,7 @@ impl LuSolver {
             stats: LuStats::default(),
             analyzed: false,
             factored: false,
+            fp32_failed: false,
         }
     }
 
@@ -169,6 +173,7 @@ impl LuSolver {
         self.stats = stats;
         self.analyzed = true;
         self.factored = false;
+        self.fp32_failed = false;
         Ok(())
     }
 
@@ -232,6 +237,7 @@ impl LuSolver {
         let analysis = self.analysis.as_ref().expect("analysis present");
 
         let use_fp32 = self.options.precision == PrecisionMode::Fp32Ir
+            && !self.fp32_failed
             && matches!(analysis.plan, HybridPlan::Multifrontal { .. });
 
         if use_fp32 {
@@ -255,6 +261,7 @@ impl LuSolver {
                         fp32_fac.stats.num_btf_blocks = usize::from(analysis.n > 0);
                         fp32_fac.stats.max_btf_block = analysis.n;
                         fp32_fac.stats.num_singletons = usize::from(analysis.n == 1);
+                        fp32_fac.stats.precision_used = ActualPrecision::Fp32;
                         self.stats = fp32_fac.stats.clone();
                         self.factors = Some(SolverFactors::Fp32 {
                             factors: fp32_fac,
@@ -263,8 +270,15 @@ impl LuSolver {
                         self.factored = true;
                         return Ok(());
                     }
-                    Err(LuError::NumericalBreakdown(_)) | Err(LuError::Singular(_)) => {
-                        // Clean automatic FP64 fallback if FP32 overflows or breaks down.
+                    Err(e @ LuError::NumericalBreakdown(_))
+                    | Err(e @ LuError::Singular(_))
+                    | Err(e @ LuError::AllocationFailed(_)) => {
+                        if crate::symbolic::profile_enabled() {
+                            eprintln!("[FP32-FALLBACK] factor failed -> FP64: {e}");
+                        }
+                        // Remember FP32 failure on this handle so refactors skip retrying FP32,
+                        // and fall back cleanly to FP64 (which also confirms exact singularity).
+                        self.fp32_failed = true;
                     }
                     Err(e) => return Err(e),
                 }
@@ -273,6 +287,11 @@ impl LuSolver {
 
         let hf = hybrid_factor(mat, analysis, &self.options, pool)?;
         self.stats = hf.stats().clone();
+        self.stats.precision_used = if self.options.precision == PrecisionMode::Fp32Ir {
+            ActualPrecision::Fp64Fallback
+        } else {
+            ActualPrecision::Fp64
+        };
         self.factors = Some(SolverFactors::Fp64(hf));
         self.factored = true;
         Ok(())
@@ -312,6 +331,11 @@ impl LuSolver {
                     return Err(e);
                 }
                 self.stats = hf.stats().clone();
+                self.stats.precision_used = if self.options.precision == PrecisionMode::Fp32Ir {
+                    ActualPrecision::Fp64Fallback
+                } else {
+                    ActualPrecision::Fp64
+                };
                 return Ok(());
             }
             SolverFactors::Fp32 { factors, workspace } => {
@@ -334,10 +358,15 @@ impl LuSolver {
                             factors.stats.num_btf_blocks = usize::from(analysis.n > 0);
                             factors.stats.max_btf_block = analysis.n;
                             factors.stats.num_singletons = usize::from(analysis.n == 1);
+                            factors.stats.precision_used = ActualPrecision::Fp32;
                             self.stats = factors.stats.clone();
                             return Ok(());
                         }
-                        Err(LuError::NumericalBreakdown(_)) | Err(LuError::Singular(_)) => {}
+                        Err(LuError::NumericalBreakdown(_))
+                        | Err(LuError::Singular(_))
+                        | Err(LuError::AllocationFailed(_)) => {
+                            self.fp32_failed = true;
+                        }
                         Err(e) => {
                             self.factored = false;
                             self.factors = None;
@@ -348,11 +377,12 @@ impl LuSolver {
             }
         }
 
-        // Clean FP64 fallback if FP32 refactorization overflowed or broke down.
+        // Clean FP64 fallback if FP32 refactorization overflowed, OOM'd, or broke down.
         let mat = self.matrix.as_ref().expect("matrix present");
         match hybrid_factor(mat, analysis, &self.options, pool) {
             Ok(hf) => {
                 self.stats = hf.stats().clone();
+                self.stats.precision_used = ActualPrecision::Fp64Fallback;
                 self.factors = Some(SolverFactors::Fp64(hf));
                 self.factored = true;
                 Ok(())
@@ -368,12 +398,14 @@ impl LuSolver {
     /// Upgrade an active `Fp32` factorization to full `Fp64` when FP32 GMRES-IR cannot reach
     /// target backward error on an extremely ill-conditioned system.
     fn fallback_fp32_to_fp64(&mut self) -> Result<(), LuError> {
+        self.fp32_failed = true;
         let pool = self.pool.as_ref().expect("pool initialized");
         let mat = self.matrix.as_ref().expect("matrix present");
         let analysis = self.analysis.as_ref().expect("analysis present");
         match hybrid_factor(mat, analysis, &self.options, pool) {
             Ok(hf) => {
                 self.stats = hf.stats().clone();
+                self.stats.precision_used = ActualPrecision::Fp64Fallback;
                 self.factors = Some(SolverFactors::Fp64(hf));
                 Ok(())
             }
@@ -469,16 +501,21 @@ impl LuSolver {
                     )
                 }
                 SolverFactors::Fp32 { factors, .. } => {
-                    match solve_fp32_with_gmres_ir(
+                    match solve_fp32_with_gmres_ir_par(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_inf,
                         &mut self.solve_ws,
                     ) {
                         Ok((iters, berr, _)) => Ok((iters, berr)),
-                        Err(LuError::NumericalBreakdown(_)) => {
+                        Err(LuError::NumericalBreakdown(msg)) => {
+                            if crate::symbolic::profile_enabled() {
+                                eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                            }
                             fallback_needed = true;
                             Ok((0, f64::INFINITY))
                         }
@@ -643,16 +680,21 @@ impl LuSolver {
                     )
                 }
                 SolverFactors::Fp32 { factors, .. } => {
-                    match solve_fp32_transpose_with_gmres_ir(
+                    match solve_fp32_transpose_with_gmres_ir_par(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     ) {
                         Ok((iters, berr, _)) => Ok((iters, berr)),
-                        Err(LuError::NumericalBreakdown(_)) => {
+                        Err(LuError::NumericalBreakdown(msg)) => {
+                            if crate::symbolic::profile_enabled() {
+                                eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                            }
                             fallback_needed = true;
                             Ok((0, f64::INFINITY))
                         }

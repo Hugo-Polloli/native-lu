@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 
 use super::gemm_avx512::{
-    GemmLayout, dgemm_sub_par_with, dgemm_sub_raw, sgemm_sub_par_with, sgemm_sub_raw,
+    GemmLayout, dgemm_sub_par_with_raw, dgemm_sub_raw, sgemm_sub_par_with_raw, sgemm_sub_raw,
 };
 use super::{SimdLevel, active_simd_level};
 use crate::parallel::DagPool;
@@ -56,11 +56,14 @@ const TRSM_NB: usize = 16;
 const TRSM_RIGHT_NB: usize = 32;
 const TRSV_NB: usize = 64;
 const PANEL_NB: usize = 48;
+const MACRO_NB_F64: usize = 192;
+const MACRO_NB_F32: usize = 240;
 
 thread_local! {
     static TL_COL_F64: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     static TL_COL_F32: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static TL_PIV: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static TL_MACRO_PIV: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 // ============================================================================
@@ -2753,6 +2756,157 @@ pub fn factor_panel_stop_on_delay(
     })
 }
 
+/// Internal raw-pointer left-looking panel LU that swaps any delayed column directly with the
+/// last active column (`*active_end - 1`) inside the panel instead of aborting and flushing a
+/// low-rank update across the entire trailing front.
+///
+/// Swaps the full column `0..m_f` (including already-computed `U12` entries in rows `0..k`) and
+/// `col_perm`, decrements `*active_end`, and retries position `j` with the newly swapped-in
+/// candidate column.
+///
+/// # Safety
+/// - `front_ptr` must be valid for column-major `(n_f - 1) * ld + m_f` elements (`*active_end <= n_f`).
+/// - Columns `[k..*active_end)` must all have identical update history through row/col `k`.
+unsafe fn factor_panel_delay_swap_raw_f64(
+    level: SimdLevel,
+    front_ptr: *mut f64,
+    ld: usize,
+    m_f: usize,
+    k: usize,
+    k_f: usize,
+    active_end: &mut usize,
+    target_jb: usize,
+    pivot_tol: f64,
+    small_pivot_tol: f64,
+    allow_delay: bool,
+    col_perm: &mut [usize],
+    piv_out: &mut [usize],
+    tiny_pivots: &mut usize,
+) -> usize {
+    let m_rem = m_f - k;
+    let k_fs_rows = k_f - k;
+    if target_jb == 0 || m_rem == 0 || k_fs_rows == 0 || k >= *active_end {
+        return 0;
+    }
+    let panel_ptr = unsafe { front_ptr.add(k * ld + k) };
+
+    TL_COL_F64.with(|cell| {
+        let mut col_buf = cell.borrow_mut();
+        if col_buf.len() < m_rem {
+            col_buf.resize(m_rem, 0.0);
+        }
+        let col = &mut col_buf[..m_rem];
+
+        let mut j = 0usize;
+        while j < target_jb && k + j < *active_end {
+            unsafe {
+                std::ptr::copy_nonoverlapping(panel_ptr.add(j * ld), col.as_mut_ptr(), m_rem);
+            }
+            for s in 0..j {
+                let p = piv_out[s];
+                if p != s {
+                    col.swap(s, p);
+                }
+            }
+            if j > 0 {
+                unsafe {
+                    dtrsv_lower_unit_raw(level, j, panel_ptr, ld, col.as_mut_ptr());
+                    dgemv_n_sub_raw(
+                        level,
+                        m_rem - j,
+                        j,
+                        panel_ptr.add(j),
+                        ld,
+                        col.as_ptr(),
+                        col.as_mut_ptr().add(j),
+                    );
+                }
+            }
+
+            let (p_rel, max_fs) = argmax_abs_f64(level, &col[j..k_fs_rows]);
+            let p_best = j + p_rel;
+            let max_upd = if k_fs_rows < m_rem {
+                max_abs_f64(level, &col[k_fs_rows..m_rem])
+            } else {
+                0.0
+            };
+            let col_max = if !max_fs.is_finite() || !max_upd.is_finite() {
+                f64::NAN
+            } else {
+                max_fs.max(max_upd)
+            };
+
+            let diag_abs = col[j].abs();
+            let chosen_p = if col_max.is_finite()
+                && diag_abs >= pivot_tol * col_max
+                && diag_abs > small_pivot_tol
+            {
+                j
+            } else if col_max.is_finite()
+                && max_fs >= pivot_tol * col_max
+                && max_fs > small_pivot_tol
+            {
+                p_best
+            } else if allow_delay {
+                let col_idx = k + j;
+                let last = *active_end - 1;
+                if col_idx != last {
+                    unsafe {
+                        std::ptr::swap_nonoverlapping(
+                            front_ptr.add(col_idx * ld),
+                            front_ptr.add(last * ld),
+                            m_f,
+                        );
+                    }
+                    col_perm.swap(col_idx, last);
+                }
+                *active_end -= 1;
+                continue;
+            } else {
+                let p = p_best;
+                let v = col[p];
+                if !v.is_finite() || v.abs() <= small_pivot_tol {
+                    let eps = if small_pivot_tol > 0.0 {
+                        small_pivot_tol
+                    } else {
+                        1e-13
+                    };
+                    col[p] = if v.is_sign_negative() && v.is_finite() {
+                        -eps
+                    } else {
+                        eps
+                    };
+                    *tiny_pivots += 1;
+                }
+                p
+            };
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(col.as_ptr(), panel_ptr.add(j * ld), m_rem);
+            }
+            piv_out[j] = chosen_p;
+            if chosen_p != j {
+                for c in 0..=j {
+                    unsafe {
+                        let cp = panel_ptr.add(c * ld);
+                        std::ptr::swap(cp.add(j), cp.add(chosen_p));
+                    }
+                }
+            }
+            let piv = unsafe { *panel_ptr.add(j * ld + j) };
+            let inv_piv = 1.0 / piv;
+            if j + 1 < m_rem {
+                let tail = unsafe {
+                    std::slice::from_raw_parts_mut(panel_ptr.add(j * ld + j + 1), m_rem - (j + 1))
+                };
+                scale_slice_f64(level, tail, inv_piv);
+            }
+            j += 1;
+        }
+        j
+    })
+}
+
 /// Full blocked partial LU factorization of an `m_f x n_f` column-major frontal matrix `front`
 /// (stride `ld >= m_f`) with `k_f` fully-summed rows and columns (`k_f <= m_f`, `k_f <= n_f`).
 ///
@@ -2897,169 +3051,426 @@ where
     let ptr = front.as_mut_ptr();
 
     TL_PIV.with(|piv_cell| {
-        let mut piv_buf = piv_cell.borrow_mut();
-        if piv_buf.len() < PANEL_NB {
-            piv_buf.resize(PANEL_NB, 0);
-        }
+        TL_MACRO_PIV.with(|macro_piv_cell| {
+            let mut piv_buf = piv_cell.borrow_mut();
+            if piv_buf.len() < PANEL_NB {
+                piv_buf.resize(PANEL_NB, 0);
+            }
+            let mut macro_piv_buf = macro_piv_cell.borrow_mut();
+            if macro_piv_buf.len() < MACRO_NB_F64 {
+                macro_piv_buf.resize(MACRO_NB_F64, 0);
+            }
 
-        while k < active_end {
-            let jb = (active_end - k).min(PANEL_NB);
-            let m_rem = m_f - k;
-            let k_fs_rows = k_f - k;
+            while k < active_end {
+                let macro_cols = (active_end - k).min(MACRO_NB_F64);
+                let use_macro = macro_cols > PANEL_NB
+                    && (n_f - (k + macro_cols)) >= 64
+                    && (m_f - (k + macro_cols)) >= 64;
 
-            let panel_slice = unsafe {
-                std::slice::from_raw_parts_mut(ptr.add(k * ld + k), (jb - 1) * ld + m_rem)
-            };
-            let k_panel = factor_panel_stop_on_delay(
-                panel_slice,
-                ld,
-                m_rem,
-                k_fs_rows,
-                jb,
-                pivot_tol,
-                small_pivot_tol,
-                allow_delay,
-                &mut piv_buf[..jb],
-                tiny_pivots,
-            );
+                if use_macro {
+                    let k_macro = k;
+                    let orig_macro_end = k_macro + macro_cols;
+                    let mut macro_end = orig_macro_end;
+                    let mut k_sub = k_macro;
+                    let mut any_macro_swap = false;
 
-            if k_panel > 0 {
-                let pivs = &piv_buf[..k_panel];
-                let mut any_swap = false;
-                for (i, &p) in pivs.iter().enumerate() {
-                    if p != i {
-                        row_perm.swap(k + i, k + p);
-                        any_swap = true;
-                    }
-                }
-                if k > 0 && any_swap {
-                    if num_threads > 1 && k >= 128 {
-                        let left_s = SyncMutPtr(unsafe { ptr.add(k) });
-                        let chunk = (k / (num_threads * 2).max(1)).clamp(32, 128);
-                        let n_chunks = k.div_ceil(chunk);
-                        par_for(n_chunks, &|ci| {
-                            let j0 = ci * chunk;
-                            let j1 = (j0 + chunk).min(k);
-                            unsafe {
-                                apply_row_swaps_raw_f64(
-                                    left_s.ptr().add(j0 * ld),
-                                    ld,
-                                    j1 - j0,
-                                    pivs,
-                                );
+                    while k_sub < macro_end {
+                        let jb = (macro_end - k_sub).min(PANEL_NB);
+                        let k_panel = unsafe {
+                            factor_panel_delay_swap_raw_f64(
+                                level,
+                                ptr,
+                                ld,
+                                m_f,
+                                k_sub,
+                                k_f,
+                                &mut macro_end,
+                                jb,
+                                pivot_tol,
+                                small_pivot_tol,
+                                allow_delay,
+                                col_perm,
+                                &mut piv_buf[..jb],
+                                tiny_pivots,
+                            )
+                        };
+
+                        if k_panel > 0 {
+                            let pivs = &piv_buf[..k_panel];
+                            let k_in = k_sub - k_macro;
+                            let mut any_inner_swap = false;
+                            for (i, &p) in pivs.iter().enumerate() {
+                                macro_piv_buf[k_in + i] = k_in + p;
+                                if p != i {
+                                    row_perm.swap(k_sub + i, k_sub + p);
+                                    any_inner_swap = true;
+                                    any_macro_swap = true;
+                                }
                             }
-                        });
-                    } else {
-                        unsafe {
-                            apply_row_swaps_raw_f64(ptr.add(k), ld, k, pivs);
+                            if k_in > 0 && any_inner_swap {
+                                unsafe {
+                                    apply_row_swaps_raw_f64(
+                                        ptr.add(k_macro * ld + k_sub),
+                                        ld,
+                                        k_in,
+                                        pivs,
+                                    );
+                                }
+                            }
+                            let inner_trail_cols = orig_macro_end - (k_sub + k_panel);
+                            if inner_trail_cols > 0 {
+                                unsafe {
+                                    let right_ptr = ptr.add((k_sub + k_panel) * ld + k_sub);
+                                    let l11_ptr = ptr.add(k_sub * ld + k_sub);
+                                    if any_inner_swap {
+                                        apply_row_swaps_raw_f64(
+                                            right_ptr,
+                                            ld,
+                                            inner_trail_cols,
+                                            pivs,
+                                        );
+                                    }
+                                    dtrsm_left_lower_unit_raw(
+                                        level,
+                                        k_panel,
+                                        inner_trail_cols,
+                                        l11_ptr,
+                                        ld,
+                                        right_ptr,
+                                        ld,
+                                    );
+                                    let inner_trail_rows = m_f - (k_sub + k_panel);
+                                    if inner_trail_rows > 0 {
+                                        let l21_ptr = ptr.add(k_sub * ld + k_sub + k_panel);
+                                        let f22_ptr =
+                                            ptr.add((k_sub + k_panel) * ld + k_sub + k_panel);
+                                        let work = inner_trail_rows
+                                            .saturating_mul(inner_trail_cols)
+                                            .saturating_mul(k_panel);
+                                        if num_threads > 1 && work >= 262_144 {
+                                            dgemm_sub_par_with_raw(
+                                                level,
+                                                GemmLayout::Nn,
+                                                inner_trail_rows,
+                                                inner_trail_cols,
+                                                k_panel,
+                                                l21_ptr,
+                                                ld,
+                                                right_ptr,
+                                                ld,
+                                                f22_ptr,
+                                                ld,
+                                                num_threads,
+                                                &par_for,
+                                            );
+                                        } else {
+                                            dgemm_sub_raw(
+                                                level,
+                                                GemmLayout::Nn,
+                                                inner_trail_rows,
+                                                inner_trail_cols,
+                                                k_panel,
+                                                l21_ptr,
+                                                ld,
+                                                right_ptr,
+                                                ld,
+                                                f22_ptr,
+                                                ld,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            k_sub += k_panel;
                         }
                     }
-                }
-                let trail_cols = n_f - (k + k_panel);
-                if trail_cols > 0 {
-                    unsafe {
-                        let right_ptr = ptr.add((k + k_panel) * ld + k);
-                        let l11_ptr = ptr.add(k * ld + k);
 
-                        // Fused parallel row-swap + U12 = L11^{-1} * F12 over disjoint column slabs!
-                        if num_threads > 1 && trail_cols >= 64 && k_panel.saturating_mul(trail_cols) >= 4096 {
-                            let l11_s = SyncConstPtr(l11_ptr);
-                            let right_s = SyncMutPtr(right_ptr);
-                            let chunk = (trail_cols / (num_threads * 2).max(1)).clamp(24, 128);
-                            let n_chunks = trail_cols.div_ceil(chunk);
+                    debug_assert_eq!(k_sub, macro_end);
+                    let k_macro_elim = macro_end - k_macro;
+                    if k_macro_elim > 0 {
+                        let mpivs = &macro_piv_buf[..k_macro_elim];
+                        if k_macro > 0 && any_macro_swap {
+                            if num_threads > 1 && k_macro >= 128 {
+                                let left_s = SyncMutPtr(unsafe { ptr.add(k_macro) });
+                                let chunk = (k_macro / (num_threads * 2).max(1)).clamp(32, 128);
+                                let n_chunks = k_macro.div_ceil(chunk);
+                                par_for(n_chunks, &|ci| {
+                                    let j0 = ci * chunk;
+                                    let j1 = (j0 + chunk).min(k_macro);
+                                    unsafe {
+                                        apply_row_swaps_raw_f64(
+                                            left_s.ptr().add(j0 * ld),
+                                            ld,
+                                            j1 - j0,
+                                            mpivs,
+                                        );
+                                    }
+                                });
+                            } else {
+                                unsafe {
+                                    apply_row_swaps_raw_f64(ptr.add(k_macro), ld, k_macro, mpivs);
+                                }
+                            }
+                        }
+
+                        let trail_cols = n_f - orig_macro_end;
+                        if trail_cols > 0 {
+                            unsafe {
+                                let right_ptr = ptr.add(orig_macro_end * ld + k_macro);
+                                let l11_ptr = ptr.add(k_macro * ld + k_macro);
+
+                                if num_threads > 1
+                                    && trail_cols >= 64
+                                    && k_macro_elim.saturating_mul(trail_cols) >= 4096
+                                {
+                                    let l11_s = SyncConstPtr(l11_ptr);
+                                    let right_s = SyncMutPtr(right_ptr);
+                                    let chunk =
+                                        (trail_cols / (num_threads * 2).max(1)).clamp(24, 128);
+                                    let n_chunks = trail_cols.div_ceil(chunk);
+                                    par_for(n_chunks, &|ci| {
+                                        let j0 = ci * chunk;
+                                        let j1 = (j0 + chunk).min(trail_cols);
+                                        let cj = right_s.ptr().add(j0 * ld);
+                                        if any_macro_swap {
+                                            apply_row_swaps_raw_f64(cj, ld, j1 - j0, mpivs);
+                                        }
+                                        dtrsm_left_lower_unit_raw(
+                                            level,
+                                            k_macro_elim,
+                                            j1 - j0,
+                                            l11_s.ptr(),
+                                            ld,
+                                            cj,
+                                            ld,
+                                        );
+                                    });
+                                } else {
+                                    if any_macro_swap {
+                                        apply_row_swaps_raw_f64(right_ptr, ld, trail_cols, mpivs);
+                                    }
+                                    dtrsm_left_lower_unit_raw(
+                                        level,
+                                        k_macro_elim,
+                                        trail_cols,
+                                        l11_ptr,
+                                        ld,
+                                        right_ptr,
+                                        ld,
+                                    );
+                                }
+
+                                let trail_rows = m_f - macro_end;
+                                if trail_rows > 0 {
+                                    let l21_ptr = ptr.add(k_macro * ld + macro_end);
+                                    let f22_ptr = ptr.add(orig_macro_end * ld + macro_end);
+                                    let work = trail_rows
+                                        .saturating_mul(trail_cols)
+                                        .saturating_mul(k_macro_elim);
+                                    if num_threads > 1 && work >= 262_144 {
+                                        dgemm_sub_par_with_raw(
+                                            level,
+                                            GemmLayout::Nn,
+                                            trail_rows,
+                                            trail_cols,
+                                            k_macro_elim,
+                                            l21_ptr,
+                                            ld,
+                                            right_ptr,
+                                            ld,
+                                            f22_ptr,
+                                            ld,
+                                            num_threads,
+                                            &par_for,
+                                        );
+                                    } else {
+                                        dgemm_sub_raw(
+                                            level,
+                                            GemmLayout::Nn,
+                                            trail_rows,
+                                            trail_cols,
+                                            k_macro_elim,
+                                            l21_ptr,
+                                            ld,
+                                            right_ptr,
+                                            ld,
+                                            f22_ptr,
+                                            ld,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Move any columns delayed inside the macro-panel to the back of `active_end`.
+                    let n_del_macro = orig_macro_end - macro_end;
+                    if n_del_macro > 0 {
+                        let n_move = n_del_macro.min(active_end - orig_macro_end);
+                        for i in 0..n_move {
+                            let c_src = macro_end + i;
+                            let c_dst = active_end - 1 - i;
+                            unsafe {
+                                std::ptr::swap_nonoverlapping(
+                                    ptr.add(c_src * ld),
+                                    ptr.add(c_dst * ld),
+                                    m_f,
+                                );
+                            }
+                            col_perm.swap(c_src, c_dst);
+                        }
+                        active_end -= n_del_macro;
+                    }
+                    k = macro_end;
+                    continue;
+                }
+
+                let jb = (active_end - k).min(PANEL_NB);
+                let k_panel = unsafe {
+                    factor_panel_delay_swap_raw_f64(
+                        level,
+                        ptr,
+                        ld,
+                        m_f,
+                        k,
+                        k_f,
+                        &mut active_end,
+                        jb,
+                        pivot_tol,
+                        small_pivot_tol,
+                        allow_delay,
+                        col_perm,
+                        &mut piv_buf[..jb],
+                        tiny_pivots,
+                    )
+                };
+
+                if k_panel > 0 {
+                    let pivs = &piv_buf[..k_panel];
+                    let mut any_swap = false;
+                    for (i, &p) in pivs.iter().enumerate() {
+                        if p != i {
+                            row_perm.swap(k + i, k + p);
+                            any_swap = true;
+                        }
+                    }
+                    if k > 0 && any_swap {
+                        if num_threads > 1 && k >= 128 {
+                            let left_s = SyncMutPtr(unsafe { ptr.add(k) });
+                            let chunk = (k / (num_threads * 2).max(1)).clamp(32, 128);
+                            let n_chunks = k.div_ceil(chunk);
                             par_for(n_chunks, &|ci| {
                                 let j0 = ci * chunk;
-                                let j1 = (j0 + chunk).min(trail_cols);
-                                let cj = right_s.ptr().add(j0 * ld);
-                                if any_swap {
-                                    apply_row_swaps_raw_f64(cj, ld, j1 - j0, pivs);
+                                let j1 = (j0 + chunk).min(k);
+                                unsafe {
+                                    apply_row_swaps_raw_f64(
+                                        left_s.ptr().add(j0 * ld),
+                                        ld,
+                                        j1 - j0,
+                                        pivs,
+                                    );
                                 }
-                                dtrsm_left_lower_unit_raw(level, k_panel, j1 - j0, l11_s.ptr(), ld, cj, ld);
                             });
                         } else {
-                            if any_swap {
-                                apply_row_swaps_raw_f64(right_ptr, ld, trail_cols, pivs);
+                            unsafe {
+                                apply_row_swaps_raw_f64(ptr.add(k), ld, k, pivs);
                             }
-                            dtrsm_left_lower_unit_raw(
-                                level,
-                                k_panel,
-                                trail_cols,
-                                l11_ptr,
-                                ld,
-                                right_ptr,
-                                ld,
-                            );
                         }
+                    }
+                    let trail_cols = n_f - (k + k_panel);
+                    if trail_cols > 0 {
+                        unsafe {
+                            let right_ptr = ptr.add((k + k_panel) * ld + k);
+                            let l11_ptr = ptr.add(k * ld + k);
 
-                        // F22 -= L21 * U12
-                        let trail_rows = m_f - (k + k_panel);
-                        if trail_rows > 0 {
-                            let l21_ptr = ptr.add(k * ld + k + k_panel);
-                            let u12_ptr = right_ptr;
-                            let f22_ptr = ptr.add((k + k_panel) * ld + k + k_panel);
-                            let work = trail_rows.saturating_mul(trail_cols).saturating_mul(k_panel);
-                            if num_threads > 1 && work >= 262_144 {
-                                let a_sl = std::slice::from_raw_parts(
-                                    l21_ptr,
-                                    (k_panel - 1) * ld + trail_rows,
-                                );
-                                let b_sl = std::slice::from_raw_parts(
-                                    u12_ptr,
-                                    (trail_cols - 1) * ld + k_panel,
-                                );
-                                let c_sl = std::slice::from_raw_parts_mut(
-                                    f22_ptr,
-                                    (trail_cols - 1) * ld + trail_rows,
-                                );
-                                dgemm_sub_par_with(
-                                    GemmLayout::Nn,
-                                    trail_rows,
-                                    trail_cols,
-                                    k_panel,
-                                    a_sl,
-                                    ld,
-                                    b_sl,
-                                    ld,
-                                    c_sl,
-                                    ld,
-                                    num_threads,
-                                    &par_for,
-                                );
+                            // Fused parallel row-swap + U12 = L11^{-1} * F12 over disjoint column slabs!
+                            if num_threads > 1
+                                && trail_cols >= 64
+                                && k_panel.saturating_mul(trail_cols) >= 4096
+                            {
+                                let l11_s = SyncConstPtr(l11_ptr);
+                                let right_s = SyncMutPtr(right_ptr);
+                                let chunk = (trail_cols / (num_threads * 2).max(1)).clamp(24, 128);
+                                let n_chunks = trail_cols.div_ceil(chunk);
+                                par_for(n_chunks, &|ci| {
+                                    let j0 = ci * chunk;
+                                    let j1 = (j0 + chunk).min(trail_cols);
+                                    let cj = right_s.ptr().add(j0 * ld);
+                                    if any_swap {
+                                        apply_row_swaps_raw_f64(cj, ld, j1 - j0, pivs);
+                                    }
+                                    dtrsm_left_lower_unit_raw(
+                                        level,
+                                        k_panel,
+                                        j1 - j0,
+                                        l11_s.ptr(),
+                                        ld,
+                                        cj,
+                                        ld,
+                                    );
+                                });
                             } else {
-                                dgemm_sub_raw(
+                                if any_swap {
+                                    apply_row_swaps_raw_f64(right_ptr, ld, trail_cols, pivs);
+                                }
+                                dtrsm_left_lower_unit_raw(
                                     level,
-                                    GemmLayout::Nn,
-                                    trail_rows,
-                                    trail_cols,
                                     k_panel,
-                                    l21_ptr,
+                                    trail_cols,
+                                    l11_ptr,
                                     ld,
-                                    u12_ptr,
-                                    ld,
-                                    f22_ptr,
+                                    right_ptr,
                                     ld,
                                 );
                             }
+
+                            // F22 -= L21 * U12
+                            let trail_rows = m_f - (k + k_panel);
+                            if trail_rows > 0 {
+                                let l21_ptr = ptr.add(k * ld + k + k_panel);
+                                let u12_ptr = right_ptr;
+                                let f22_ptr = ptr.add((k + k_panel) * ld + k + k_panel);
+                                let work = trail_rows
+                                    .saturating_mul(trail_cols)
+                                    .saturating_mul(k_panel);
+                                if num_threads > 1 && work >= 262_144 {
+                                    dgemm_sub_par_with_raw(
+                                        level,
+                                        GemmLayout::Nn,
+                                        trail_rows,
+                                        trail_cols,
+                                        k_panel,
+                                        l21_ptr,
+                                        ld,
+                                        u12_ptr,
+                                        ld,
+                                        f22_ptr,
+                                        ld,
+                                        num_threads,
+                                        &par_for,
+                                    );
+                                } else {
+                                    dgemm_sub_raw(
+                                        level,
+                                        GemmLayout::Nn,
+                                        trail_rows,
+                                        trail_cols,
+                                        k_panel,
+                                        l21_ptr,
+                                        ld,
+                                        u12_ptr,
+                                        ld,
+                                        f22_ptr,
+                                        ld,
+                                    );
+                                }
+                            }
                         }
                     }
+                    k += k_panel;
                 }
-                k += k_panel;
             }
-
-            // If we stopped early, column `k` failed threshold: delay it to `active_end - 1`.
-            if k_panel < jb {
-                let last = active_end - 1;
-                if k != last {
-                    unsafe {
-                        let ck = ptr.add(k * ld);
-                        let cl = ptr.add(last * ld);
-                        std::ptr::swap_nonoverlapping(ck, cl, m_f);
-                    }
-                    col_perm.swap(k, last);
-                }
-                active_end -= 1;
-            }
-        }
+        });
     });
 
     delayed_cols.extend_from_slice(&col_perm[k..k_f]);
@@ -3079,6 +3490,82 @@ pub fn sgemv_n_sub(m: usize, n: usize, a: &[f32], lda: usize, x: &[f32], y: &mut
     unsafe {
         sgemv_n_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
     }
+}
+
+/// Parallel `y[0..m] -= A[0..m, 0..n] * x[0..n]` in `f32` via [`DagPool`].
+///
+/// Uses disjoint row slabs for tall matrices (`m >= n`) and contiguous column slabs with a tiny
+/// thread-local reduction for wide matrices (`n > m`, such as multifrontal `U12` blocks).
+pub fn sgemv_n_sub_par(
+    m: usize,
+    n: usize,
+    a: &[f32],
+    lda: usize,
+    x: &[f32],
+    y: &mut [f32],
+    pool: &DagPool,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= (n - 1) * lda + m);
+    let level = active_simd_level();
+    let work = m.saturating_mul(n);
+    let nt = pool.num_threads();
+    if nt <= 1 || work < 524_288 {
+        unsafe {
+            sgemv_n_sub_raw(level, m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        }
+        return;
+    }
+    if n > m && n >= 256 && m <= 2048 {
+        let n_chunks = nt.min(n / 64).max(1);
+        if n_chunks > 1 {
+            let mut acc = vec![0.0_f32; n_chunks * m];
+            let a_p = SyncConstPtr(a.as_ptr());
+            let x_p = SyncConstPtr(x.as_ptr());
+            let acc_p = SyncMutPtr(acc.as_mut_ptr());
+            pool.parallel_for_chunks(n_chunks, 1, |c0, c1| {
+                for c in c0..c1 {
+                    let j0 = (c * n) / n_chunks;
+                    let j1 = ((c + 1) * n) / n_chunks;
+                    if j1 > j0 {
+                        unsafe {
+                            sgemv_n_sub_raw(
+                                level,
+                                m,
+                                j1 - j0,
+                                a_p.ptr().add(j0 * lda),
+                                lda,
+                                x_p.ptr().add(j0),
+                                acc_p.ptr().add(c * m),
+                            );
+                        }
+                    }
+                }
+            });
+            for c in 0..n_chunks {
+                let src = &acc[c * m..(c + 1) * m];
+                for i in 0..m {
+                    y[i] += src[i];
+                }
+            }
+            return;
+        }
+    }
+    if m < 256 {
+        unsafe {
+            sgemv_n_sub_raw(level, m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        }
+        return;
+    }
+    let a_p = SyncConstPtr(a.as_ptr());
+    let x_p = SyncConstPtr(x.as_ptr());
+    let y_p = SyncMutPtr(y.as_mut_ptr());
+    let chunk = (m.div_ceil(nt)).max(64);
+    pool.parallel_for_chunks(m, chunk, |i0, i1| unsafe {
+        sgemv_n_sub_raw(level, i1 - i0, n, a_p.ptr().add(i0), lda, x_p.ptr(), y_p.ptr().add(i0));
+    });
 }
 
 #[inline]
@@ -3154,6 +3641,63 @@ pub fn strsv_lower_unit(n: usize, l: &[f32], ldl: usize, x: &mut [f32]) {
     }
 }
 
+/// Parallel `L * x = x` (unit lower triangular col-major `f32`) using [`DagPool`] on large trailing GEMVs.
+pub fn strsv_lower_unit_par(n: usize, l: &[f32], ldl: usize, x: &mut [f32], pool: &DagPool) {
+    if n <= 1 {
+        return;
+    }
+    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    let level = active_simd_level();
+    if pool.num_threads() <= 1 || n < 768 {
+        unsafe { strsv_lower_unit_raw(level, n, l.as_ptr(), ldl, x.as_mut_ptr()) };
+        return;
+    }
+    let nb = 192usize;
+    let l_ptr = l.as_ptr();
+    let x_ptr = x.as_mut_ptr();
+    let mut k0 = 0usize;
+    while k0 < n {
+        let k1 = (k0 + nb).min(n);
+        let kb = k1 - k0;
+        unsafe {
+            strsv_lower_unit_raw(level, kb, l_ptr.add(k0 * ldl + k0), ldl, x_ptr.add(k0));
+        }
+        let rem = n - k1;
+        if rem > 0 {
+            if rem >= 256 && rem.saturating_mul(kb) >= 524_288 {
+                let a_p = SyncConstPtr(unsafe { l_ptr.add(k0 * ldl + k1) });
+                let x_src = SyncConstPtr(unsafe { x_ptr.add(k0) });
+                let y_dst = SyncMutPtr(unsafe { x_ptr.add(k1) });
+                let chunk = (rem.div_ceil(pool.num_threads())).max(64);
+                pool.parallel_for_chunks(rem, chunk, |i0, i1| unsafe {
+                    sgemv_n_sub_raw(
+                        level,
+                        i1 - i0,
+                        kb,
+                        a_p.ptr().add(i0),
+                        ldl,
+                        x_src.ptr(),
+                        y_dst.ptr().add(i0),
+                    );
+                });
+            } else {
+                unsafe {
+                    sgemv_n_sub_raw(
+                        level,
+                        rem,
+                        kb,
+                        l_ptr.add(k0 * ldl + k1),
+                        ldl,
+                        x_ptr.add(k0),
+                        x_ptr.add(k1),
+                    );
+                }
+            }
+        }
+        k0 = k1;
+    }
+}
+
 unsafe fn strsv_lower_unit_raw(
     level: SimdLevel,
     n: usize,
@@ -3201,9 +3745,18 @@ pub fn strsv_upper(n: usize, u: &[f32], ldu: usize, x: &mut [f32]) {
         return;
     }
     assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
-    let level = active_simd_level();
-    let u_ptr = u.as_ptr();
-    let x_ptr = x.as_mut_ptr();
+    unsafe {
+        strsv_upper_raw(active_simd_level(), n, u.as_ptr(), ldu, x.as_mut_ptr());
+    }
+}
+
+unsafe fn strsv_upper_raw(
+    level: SimdLevel,
+    n: usize,
+    u_ptr: *const f32,
+    ldu: usize,
+    x_ptr: *mut f32,
+) {
     let mut k1 = n;
     while k1 > 0 {
         let k0 = k1.saturating_sub(TRSV_NB);
@@ -3219,6 +3772,54 @@ pub fn strsv_upper(n: usize, u: &[f32], ldu: usize, x: &mut [f32]) {
         if k0 > 0 {
             unsafe {
                 sgemv_n_sub_raw(level, k0, k1 - k0, u_ptr.add(k0 * ldu), ldu, x_ptr.add(k0), x_ptr);
+            }
+        }
+        k1 = k0;
+    }
+}
+
+/// Parallel `U * x = x` (upper triangular col-major `f32`) using [`DagPool`] on large trailing GEMVs.
+pub fn strsv_upper_par(n: usize, u: &[f32], ldu: usize, x: &mut [f32], pool: &DagPool) {
+    if n == 0 {
+        return;
+    }
+    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    let level = active_simd_level();
+    if pool.num_threads() <= 1 || n < 768 {
+        unsafe { strsv_upper_raw(level, n, u.as_ptr(), ldu, x.as_mut_ptr()) };
+        return;
+    }
+    let nb = 192usize;
+    let u_ptr = u.as_ptr();
+    let x_ptr = x.as_mut_ptr();
+    let mut k1 = n;
+    while k1 > 0 {
+        let k0 = k1.saturating_sub(nb);
+        let kb = k1 - k0;
+        unsafe {
+            strsv_upper_raw(level, kb, u_ptr.add(k0 * ldu + k0), ldu, x_ptr.add(k0));
+        }
+        if k0 > 0 {
+            if k0 >= 256 && k0.saturating_mul(kb) >= 524_288 {
+                let a_p = SyncConstPtr(unsafe { u_ptr.add(k0 * ldu) });
+                let x_src = SyncConstPtr(unsafe { x_ptr.add(k0) });
+                let y_dst = SyncMutPtr(x_ptr);
+                let chunk = (k0.div_ceil(pool.num_threads())).max(64);
+                pool.parallel_for_chunks(k0, chunk, |i0, i1| unsafe {
+                    sgemv_n_sub_raw(
+                        level,
+                        i1 - i0,
+                        kb,
+                        a_p.ptr().add(i0),
+                        ldu,
+                        x_src.ptr(),
+                        y_dst.ptr().add(i0),
+                    );
+                });
+            } else {
+                unsafe {
+                    sgemv_n_sub_raw(level, k0, kb, u_ptr.add(k0 * ldu), ldu, x_ptr.add(k0), x_ptr);
+                }
             }
         }
         k1 = k0;
@@ -3803,6 +4404,146 @@ pub fn factor_panel_stop_on_delay_f32(
     })
 }
 
+/// FP32 equivalent of [`factor_panel_delay_swap_raw_f64`].
+unsafe fn factor_panel_delay_swap_raw_f32(
+    level: SimdLevel,
+    front_ptr: *mut f32,
+    ld: usize,
+    m_f: usize,
+    k: usize,
+    k_f: usize,
+    active_end: &mut usize,
+    target_jb: usize,
+    pivot_tol: f32,
+    small_pivot_tol: f32,
+    allow_delay: bool,
+    col_perm: &mut [usize],
+    piv_out: &mut [usize],
+    tiny_pivots: &mut usize,
+) -> usize {
+    let m_rem = m_f - k;
+    let k_fs_rows = k_f - k;
+    if target_jb == 0 || m_rem == 0 || k_fs_rows == 0 || k >= *active_end {
+        return 0;
+    }
+    let panel_ptr = unsafe { front_ptr.add(k * ld + k) };
+
+    TL_COL_F32.with(|cell| {
+        let mut col_buf = cell.borrow_mut();
+        if col_buf.len() < m_rem {
+            col_buf.resize(m_rem, 0.0);
+        }
+        let col = &mut col_buf[..m_rem];
+
+        let mut j = 0usize;
+        while j < target_jb && k + j < *active_end {
+            unsafe {
+                std::ptr::copy_nonoverlapping(panel_ptr.add(j * ld), col.as_mut_ptr(), m_rem);
+            }
+            for s in 0..j {
+                let p = piv_out[s];
+                if p != s {
+                    col.swap(s, p);
+                }
+            }
+            if j > 0 {
+                unsafe {
+                    strsv_lower_unit_raw(level, j, panel_ptr, ld, col.as_mut_ptr());
+                    sgemv_n_sub_raw(
+                        level,
+                        m_rem - j,
+                        j,
+                        panel_ptr.add(j),
+                        ld,
+                        col.as_ptr(),
+                        col.as_mut_ptr().add(j),
+                    );
+                }
+            }
+
+            let (p_rel, max_fs) = argmax_abs_f32(level, &col[j..k_fs_rows]);
+            let p_best = j + p_rel;
+            let max_upd = if k_fs_rows < m_rem {
+                max_abs_f32(level, &col[k_fs_rows..m_rem])
+            } else {
+                0.0
+            };
+            let col_max = if !max_fs.is_finite() || !max_upd.is_finite() {
+                f32::NAN
+            } else {
+                max_fs.max(max_upd)
+            };
+
+            let diag_abs = col[j].abs();
+            let chosen_p = if col_max.is_finite()
+                && diag_abs >= pivot_tol * col_max
+                && diag_abs > small_pivot_tol
+            {
+                j
+            } else if col_max.is_finite()
+                && max_fs >= pivot_tol * col_max
+                && max_fs > small_pivot_tol
+            {
+                p_best
+            } else if allow_delay {
+                let col_idx = k + j;
+                let last = *active_end - 1;
+                if col_idx != last {
+                    unsafe {
+                        std::ptr::swap_nonoverlapping(
+                            front_ptr.add(col_idx * ld),
+                            front_ptr.add(last * ld),
+                            m_f,
+                        );
+                    }
+                    col_perm.swap(col_idx, last);
+                }
+                *active_end -= 1;
+                continue;
+            } else {
+                let p = p_best;
+                let v = col[p];
+                if !v.is_finite() || v.abs() <= small_pivot_tol {
+                    let eps = if small_pivot_tol > 0.0 {
+                        small_pivot_tol
+                    } else {
+                        1e-6
+                    };
+                    col[p] = if v.is_sign_negative() && v.is_finite() {
+                        -eps
+                    } else {
+                        eps
+                    };
+                    *tiny_pivots += 1;
+                }
+                p
+            };
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(col.as_ptr(), panel_ptr.add(j * ld), m_rem);
+            }
+            piv_out[j] = chosen_p;
+            if chosen_p != j {
+                for c in 0..=j {
+                    unsafe {
+                        let cp = panel_ptr.add(c * ld);
+                        std::ptr::swap(cp.add(j), cp.add(chosen_p));
+                    }
+                }
+            }
+            let inv_piv = 1.0f32 / unsafe { *panel_ptr.add(j * ld + j) };
+            if j + 1 < m_rem {
+                let tail = unsafe {
+                    std::slice::from_raw_parts_mut(panel_ptr.add(j * ld + j + 1), m_rem - (j + 1))
+                };
+                scale_slice_f32(level, tail, inv_piv);
+            }
+            j += 1;
+        }
+        j
+    })
+}
+
 /// FP32 equivalent of [`factor_front_panel_threshold`].
 pub fn factor_front_panel_threshold_f32(
     front: &mut [f32],
@@ -3904,164 +4645,423 @@ where
     let ptr = front.as_mut_ptr();
 
     TL_PIV.with(|piv_cell| {
-        let mut piv_buf = piv_cell.borrow_mut();
-        if piv_buf.len() < PANEL_NB {
-            piv_buf.resize(PANEL_NB, 0);
-        }
+        TL_MACRO_PIV.with(|macro_piv_cell| {
+            let mut piv_buf = piv_cell.borrow_mut();
+            if piv_buf.len() < PANEL_NB {
+                piv_buf.resize(PANEL_NB, 0);
+            }
+            let mut macro_piv_buf = macro_piv_cell.borrow_mut();
+            if macro_piv_buf.len() < MACRO_NB_F32 {
+                macro_piv_buf.resize(MACRO_NB_F32, 0);
+            }
 
-        while k < active_end {
-            let jb = (active_end - k).min(PANEL_NB);
-            let m_rem = m_f - k;
-            let k_fs_rows = k_f - k;
+            while k < active_end {
+                let macro_cols = (active_end - k).min(MACRO_NB_F32);
+                let use_macro = macro_cols > PANEL_NB
+                    && (n_f - (k + macro_cols)) >= 64
+                    && (m_f - (k + macro_cols)) >= 64;
 
-            let panel_slice = unsafe {
-                std::slice::from_raw_parts_mut(ptr.add(k * ld + k), (jb - 1) * ld + m_rem)
-            };
-            let k_panel = factor_panel_stop_on_delay_f32(
-                panel_slice,
-                ld,
-                m_rem,
-                k_fs_rows,
-                jb,
-                pivot_tol,
-                small_pivot_tol,
-                allow_delay,
-                &mut piv_buf[..jb],
-                tiny_pivots,
-            );
+                if use_macro {
+                    let k_macro = k;
+                    let orig_macro_end = k_macro + macro_cols;
+                    let mut macro_end = orig_macro_end;
+                    let mut k_sub = k_macro;
+                    let mut any_macro_swap = false;
 
-            if k_panel > 0 {
-                let pivs = &piv_buf[..k_panel];
-                let mut any_swap = false;
-                for (i, &p) in pivs.iter().enumerate() {
-                    if p != i {
-                        row_perm.swap(k + i, k + p);
-                        any_swap = true;
-                    }
-                }
-                if k > 0 && any_swap {
-                    if num_threads > 1 && k >= 128 {
-                        let left_s = SyncMutPtr(unsafe { ptr.add(k) });
-                        let chunk = (k / (num_threads * 2).max(1)).clamp(32, 128);
-                        let n_chunks = k.div_ceil(chunk);
-                        par_for(n_chunks, &|ci| {
-                            let j0 = ci * chunk;
-                            let j1 = (j0 + chunk).min(k);
-                            unsafe {
-                                apply_row_swaps_raw_f32(
-                                    left_s.ptr().add(j0 * ld),
-                                    ld,
-                                    j1 - j0,
-                                    pivs,
-                                );
+                    while k_sub < macro_end {
+                        let jb = (macro_end - k_sub).min(PANEL_NB);
+                        let k_panel = unsafe {
+                            factor_panel_delay_swap_raw_f32(
+                                level,
+                                ptr,
+                                ld,
+                                m_f,
+                                k_sub,
+                                k_f,
+                                &mut macro_end,
+                                jb,
+                                pivot_tol,
+                                small_pivot_tol,
+                                allow_delay,
+                                col_perm,
+                                &mut piv_buf[..jb],
+                                tiny_pivots,
+                            )
+                        };
+
+                        if k_panel > 0 {
+                            let pivs = &piv_buf[..k_panel];
+                            let k_in = k_sub - k_macro;
+                            let mut any_inner_swap = false;
+                            for (i, &p) in pivs.iter().enumerate() {
+                                macro_piv_buf[k_in + i] = k_in + p;
+                                if p != i {
+                                    row_perm.swap(k_sub + i, k_sub + p);
+                                    any_inner_swap = true;
+                                    any_macro_swap = true;
+                                }
                             }
-                        });
-                    } else {
-                        unsafe {
-                            apply_row_swaps_raw_f32(ptr.add(k), ld, k, pivs);
+                            if k_in > 0 && any_inner_swap {
+                                unsafe {
+                                    apply_row_swaps_raw_f32(
+                                        ptr.add(k_macro * ld + k_sub),
+                                        ld,
+                                        k_in,
+                                        pivs,
+                                    );
+                                }
+                            }
+                            let inner_trail_cols = orig_macro_end - (k_sub + k_panel);
+                            if inner_trail_cols > 0 {
+                                unsafe {
+                                    let right_ptr = ptr.add((k_sub + k_panel) * ld + k_sub);
+                                    let l11_ptr = ptr.add(k_sub * ld + k_sub);
+                                    if any_inner_swap {
+                                        apply_row_swaps_raw_f32(
+                                            right_ptr,
+                                            ld,
+                                            inner_trail_cols,
+                                            pivs,
+                                        );
+                                    }
+                                    strsm_left_lower_unit_raw(
+                                        level,
+                                        k_panel,
+                                        inner_trail_cols,
+                                        l11_ptr,
+                                        ld,
+                                        right_ptr,
+                                        ld,
+                                    );
+                                    let inner_trail_rows = m_f - (k_sub + k_panel);
+                                    if inner_trail_rows > 0 {
+                                        let l21_ptr = ptr.add(k_sub * ld + k_sub + k_panel);
+                                        let f22_ptr =
+                                            ptr.add((k_sub + k_panel) * ld + k_sub + k_panel);
+                                        let work = inner_trail_rows
+                                            .saturating_mul(inner_trail_cols)
+                                            .saturating_mul(k_panel);
+                                        if num_threads > 1 && work >= 524_288 {
+                                            sgemm_sub_par_with_raw(
+                                                level,
+                                                GemmLayout::Nn,
+                                                inner_trail_rows,
+                                                inner_trail_cols,
+                                                k_panel,
+                                                l21_ptr,
+                                                ld,
+                                                right_ptr,
+                                                ld,
+                                                f22_ptr,
+                                                ld,
+                                                num_threads,
+                                                &par_for,
+                                            );
+                                        } else {
+                                            sgemm_sub_raw(
+                                                level,
+                                                GemmLayout::Nn,
+                                                inner_trail_rows,
+                                                inner_trail_cols,
+                                                k_panel,
+                                                l21_ptr,
+                                                ld,
+                                                right_ptr,
+                                                ld,
+                                                f22_ptr,
+                                                ld,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            k_sub += k_panel;
                         }
                     }
-                }
-                let trail_cols = n_f - (k + k_panel);
-                if trail_cols > 0 {
-                    unsafe {
-                        let right_ptr = ptr.add((k + k_panel) * ld + k);
-                        let l11_ptr = ptr.add(k * ld + k);
 
-                        if num_threads > 1 && trail_cols >= 64 && k_panel.saturating_mul(trail_cols) >= 4096 {
-                            let l11_s = SyncConstPtr(l11_ptr);
-                            let right_s = SyncMutPtr(right_ptr);
-                            let chunk = (trail_cols / (num_threads * 2).max(1)).clamp(32, 128);
-                            let n_chunks = trail_cols.div_ceil(chunk);
+                    debug_assert_eq!(k_sub, macro_end);
+                    let k_macro_elim = macro_end - k_macro;
+                    if k_macro_elim > 0 {
+                        let mpivs = &macro_piv_buf[..k_macro_elim];
+                        if k_macro > 0 && any_macro_swap {
+                            if num_threads > 1 && k_macro >= 128 {
+                                let left_s = SyncMutPtr(unsafe { ptr.add(k_macro) });
+                                let chunk = (k_macro / (num_threads * 2).max(1)).clamp(32, 128);
+                                let n_chunks = k_macro.div_ceil(chunk);
+                                par_for(n_chunks, &|ci| {
+                                    let j0 = ci * chunk;
+                                    let j1 = (j0 + chunk).min(k_macro);
+                                    unsafe {
+                                        apply_row_swaps_raw_f32(
+                                            left_s.ptr().add(j0 * ld),
+                                            ld,
+                                            j1 - j0,
+                                            mpivs,
+                                        );
+                                    }
+                                });
+                            } else {
+                                unsafe {
+                                    apply_row_swaps_raw_f32(ptr.add(k_macro), ld, k_macro, mpivs);
+                                }
+                            }
+                        }
+
+                        let trail_cols = n_f - orig_macro_end;
+                        if trail_cols > 0 {
+                            unsafe {
+                                let right_ptr = ptr.add(orig_macro_end * ld + k_macro);
+                                let l11_ptr = ptr.add(k_macro * ld + k_macro);
+
+                                if num_threads > 1
+                                    && trail_cols >= 64
+                                    && k_macro_elim.saturating_mul(trail_cols) >= 4096
+                                {
+                                    let l11_s = SyncConstPtr(l11_ptr);
+                                    let right_s = SyncMutPtr(right_ptr);
+                                    let chunk =
+                                        (trail_cols / (num_threads * 2).max(1)).clamp(32, 128);
+                                    let n_chunks = trail_cols.div_ceil(chunk);
+                                    par_for(n_chunks, &|ci| {
+                                        let j0 = ci * chunk;
+                                        let j1 = (j0 + chunk).min(trail_cols);
+                                        let cj = right_s.ptr().add(j0 * ld);
+                                        if any_macro_swap {
+                                            apply_row_swaps_raw_f32(cj, ld, j1 - j0, mpivs);
+                                        }
+                                        strsm_left_lower_unit_raw(
+                                            level,
+                                            k_macro_elim,
+                                            j1 - j0,
+                                            l11_s.ptr(),
+                                            ld,
+                                            cj,
+                                            ld,
+                                        );
+                                    });
+                                } else {
+                                    if any_macro_swap {
+                                        apply_row_swaps_raw_f32(right_ptr, ld, trail_cols, mpivs);
+                                    }
+                                    strsm_left_lower_unit_raw(
+                                        level,
+                                        k_macro_elim,
+                                        trail_cols,
+                                        l11_ptr,
+                                        ld,
+                                        right_ptr,
+                                        ld,
+                                    );
+                                }
+
+                                let trail_rows = m_f - macro_end;
+                                if trail_rows > 0 {
+                                    let l21_ptr = ptr.add(k_macro * ld + macro_end);
+                                    let f22_ptr = ptr.add(orig_macro_end * ld + macro_end);
+                                    let work = trail_rows
+                                        .saturating_mul(trail_cols)
+                                        .saturating_mul(k_macro_elim);
+                                    if num_threads > 1 && work >= 524_288 {
+                                        sgemm_sub_par_with_raw(
+                                            level,
+                                            GemmLayout::Nn,
+                                            trail_rows,
+                                            trail_cols,
+                                            k_macro_elim,
+                                            l21_ptr,
+                                            ld,
+                                            right_ptr,
+                                            ld,
+                                            f22_ptr,
+                                            ld,
+                                            num_threads,
+                                            &par_for,
+                                        );
+                                    } else {
+                                        sgemm_sub_raw(
+                                            level,
+                                            GemmLayout::Nn,
+                                            trail_rows,
+                                            trail_cols,
+                                            k_macro_elim,
+                                            l21_ptr,
+                                            ld,
+                                            right_ptr,
+                                            ld,
+                                            f22_ptr,
+                                            ld,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let n_del_macro = orig_macro_end - macro_end;
+                    if n_del_macro > 0 {
+                        let n_move = n_del_macro.min(active_end - orig_macro_end);
+                        for i in 0..n_move {
+                            let c_src = macro_end + i;
+                            let c_dst = active_end - 1 - i;
+                            unsafe {
+                                std::ptr::swap_nonoverlapping(
+                                    ptr.add(c_src * ld),
+                                    ptr.add(c_dst * ld),
+                                    m_f,
+                                );
+                            }
+                            col_perm.swap(c_src, c_dst);
+                        }
+                        active_end -= n_del_macro;
+                    }
+                    k = macro_end;
+                    continue;
+                }
+
+                let jb = (active_end - k).min(PANEL_NB);
+                let k_panel = unsafe {
+                    factor_panel_delay_swap_raw_f32(
+                        level,
+                        ptr,
+                        ld,
+                        m_f,
+                        k,
+                        k_f,
+                        &mut active_end,
+                        jb,
+                        pivot_tol,
+                        small_pivot_tol,
+                        allow_delay,
+                        col_perm,
+                        &mut piv_buf[..jb],
+                        tiny_pivots,
+                    )
+                };
+
+                if k_panel > 0 {
+                    let pivs = &piv_buf[..k_panel];
+                    let mut any_swap = false;
+                    for (i, &p) in pivs.iter().enumerate() {
+                        if p != i {
+                            row_perm.swap(k + i, k + p);
+                            any_swap = true;
+                        }
+                    }
+                    if k > 0 && any_swap {
+                        if num_threads > 1 && k >= 128 {
+                            let left_s = SyncMutPtr(unsafe { ptr.add(k) });
+                            let chunk = (k / (num_threads * 2).max(1)).clamp(32, 128);
+                            let n_chunks = k.div_ceil(chunk);
                             par_for(n_chunks, &|ci| {
                                 let j0 = ci * chunk;
-                                let j1 = (j0 + chunk).min(trail_cols);
-                                let cj = right_s.ptr().add(j0 * ld);
-                                if any_swap {
-                                    apply_row_swaps_raw_f32(cj, ld, j1 - j0, pivs);
+                                let j1 = (j0 + chunk).min(k);
+                                unsafe {
+                                    apply_row_swaps_raw_f32(
+                                        left_s.ptr().add(j0 * ld),
+                                        ld,
+                                        j1 - j0,
+                                        pivs,
+                                    );
                                 }
-                                strsm_left_lower_unit_raw(level, k_panel, j1 - j0, l11_s.ptr(), ld, cj, ld);
                             });
                         } else {
-                            if any_swap {
-                                apply_row_swaps_raw_f32(right_ptr, ld, trail_cols, pivs);
+                            unsafe {
+                                apply_row_swaps_raw_f32(ptr.add(k), ld, k, pivs);
                             }
-                            strsm_left_lower_unit_raw(
-                                level,
-                                k_panel,
-                                trail_cols,
-                                l11_ptr,
-                                ld,
-                                right_ptr,
-                                ld,
-                            );
                         }
+                    }
+                    let trail_cols = n_f - (k + k_panel);
+                    if trail_cols > 0 {
+                        unsafe {
+                            let right_ptr = ptr.add((k + k_panel) * ld + k);
+                            let l11_ptr = ptr.add(k * ld + k);
 
-                        let trail_rows = m_f - (k + k_panel);
-                        if trail_rows > 0 {
-                            let l21_ptr = ptr.add(k * ld + k + k_panel);
-                            let u12_ptr = right_ptr;
-                            let f22_ptr = ptr.add((k + k_panel) * ld + k + k_panel);
-                            let work = trail_rows.saturating_mul(trail_cols).saturating_mul(k_panel);
-                            if num_threads > 1 && work >= 524_288 {
-                                let a_sl = std::slice::from_raw_parts(
-                                    l21_ptr,
-                                    (k_panel - 1) * ld + trail_rows,
-                                );
-                                let b_sl = std::slice::from_raw_parts(
-                                    u12_ptr,
-                                    (trail_cols - 1) * ld + k_panel,
-                                );
-                                let c_sl = std::slice::from_raw_parts_mut(
-                                    f22_ptr,
-                                    (trail_cols - 1) * ld + trail_rows,
-                                );
-                                sgemm_sub_par_with(
-                                    GemmLayout::Nn,
-                                    trail_rows,
-                                    trail_cols,
-                                    k_panel,
-                                    a_sl,
-                                    ld,
-                                    b_sl,
-                                    ld,
-                                    c_sl,
-                                    ld,
-                                    num_threads,
-                                    &par_for,
-                                );
+                            if num_threads > 1
+                                && trail_cols >= 64
+                                && k_panel.saturating_mul(trail_cols) >= 4096
+                            {
+                                let l11_s = SyncConstPtr(l11_ptr);
+                                let right_s = SyncMutPtr(right_ptr);
+                                let chunk = (trail_cols / (num_threads * 2).max(1)).clamp(32, 128);
+                                let n_chunks = trail_cols.div_ceil(chunk);
+                                par_for(n_chunks, &|ci| {
+                                    let j0 = ci * chunk;
+                                    let j1 = (j0 + chunk).min(trail_cols);
+                                    let cj = right_s.ptr().add(j0 * ld);
+                                    if any_swap {
+                                        apply_row_swaps_raw_f32(cj, ld, j1 - j0, pivs);
+                                    }
+                                    strsm_left_lower_unit_raw(
+                                        level,
+                                        k_panel,
+                                        j1 - j0,
+                                        l11_s.ptr(),
+                                        ld,
+                                        cj,
+                                        ld,
+                                    );
+                                });
                             } else {
-                                sgemm_sub_raw(
+                                if any_swap {
+                                    apply_row_swaps_raw_f32(right_ptr, ld, trail_cols, pivs);
+                                }
+                                strsm_left_lower_unit_raw(
                                     level,
-                                    GemmLayout::Nn,
-                                    trail_rows,
-                                    trail_cols,
                                     k_panel,
-                                    l21_ptr,
+                                    trail_cols,
+                                    l11_ptr,
                                     ld,
-                                    u12_ptr,
-                                    ld,
-                                    f22_ptr,
+                                    right_ptr,
                                     ld,
                                 );
                             }
+
+                            let trail_rows = m_f - (k + k_panel);
+                            if trail_rows > 0 {
+                                let l21_ptr = ptr.add(k * ld + k + k_panel);
+                                let u12_ptr = right_ptr;
+                                let f22_ptr = ptr.add((k + k_panel) * ld + k + k_panel);
+                                let work = trail_rows
+                                    .saturating_mul(trail_cols)
+                                    .saturating_mul(k_panel);
+                                if num_threads > 1 && work >= 524_288 {
+                                    sgemm_sub_par_with_raw(
+                                        level,
+                                        GemmLayout::Nn,
+                                        trail_rows,
+                                        trail_cols,
+                                        k_panel,
+                                        l21_ptr,
+                                        ld,
+                                        u12_ptr,
+                                        ld,
+                                        f22_ptr,
+                                        ld,
+                                        num_threads,
+                                        &par_for,
+                                    );
+                                } else {
+                                    sgemm_sub_raw(
+                                        level,
+                                        GemmLayout::Nn,
+                                        trail_rows,
+                                        trail_cols,
+                                        k_panel,
+                                        l21_ptr,
+                                        ld,
+                                        u12_ptr,
+                                        ld,
+                                        f22_ptr,
+                                        ld,
+                                    );
+                                }
+                            }
                         }
                     }
+                    k += k_panel;
                 }
-                k += k_panel;
             }
-
-            if k_panel < jb {
-                let last = active_end - 1;
-                if k != last {
-                    unsafe {
-                        std::ptr::swap_nonoverlapping(ptr.add(k * ld), ptr.add(last * ld), m_f);
-                    }
-                    col_perm.swap(k, last);
-                }
-                active_end -= 1;
-            }
-        }
+        });
     });
 
     delayed_cols.extend_from_slice(&col_perm[k..k_f]);
