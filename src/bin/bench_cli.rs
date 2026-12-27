@@ -540,8 +540,8 @@ fn main() {
         solve_times.push(t_slv.elapsed().as_secs_f64() * 1e3);
     }
 
-    // Optional timed refactor_values iterations
-    let refactor_ms = if cli.refactor_iters > 0 {
+    // Optional timed refactor_values iterations (keep initial x_final distinct from post-refactor x_refactor)
+    let (refactor_ms, refactor_backward_error) = if cli.refactor_iters > 0 {
         let mut ref_times = Vec::with_capacity(cli.refactor_iters);
         for _ in 0..cli.refactor_iters {
             let t_ref = Instant::now();
@@ -556,8 +556,10 @@ fn main() {
             }
             ref_times.push(t_ref.elapsed().as_secs_f64() * 1e3);
         }
-        // Re-solve after refactor so dumped x matches final refactored factors.
-        if let Err(e) = solver.solve_into(&b, &mut x_final) {
+        // Re-solve after refactor into a distinct buffer so initial x_final is never overwritten,
+        // while still verifying post-refactor numerical accuracy.
+        let mut x_refactor = vec![0.0f64; n];
+        if let Err(e) = solver.solve_into(&b, &mut x_refactor) {
             fail_and_exit(
                 &cli,
                 n,
@@ -566,9 +568,19 @@ fn main() {
                 &format!("post-refactor solve failed: {e}"),
             );
         }
-        Some(median(&mut ref_times))
+        let ref_berr = mat.backward_error_with_norm(&x_refactor, &b, a_inf);
+        if !ref_berr.is_finite() || x_refactor.iter().any(|v| !v.is_finite()) {
+            fail_and_exit(
+                &cli,
+                n,
+                nnz_a,
+                effective_threads,
+                "numerical breakdown: post-refactor solve produced non-finite solution or backward error",
+            );
+        }
+        (Some(median(&mut ref_times)), Some(ref_berr))
     } else {
-        None
+        (None, None)
     };
 
     if let Some(ref dump_path) = cli.dump_x_path
@@ -628,6 +640,10 @@ fn main() {
             Some(ms) => json_ms(ms),
             None => "null".to_string(),
         };
+        let refactor_berr_json = match refactor_backward_error {
+            Some(be) => json_f64(be),
+            None => "null".to_string(),
+        };
         println!(
             "{{\
              \"matrix\":{},\
@@ -653,6 +669,7 @@ fn main() {
              \"factor_ms\":{},\
              \"refactor_ms\":{},\
              \"refactor_iters\":{},\
+             \"refactor_backward_error\":{},\
              \"solve_ms\":{},\
              \"total_ms\":{},\
              \"flops_factor\":{},\
@@ -684,6 +701,7 @@ fn main() {
             json_ms(factor_ms),
             refactor_json,
             cli.refactor_iters,
+            refactor_berr_json,
             json_ms(solve_ms),
             json_ms(total_ms),
             json_f64(stats.flops_factor),

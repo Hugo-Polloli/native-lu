@@ -756,6 +756,67 @@ class NativeLuSolver:
         self._nnz = ri_len
         return self.stats()
 
+    def analyze_and_factor(
+        self,
+        n: int,
+        col_ptr: Any,
+        row_idx: Any,
+        values: Any,
+    ) -> NativeLuStats:
+        """Atomically analyze and factor a 0-based square CSC matrix.
+
+        Builds and factors a temporary native handle and swaps it into `self` only
+        after both analysis and factorization succeed; on failure, the temporary
+        handle is freed and any previous handle remains intact.
+        """
+        use_i64, _cp_k, cp_ptr, _ri_k, ri_ptr, cp_len, ri_len = as_index_ptrs(
+            col_ptr, row_idx
+        )
+        if cp_len != int(n) + 1:
+            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
+
+        _v_k, v_ptr, v_len = as_float64_ptr(values)
+        if v_len != ri_len:
+            raise ValueError(f"values length {v_len} != row_idx length {ri_len}")
+
+        new_handle = ctypes.c_void_p()
+        if use_i64:
+            rc = self._lib.native_lu_analyze_i64(
+                ctypes.c_int64(int(n)),
+                ctypes.c_int64(ri_len),
+                cp_ptr,
+                ri_ptr,
+                v_ptr,
+                ctypes.byref(self._opts),
+                ctypes.byref(new_handle),
+            )
+            check_status(rc, "native_lu_analyze_i64", self._lib)
+        else:
+            rc = self._lib.native_lu_analyze(
+                ctypes.c_int32(int(n)),
+                ctypes.c_int32(ri_len),
+                cp_ptr,
+                ri_ptr,
+                v_ptr,
+                ctypes.byref(self._opts),
+                ctypes.byref(new_handle),
+            )
+            check_status(rc, "native_lu_analyze", self._lib)
+
+        try:
+            rc_f = self._lib.native_lu_factor(new_handle, v_ptr)
+            check_status(rc_f, "native_lu_factor", self._lib)
+        except Exception:
+            if new_handle.value:
+                self._lib.native_lu_free(new_handle)
+            raise
+
+        self.close()
+        self._handle = new_handle
+        self._n = int(n)
+        self._nnz = ri_len
+        return self.stats()
+
     def factor(self, values: Any) -> NativeLuStats:
         """Perform full numerical LU factorization with pivoting."""
         h = self._require_handle()
@@ -766,7 +827,7 @@ class NativeLuSolver:
         return self.stats()
 
     def refactor(self, values: Any) -> NativeLuStats:
-        """Fast zero-allocation numerical refactorization on the same sparsity pattern."""
+        """Fast numerical refactorization reusing the symbolic plan and numerical workspaces."""
         h = self._require_handle()
         _v_k, v_ptr, v_len = as_float64_ptr(values)
         if v_len != self._nnz:

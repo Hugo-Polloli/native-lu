@@ -253,7 +253,7 @@ fn test_c_abi_multithreaded_concurrent_handles_stress() {
     // transpose-solving, multi-RHS solving, and freeing distinct NativeLuHandle instances!
     let mut joins = Vec::new();
     for tid in 0..8usize {
-        joins.push(thread::spawn(move || {
+        joins.push(thread::spawn(move || unsafe {
             let nx = 10 + (tid % 4) * 3;
             let ny = 10 + ((tid + 1) % 4) * 3;
             let a = build_unsym_2d_grid(nx, ny, 0.1 * (tid as f64));
@@ -486,6 +486,40 @@ with native_lu.splu(M_uns) as lu_uns:
         raise AssertionError("expected TypeError for complex 1-D refactor array")
     except TypeError:
         pass
+
+# Regression test: atomic swap on failed pattern-changing refactor(B_singular) for CSC, CSR, COO
+A_dense = np.array([[1.0, 2.0, 0.0], [0.0, 3.0, 4.0], [0.0, 0.0, 5.0]])
+B_dense = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 5.0]])
+x_exp = np.array([1.0, 2.0, 3.0])
+b_exp = A_dense @ x_exp
+for fmt_name, ctor in [("csc", sp.csc_matrix), ("csr", sp.csr_matrix), ("coo", sp.coo_matrix)]:
+    A_fmt = ctor(A_dense)
+    B_fmt = ctor(B_dense)
+    with native_lu.splu(A_fmt) as F:
+        x0 = F.solve(b_exp)
+        assert np.linalg.norm(x0 - x_exp, np.inf) <= 1e-12, f"{fmt_name}: initial solve mismatch {x0}"
+        try:
+            F.refactor(B_fmt)
+            raise AssertionError(f"{fmt_name}: expected NativeLuSingularError on singular B")
+        except native_lu.NativeLuSingularError:
+            pass
+        # Handle and pattern must remain intact with A after failed refactor(B)
+        x_after_fail = F.solve(b_exp)
+        assert np.linalg.norm(x_after_fail - x_exp, np.inf) <= 1e-12, (
+            f"{fmt_name}: solve after failed refactor(B) mismatch {x_after_fail}"
+        )
+        # Subsequent refactor(A) must match A's pattern and produce exact solution
+        F.refactor(A_fmt)
+        x_after_a = F.solve(b_exp)
+        assert np.linalg.norm(x_after_a - x_exp, np.inf) <= 1e-12, (
+            f"{fmt_name}: solve after refactor(A) mismatch {x_after_a}"
+        )
+        # 1-D refactor on A's pattern must also still work cleanly
+        F.refactor(A_fmt.data * 2.0)
+        x_after_1d = F.solve(b_exp * 2.0)
+        assert np.linalg.norm(x_after_1d - x_exp, np.inf) <= 1e-12, (
+            f"{fmt_name}: solve after 1-D refactor mismatch {x_after_1d}"
+        )
 
 solve_fn = native_lu.factorized(A_csc)
 xf = solve_fn(b1)

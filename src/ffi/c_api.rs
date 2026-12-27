@@ -1,4 +1,4 @@
-//! Safe C-ABI for `native-lu` (`PAQ = LU` general unsymmetric sparse direct solver).
+//! C-ABI for `native-lu` (`PAQ = LU` general unsymmetric sparse direct solver).
 //!
 //! Every exported `extern "C"` entry point:
 //! - validates null pointers, dimensions, index bounds, and finite values,
@@ -7,8 +7,6 @@
 //! - uses per-handle synchronization with zero global mutable state, so independent
 //!   `NativeLuHandle` instances can be analyzed, factored, solved, and freed concurrently
 //!   from arbitrary threads with zero contention.
-
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
@@ -988,8 +986,11 @@ pub extern "C" fn native_lu_simd_level() -> i32 {
 // =========================================================================
 
 /// Populate `*out` with default `native-lu` options.
+///
+/// # Safety
+/// If `out` is non-null, it must be valid, properly aligned, and writable for `NativeLuOptions`.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_default_options(out: *mut NativeLuOptions) -> i32 {
+pub unsafe extern "C" fn native_lu_default_options(out: *mut NativeLuOptions) -> i32 {
     ffi_guard(|| {
         if out.is_null() {
             return Err(err_args("out is null in native_lu_default_options"));
@@ -1007,8 +1008,14 @@ pub extern "C" fn native_lu_default_options(out: *mut NativeLuOptions) -> i32 {
 /// - `vals` may be `NULL` for pattern-only analysis (e.g. SPICE topology setup).
 /// - `opts` may be `NULL` to use `native_lu_default_options`.
 /// - On failure, sets `*out = NULL` (if `out != NULL`) and returns a negative error code.
+///
+/// # Safety
+/// - `out`, if non-null, must be valid, aligned, and writable for `*mut NativeLuHandle`.
+/// - `col_ptr`, if non-null and `n > 0`, must point to at least `n + 1` readable `i32` elements.
+/// - `row_idx` (and `vals`, if non-null), when `nnz > 0`, must point to at least `nnz` readable elements.
+/// - `opts`, if non-null, must point to a valid `NativeLuOptions`.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_analyze(
+pub unsafe extern "C" fn native_lu_analyze(
     n: i32,
     nnz: i32,
     col_ptr: *const i32,
@@ -1030,8 +1037,11 @@ pub extern "C" fn native_lu_analyze(
 }
 
 /// 64-bit index variant of `native_lu_analyze` for matrices with `int64_t` CSC pointers/indices.
+///
+/// # Safety
+/// Same pointer validity requirements as [`native_lu_analyze`], with `i64` index arrays.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_analyze_i64(
+pub unsafe extern "C" fn native_lu_analyze_i64(
     n: i64,
     nnz: i64,
     col_ptr: *const i64,
@@ -1054,16 +1064,24 @@ pub extern "C" fn native_lu_analyze_i64(
 
 /// Perform full numerical `PAQ = LU` factorization with pivoting using `vals` matching the
 /// analyzed CSC sparsity pattern.
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle returned by `native_lu_analyze` or `native_lu_analyze_i64`
+///   and must not be freed concurrently.
+/// - `vals`, when `nnz > 0`, must point to at least `nnz` readable `f64` elements.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_factor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
+pub unsafe extern "C" fn native_lu_factor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
     ffi_guard(|| factor_or_refactor_impl(h, vals, false))
 }
 
-/// Fast zero-allocation numerical refactorization reusing the cached analysis, workspace,
+/// Fast numerical refactorization reusing the symbolic plan, numerical workspaces,
 /// and pivot sequence (auto-falling back to full pivoting if a pivot becomes unstable).
 /// Designed for repeated SPICE Newton-Raphson and IPM iterations.
+///
+/// # Safety
+/// Same pointer validity requirements as [`native_lu_factor`].
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_refactor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
+pub unsafe extern "C" fn native_lu_refactor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
     ffi_guard(|| factor_or_refactor_impl(h, vals, true))
 }
 
@@ -1072,8 +1090,12 @@ pub extern "C" fn native_lu_refactor(h: *mut NativeLuHandle, vals: *const f64) -
 // =========================================================================
 
 /// Solve `A x = b`. `b` and `x` each have length `n` and may alias (`b == x` is safe).
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - `b` must point to `n` readable `f64` elements and `x` must point to `n` writable `f64` elements.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_solve(
+pub unsafe extern "C" fn native_lu_solve(
     h: *mut NativeLuHandle,
     b: *const f64,
     x: *mut f64,
@@ -1082,8 +1104,12 @@ pub extern "C" fn native_lu_solve(
 }
 
 /// Solve `A x = b` in place, overwriting `rhs_and_sol` (`len == n`) with `x`.
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - `rhs_and_sol` must point to `n` readable and writable `f64` elements.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_solve_in_place(
+pub unsafe extern "C" fn native_lu_solve_in_place(
     h: *mut NativeLuHandle,
     rhs_and_sol: *mut f64,
 ) -> i32 {
@@ -1091,8 +1117,11 @@ pub extern "C" fn native_lu_solve_in_place(
 }
 
 /// Solve `A^T x = b`. `b` and `x` each have length `n` and may alias (`b == x` is safe).
+///
+/// # Safety
+/// Same pointer validity requirements as [`native_lu_solve`].
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_solve_transpose(
+pub unsafe extern "C" fn native_lu_solve_transpose(
     h: *mut NativeLuHandle,
     b: *const f64,
     x: *mut f64,
@@ -1102,8 +1131,13 @@ pub extern "C" fn native_lu_solve_transpose(
 
 /// Solve `A X = B` for `nrhs` column-major `n x nrhs` right-hand sides
 /// (`B[k * n + i]` is row `i` of right-hand side `k`). `B` and `X` may alias (`B == X` is safe).
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - When `nrhs > 0`, `b` must point to `n * nrhs` readable `f64` elements and `x` must point to
+///   `n * nrhs` writable `f64` elements.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_solve_multi(
+pub unsafe extern "C" fn native_lu_solve_multi(
     h: *mut NativeLuHandle,
     nrhs: i32,
     b: *const f64,
@@ -1190,8 +1224,12 @@ pub extern "C" fn native_lu_solve_multi(
 
 /// Query dimensions of extracted `(L, U)` CSC factors.
 /// Returns `NATIVE_LU_ERR_NOT_SUPPORTED` (`-7`) if the active engine does not materialize CSC factors.
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - `out_n`, `out_nnz_l`, and `out_nnz_u`, if non-null, must be valid, aligned, and writable for `i64`.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_extract_lu_dims(
+pub unsafe extern "C" fn native_lu_extract_lu_dims(
     h: *const NativeLuHandle,
     out_n: *mut i64,
     out_nnz_l: *mut i64,
@@ -1225,8 +1263,13 @@ pub extern "C" fn native_lu_extract_lu_dims(
 
 /// Copy extracted `(L, U)` CSC buffers into caller-allocated `int64_t`/`double` arrays whose
 /// sizes were queried via `native_lu_extract_lu_dims`.
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - Output buffers must be valid, aligned, and writable for the capacities returned by
+///   [`native_lu_extract_lu_dims`].
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_extract_lu_csc(
+pub unsafe extern "C" fn native_lu_extract_lu_csc(
     h: *const NativeLuHandle,
     l_col_ptr: *mut i64,
     l_row_idx: *mut i64,
@@ -1292,8 +1335,12 @@ pub extern "C" fn native_lu_extract_lu_csc(
 // =========================================================================
 
 /// Copy the most recent solver statistics into `*out`.
+///
+/// # Safety
+/// - `h`, if non-null, must be a live handle and must not be freed concurrently.
+/// - `out`, if non-null, must be valid, aligned, and writable for `NativeLuStats`.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut NativeLuStats) -> i32 {
+pub unsafe extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut NativeLuStats) -> i32 {
     ffi_guard(|| {
         if h.is_null() || out.is_null() {
             return Err(err_args("null handle or out pointer in native_lu_stats"));
@@ -1310,8 +1357,12 @@ pub extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut NativeLuSt
 /// Free a solver handle previously allocated by `native_lu_analyze` or `native_lu_analyze_i64`.
 ///
 /// Passing `NULL` is a safe no-op. Never unwinds across C.
+///
+/// # Safety
+/// If `h` is non-null, it must be a valid handle previously allocated by `native_lu_analyze` or
+/// `native_lu_analyze_i64`, not already freed, and not concurrently accessed by any other thread.
 #[unsafe(no_mangle)]
-pub extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
+pub unsafe extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
     if h.is_null() {
         return;
     }
@@ -1345,7 +1396,7 @@ mod tests {
             small_pivot_tol: -1.0,
             ir_tol: -1.0,
         };
-        assert_eq!(native_lu_default_options(&mut opts), NATIVE_LU_OK);
+        assert_eq!(unsafe { native_lu_default_options(&mut opts) }, NATIVE_LU_OK);
         assert_eq!(opts.ordering, NATIVE_LU_ORDERING_AUTO);
         assert_eq!(opts.scaling, NATIVE_LU_SCALING_AUTO);
         assert_eq!(opts.btf, NATIVE_LU_BTF_AUTO);
@@ -1366,56 +1417,65 @@ mod tests {
 
     #[test]
     fn test_null_pointer_guards() {
-        assert_eq!(
-            native_lu_default_options(std::ptr::null_mut()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        let msg = unsafe { CStr::from_ptr(native_lu_last_error()) }
-            .to_str()
-            .unwrap();
-        assert!(!msg.is_empty());
+        unsafe {
+            assert_eq!(
+                native_lu_default_options(std::ptr::null_mut()),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            let msg = CStr::from_ptr(native_lu_last_error()).to_str().unwrap();
+            assert!(!msg.is_empty());
 
-        let mut handle: *mut NativeLuHandle = std::ptr::null_mut();
-        assert_eq!(
-            native_lu_analyze(
-                0,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                &mut handle
-            ),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert!(handle.is_null());
+            let mut handle: *mut NativeLuHandle = std::ptr::null_mut();
+            assert_eq!(
+                native_lu_analyze(
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut handle
+                ),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert!(handle.is_null());
 
-        assert_eq!(
-            native_lu_factor(std::ptr::null_mut(), std::ptr::null()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert_eq!(
-            native_lu_refactor(std::ptr::null_mut(), std::ptr::null()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert_eq!(
-            native_lu_solve(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert_eq!(
-            native_lu_solve_transpose(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert_eq!(
-            native_lu_solve_multi(std::ptr::null_mut(), 1, std::ptr::null(), std::ptr::null_mut()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        assert_eq!(
-            native_lu_stats(std::ptr::null(), std::ptr::null_mut()),
-            NATIVE_LU_ERR_INVALID_ARGS
-        );
-        // NULL free is a safe no-op.
-        native_lu_free(std::ptr::null_mut());
+            assert_eq!(
+                native_lu_factor(std::ptr::null_mut(), std::ptr::null()),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert_eq!(
+                native_lu_refactor(std::ptr::null_mut(), std::ptr::null()),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert_eq!(
+                native_lu_solve(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert_eq!(
+                native_lu_solve_transpose(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert_eq!(
+                native_lu_solve_multi(
+                    std::ptr::null_mut(),
+                    1,
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            assert_eq!(
+                native_lu_stats(std::ptr::null(), std::ptr::null_mut()),
+                NATIVE_LU_ERR_INVALID_ARGS
+            );
+            // NULL free is a safe no-op.
+            native_lu_free(std::ptr::null_mut());
+        }
     }
 
     #[test]
@@ -1426,7 +1486,7 @@ mod tests {
 
         let threads: Vec<_> = (0..4)
             .map(|_| {
-                std::thread::spawn(move || {
+                std::thread::spawn(move || unsafe {
                     let mut h: *mut NativeLuHandle = std::ptr::null_mut();
                     let rc = native_lu_analyze(
                         2,
@@ -1455,67 +1515,67 @@ mod tests {
 
     #[test]
     fn test_c_abi_singular_and_refactor_rejection() {
-        // 1. Structurally singular (empty row 1)
-        let col_ptr_s = [0i32, 1, 2];
-        let row_idx_s = [0i32, 0];
-        let vals_s = [2.0f64, 3.0];
-        let mut h_s: *mut NativeLuHandle = std::ptr::null_mut();
-        let rc_s = native_lu_analyze(
-            2,
-            2,
-            col_ptr_s.as_ptr(),
-            row_idx_s.as_ptr(),
-            vals_s.as_ptr(),
-            std::ptr::null(),
-            &mut h_s,
-        );
-        assert!(
-            rc_s == NATIVE_LU_ERR_STRUCTURALLY_SINGULAR || rc_s == NATIVE_LU_ERR_SINGULAR,
-            "expected singular rejection on empty row, got rc={rc_s}"
-        );
-        assert!(h_s.is_null());
+        unsafe {
+            // 1. Structurally singular (empty row 1)
+            let col_ptr_s = [0i32, 1, 2];
+            let row_idx_s = [0i32, 0];
+            let vals_s = [2.0f64, 3.0];
+            let mut h_s: *mut NativeLuHandle = std::ptr::null_mut();
+            let rc_s = native_lu_analyze(
+                2,
+                2,
+                col_ptr_s.as_ptr(),
+                row_idx_s.as_ptr(),
+                vals_s.as_ptr(),
+                std::ptr::null(),
+                &mut h_s,
+            );
+            assert!(
+                rc_s == NATIVE_LU_ERR_STRUCTURALLY_SINGULAR || rc_s == NATIVE_LU_ERR_SINGULAR,
+                "expected singular rejection on empty row, got rc={rc_s}"
+            );
+            assert!(h_s.is_null());
 
-        // 2. Numerically singular (identical rows: [[1, 2], [1, 2]])
-        let col_ptr = [0i32, 2, 4];
-        let row_idx = [0i32, 1, 0, 1];
-        let vals_sing = [1.0f64, 1.0, 2.0, 2.0];
-        let mut h: *mut NativeLuHandle = std::ptr::null_mut();
-        let rc_a = native_lu_analyze(
-            2,
-            4,
-            col_ptr.as_ptr(),
-            row_idx.as_ptr(),
-            vals_sing.as_ptr(),
-            std::ptr::null(),
-            &mut h,
-        );
-        assert_eq!(rc_a, NATIVE_LU_OK);
-        let rc_f = native_lu_factor(h, vals_sing.as_ptr());
-        assert_eq!(rc_f, NATIVE_LU_ERR_SINGULAR);
-        let msg = unsafe { CStr::from_ptr(native_lu_last_error()) }
-            .to_str()
-            .unwrap();
-        assert!(msg.to_ascii_lowercase().contains("singular"), "msg={msg}");
-        native_lu_free(h);
-
-        // 3. Valid factor followed by singular refactor
-        let vals_ok = [4.0f64, 1.0, 2.0, 3.0];
-        let mut h2: *mut NativeLuHandle = std::ptr::null_mut();
-        assert_eq!(
-            native_lu_analyze(
+            // 2. Numerically singular (identical rows: [[1, 2], [1, 2]])
+            let col_ptr = [0i32, 2, 4];
+            let row_idx = [0i32, 1, 0, 1];
+            let vals_sing = [1.0f64, 1.0, 2.0, 2.0];
+            let mut h: *mut NativeLuHandle = std::ptr::null_mut();
+            let rc_a = native_lu_analyze(
                 2,
                 4,
                 col_ptr.as_ptr(),
                 row_idx.as_ptr(),
-                vals_ok.as_ptr(),
+                vals_sing.as_ptr(),
                 std::ptr::null(),
-                &mut h2,
-            ),
-            NATIVE_LU_OK
-        );
-        assert_eq!(native_lu_factor(h2, vals_ok.as_ptr()), NATIVE_LU_OK);
-        let rc_ref = native_lu_refactor(h2, vals_sing.as_ptr());
-        assert_eq!(rc_ref, NATIVE_LU_ERR_SINGULAR);
-        native_lu_free(h2);
+                &mut h,
+            );
+            assert_eq!(rc_a, NATIVE_LU_OK);
+            let rc_f = native_lu_factor(h, vals_sing.as_ptr());
+            assert_eq!(rc_f, NATIVE_LU_ERR_SINGULAR);
+            let msg = CStr::from_ptr(native_lu_last_error()).to_str().unwrap();
+            assert!(msg.to_ascii_lowercase().contains("singular"), "msg={msg}");
+            native_lu_free(h);
+
+            // 3. Valid factor followed by singular refactor
+            let vals_ok = [4.0f64, 1.0, 2.0, 3.0];
+            let mut h2: *mut NativeLuHandle = std::ptr::null_mut();
+            assert_eq!(
+                native_lu_analyze(
+                    2,
+                    4,
+                    col_ptr.as_ptr(),
+                    row_idx.as_ptr(),
+                    vals_ok.as_ptr(),
+                    std::ptr::null(),
+                    &mut h2,
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h2, vals_ok.as_ptr()), NATIVE_LU_OK);
+            let rc_ref = native_lu_refactor(h2, vals_sing.as_ptr());
+            assert_eq!(rc_ref, NATIVE_LU_ERR_SINGULAR);
+            native_lu_free(h2);
+        }
     }
 }

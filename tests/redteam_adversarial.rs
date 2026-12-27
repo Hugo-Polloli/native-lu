@@ -834,7 +834,9 @@ fn gate3_pathological_shapes_and_bad_inputs() {
         // C-ABI n=0 cleanly returns INVALID_ARGS
         let cp = [0i32];
         let mut h: *mut NativeLuHandle = ptr::null_mut();
-        let rc = native_lu_analyze(0, 0, cp.as_ptr(), ptr::null(), ptr::null(), ptr::null(), &mut h);
+        let rc = unsafe {
+            native_lu_analyze(0, 0, cp.as_ptr(), ptr::null(), ptr::null(), ptr::null(), &mut h)
+        };
         assert_eq!(rc, NATIVE_LU_ERR_INVALID_ARGS);
         assert!(h.is_null());
     }
@@ -1055,31 +1057,33 @@ fn gate3_pathological_shapes_and_bad_inputs() {
         let cp32: Vec<i32> = cp.iter().map(|&v| v as i32).collect();
         let ri32: Vec<i32> = ri.iter().map(|&v| v as i32).collect();
         let mut h: *mut NativeLuHandle = ptr::null_mut();
-        assert_eq!(
-            native_lu_analyze(
-                3,
-                vals.len() as i32,
-                cp32.as_ptr(),
-                ri32.as_ptr(),
-                vals.as_ptr(),
-                ptr::null(),
-                &mut h,
-            ),
-            NATIVE_LU_OK
-        );
-        assert_eq!(native_lu_factor(h, vals.as_ptr()), NATIVE_LU_OK);
-        let mut xc = vec![0.0; 3];
-        assert_eq!(native_lu_solve(h, b.as_ptr(), xc.as_mut_ptr()), NATIVE_LU_OK);
-        assert!(canon.backward_error(&xc, &b) <= 1e-14);
+        unsafe {
+            assert_eq!(
+                native_lu_analyze(
+                    3,
+                    vals.len() as i32,
+                    cp32.as_ptr(),
+                    ri32.as_ptr(),
+                    vals.as_ptr(),
+                    ptr::null(),
+                    &mut h,
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h, vals.as_ptr()), NATIVE_LU_OK);
+            let mut xc = vec![0.0; 3];
+            assert_eq!(native_lu_solve(h, b.as_ptr(), xc.as_mut_ptr()), NATIVE_LU_OK);
+            assert!(canon.backward_error(&xc, &b) <= 1e-14);
 
-        // Refactor with updated raw duplicate values
-        let vals2 = vec![1.5, 6.0, 2.5, 4.0, -0.8, 7.0, -0.2];
-        let canon2 = CscMatrix::from_csc_unsorted(3, 3, &cp, &ri, &vals2).unwrap();
-        let (_, b2) = make_rhs(&canon2, 0.5);
-        assert_eq!(native_lu_refactor(h, vals2.as_ptr()), NATIVE_LU_OK);
-        assert_eq!(native_lu_solve(h, b2.as_ptr(), xc.as_mut_ptr()), NATIVE_LU_OK);
-        assert!(canon2.backward_error(&xc, &b2) <= 1e-14);
-        native_lu_free(h);
+            // Refactor with updated raw duplicate values
+            let vals2 = vec![1.5, 6.0, 2.5, 4.0, -0.8, 7.0, -0.2];
+            let canon2 = CscMatrix::from_csc_unsorted(3, 3, &cp, &ri, &vals2).unwrap();
+            let (_, b2) = make_rhs(&canon2, 0.5);
+            assert_eq!(native_lu_refactor(h, vals2.as_ptr()), NATIVE_LU_OK);
+            assert_eq!(native_lu_solve(h, b2.as_ptr(), xc.as_mut_ptr()), NATIVE_LU_OK);
+            assert!(canon2.backward_error(&xc, &b2) <= 1e-14);
+            native_lu_free(h);
+        }
     }
 
     // 3I. NaN and +/-Inf in A and in b (Rust API + C-ABI)
@@ -1115,15 +1119,17 @@ fn gate3_pathological_shapes_and_bad_inputs() {
             let (cp32, ri32) = csc_to_i32(&good);
             let mut h: *mut NativeLuHandle = ptr::null_mut();
             assert_eq!(
-                native_lu_analyze(
-                    n as i32,
-                    bad_vals.len() as i32,
-                    cp32.as_ptr(),
-                    ri32.as_ptr(),
-                    bad_vals.as_ptr(),
-                    ptr::null(),
-                    &mut h
-                ),
+                unsafe {
+                    native_lu_analyze(
+                        n as i32,
+                        bad_vals.len() as i32,
+                        cp32.as_ptr(),
+                        ri32.as_ptr(),
+                        bad_vals.as_ptr(),
+                        ptr::null(),
+                        &mut h,
+                    )
+                },
                 NATIVE_LU_ERR_INVALID_ARGS
             );
             assert!(h.is_null());
@@ -1180,36 +1186,38 @@ fn gate3_pathological_shapes_and_bad_inputs() {
 
             // Non-finite b in C-ABI (MUST return NATIVE_LU_ERR_INVALID_ARGS)
             let mut hc: *mut NativeLuHandle = ptr::null_mut();
-            assert_eq!(
-                native_lu_analyze(
-                    n as i32,
-                    good.nnz() as i32,
-                    cp32.as_ptr(),
-                    ri32.as_ptr(),
-                    good.values.as_ptr(),
-                    ptr::null(),
-                    &mut hc
-                ),
-                NATIVE_LU_OK
-            );
-            assert_eq!(native_lu_factor(hc, good.values.as_ptr()), NATIVE_LU_OK);
-            let mut x_out = vec![0.0; n];
-            assert_eq!(
-                native_lu_solve(hc, b_bad.as_ptr(), x_out.as_mut_ptr()),
-                NATIVE_LU_ERR_INVALID_ARGS
-            );
-            assert_eq!(
-                native_lu_solve_transpose(hc, b_bad.as_ptr(), x_out.as_mut_ptr()),
-                NATIVE_LU_ERR_INVALID_ARGS
-            );
-            let mut big_b = vec![1.0; n * 2];
-            let mut big_x = vec![0.0; n * 2];
-            big_b[n + 1] = bad_v;
-            assert_eq!(
-                native_lu_solve_multi(hc, 2, big_b.as_ptr(), big_x.as_mut_ptr()),
-                NATIVE_LU_ERR_INVALID_ARGS
-            );
-            native_lu_free(hc);
+            unsafe {
+                assert_eq!(
+                    native_lu_analyze(
+                        n as i32,
+                        good.nnz() as i32,
+                        cp32.as_ptr(),
+                        ri32.as_ptr(),
+                        good.values.as_ptr(),
+                        ptr::null(),
+                        &mut hc
+                    ),
+                    NATIVE_LU_OK
+                );
+                assert_eq!(native_lu_factor(hc, good.values.as_ptr()), NATIVE_LU_OK);
+                let mut x_out = vec![0.0; n];
+                assert_eq!(
+                    native_lu_solve(hc, b_bad.as_ptr(), x_out.as_mut_ptr()),
+                    NATIVE_LU_ERR_INVALID_ARGS
+                );
+                assert_eq!(
+                    native_lu_solve_transpose(hc, b_bad.as_ptr(), x_out.as_mut_ptr()),
+                    NATIVE_LU_ERR_INVALID_ARGS
+                );
+                let mut big_b = vec![1.0; n * 2];
+                let mut big_x = vec![0.0; n * 2];
+                big_b[n + 1] = bad_v;
+                assert_eq!(
+                    native_lu_solve_multi(hc, 2, big_b.as_ptr(), big_x.as_mut_ptr()),
+                    NATIVE_LU_ERR_INVALID_ARGS
+                );
+                native_lu_free(hc);
+            }
         }
     }
 
@@ -1261,6 +1269,7 @@ fn gate4_concurrent_c_abi_16_threads_and_rss_leak_stress() {
             let mut a_mut = (**a).clone();
 
             for cycle in 0..200usize {
+                unsafe {
                 let mut opts = NativeLuOptions::default();
                 assert_eq!(native_lu_default_options(&mut opts), NATIVE_LU_OK);
                 opts.num_threads = 1; // keep 16 concurrent OS threads cleanly scheduled
@@ -1306,9 +1315,7 @@ fn gate4_concurrent_c_abi_16_threads_and_rss_leak_stress() {
                         native_lu_solve(h, b_base.as_ptr(), x.as_mut_ptr()),
                         NATIVE_LU_ERR_NOT_FACTORED
                     );
-                    let err = unsafe { CStr::from_ptr(native_lu_last_error()) }
-                        .to_str()
-                        .unwrap();
+                    let err = CStr::from_ptr(native_lu_last_error()).to_str().unwrap();
                     assert!(!err.is_empty());
                     assert_eq!(
                         native_lu_factor(ptr::null_mut(), a.values.as_ptr()),
@@ -1393,6 +1400,7 @@ fn gate4_concurrent_c_abi_16_threads_and_rss_leak_stress() {
                 native_lu_free(h);
                 native_lu_free(ptr::null_mut());
                 done_counter.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -1413,38 +1421,40 @@ fn gate4_concurrent_c_abi_16_threads_and_rss_leak_stress() {
     let mut rss_mid = (0usize, 0usize);
 
     for iter in 0..1000usize {
-        let mut opts = NativeLuOptions::default();
-        assert_eq!(native_lu_default_options(&mut opts), NATIVE_LU_OK);
-        opts.num_threads = 2;
-        opts.precision = if iter % 3 == 0 {
-            NATIVE_LU_PRECISION_FP32_IR
-        } else {
-            NATIVE_LU_PRECISION_FP64
-        };
-        opts.btf = if iter % 3 == 1 {
-            NATIVE_LU_BTF_FORCE
-        } else {
-            NATIVE_LU_BTF_OFF
-        };
+        unsafe {
+            let mut opts = NativeLuOptions::default();
+            assert_eq!(native_lu_default_options(&mut opts), NATIVE_LU_OK);
+            opts.num_threads = 2;
+            opts.precision = if iter % 3 == 0 {
+                NATIVE_LU_PRECISION_FP32_IR
+            } else {
+                NATIVE_LU_PRECISION_FP64
+            };
+            opts.btf = if iter % 3 == 1 {
+                NATIVE_LU_BTF_FORCE
+            } else {
+                NATIVE_LU_BTF_OFF
+            };
 
-        let mut h: *mut NativeLuHandle = ptr::null_mut();
-        assert_eq!(
-            native_lu_analyze(
-                n as i32,
-                a_leak.nnz() as i32,
-                cp32.as_ptr(),
-                ri32.as_ptr(),
-                a_leak.values.as_ptr(),
-                &opts,
-                &mut h,
-            ),
-            NATIVE_LU_OK
-        );
-        assert_eq!(native_lu_factor(h, a_leak.values.as_ptr()), NATIVE_LU_OK);
-        assert_eq!(native_lu_refactor(h, a_leak.values.as_ptr()), NATIVE_LU_OK);
-        assert_eq!(native_lu_solve(h, b_leak.as_ptr(), x_leak.as_mut_ptr()), NATIVE_LU_OK);
-        assert!(a_leak.backward_error(&x_leak, &b_leak) <= GOLD_TOL);
-        native_lu_free(h);
+            let mut h: *mut NativeLuHandle = ptr::null_mut();
+            assert_eq!(
+                native_lu_analyze(
+                    n as i32,
+                    a_leak.nnz() as i32,
+                    cp32.as_ptr(),
+                    ri32.as_ptr(),
+                    a_leak.values.as_ptr(),
+                    &opts,
+                    &mut h,
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h, a_leak.values.as_ptr()), NATIVE_LU_OK);
+            assert_eq!(native_lu_refactor(h, a_leak.values.as_ptr()), NATIVE_LU_OK);
+            assert_eq!(native_lu_solve(h, b_leak.as_ptr(), x_leak.as_mut_ptr()), NATIVE_LU_OK);
+            assert!(a_leak.backward_error(&x_leak, &b_leak) <= GOLD_TOL);
+            native_lu_free(h);
+        }
 
         if iter == 99 {
             rss_after_warmup = process_memory_bytes();

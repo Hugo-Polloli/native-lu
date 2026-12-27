@@ -6,10 +6,10 @@ general unsymmetric sparse `PAQ = LU` direct solver (`native_lu.dll` /
 `libnative_lu.so` / `libnative_lu.dylib`).
 
 # Main API
-- `F = NativeLU.lu(A; kwargs...)` : analyze and factorize a `SparseMatrixCSC{Float64, Int32}`
-  (or `Int64`).
-- `NativeLU.lu!(F, A)` / `NativeLU.refactor!(F, vals_or_A)` : zero-alloc numerical
-  refactorization reusing cached analysis when the sparsity pattern is unchanged.
+- `F = native_lu(A; kwargs...)` (or `NativeLU.factorize(A; kwargs...)`) : analyze and
+  factorize a `SparseMatrixCSC{Float64, Int32}` (or `Int64`) without pirating `LinearAlgebra.lu`.
+- `lu!(F, A)` / `NativeLU.refactor!(F, vals_or_A)` : numerical refactorization reusing
+  the symbolic plan and numerical workspaces when the sparsity pattern is unchanged.
 - `x = F \\ b`, `ldiv!(x, F, b)`, `ldiv!(F, b)` : solve `A * x = b` (vector or matrix RHS).
 - `transpose(F) \\ b`, `adjoint(F) \\ b` : solve `A' * x = b`.
 - `NativeLU.stats(F) -> NativeLuStats` : solver statistics and timings.
@@ -22,7 +22,7 @@ using LinearAlgebra
 using SparseArrays
 
 import Base: \, close, eltype, isopen, show, size
-import LinearAlgebra: Adjoint, Factorization, Transpose, adjoint, issuccess, ldiv!, lu, lu!, transpose
+import LinearAlgebra: Adjoint, Factorization, Transpose, adjoint, issuccess, ldiv!, lu!, transpose
 
 export NativeLuFactorization,
     NativeLuOptions,
@@ -62,7 +62,7 @@ export NativeLuFactorization,
     factor!,
     refactor!,
     stats,
-    lu,
+    native_lu,
     lu!,
     ldiv!
 
@@ -513,20 +513,20 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int32})
     m, n = size(A)
     m == n || throw(DimensionMismatch("Expected square matrix, got $(m)x$(n)"))
     nnz_a = nnz(A)
-    resize!(F.colptr0, n + 1)
-    resize!(F.rowval0, nnz_a)
+    colptr0 = Vector{Int32}(undef, n + 1)
+    rowval0 = Vector{Int32}(undef, nnz_a)
     @inbounds for j in 1:(n + 1)
-        F.colptr0[j] = A.colptr[j] - Int32(1)
+        colptr0[j] = A.colptr[j] - Int32(1)
     end
     @inbounds for k in 1:nnz_a
-        F.rowval0[k] = A.rowval[k] - Int32(1)
+        rowval0[k] = A.rowval[k] - Int32(1)
     end
 
     opts_ref = Ref(F.options)
     out_ref = Ref{Ptr{Cvoid}}(C_NULL)
     nzval = A.nzval
-    GC.@preserve F nzval opts_ref out_ref begin
-        ri_ptr = nnz_a == 0 ? Ptr{Int32}(C_NULL) : pointer(F.rowval0)
+    GC.@preserve F colptr0 rowval0 nzval opts_ref out_ref begin
+        ri_ptr = nnz_a == 0 ? Ptr{Int32}(C_NULL) : pointer(rowval0)
         v_ptr = nnz_a == 0 ? Ptr{Float64}(C_NULL) : pointer(nzval)
         rc = ccall(
             _FN_ANALYZE[],
@@ -534,7 +534,7 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int32})
             (Int32, Int32, Ptr{Int32}, Ptr{Int32}, Ptr{Float64}, Ref{NativeLuOptions}, Ref{Ptr{Cvoid}}),
             Int32(n),
             Int32(nnz_a),
-            pointer(F.colptr0),
+            pointer(colptr0),
             ri_ptr,
             v_ptr,
             opts_ref,
@@ -543,8 +543,11 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int32})
         _check_status(rc, :native_lu_analyze)
     end
 
+    # Swap handle and cached pattern arrays only after native analysis succeeds.
     old = @atomicswap F.handle = out_ref[]
     _c_free(old)
+    F.colptr0 = colptr0
+    F.rowval0 = rowval0
     F.n = n
     F.nnz = nnz_a
     F.use_i64 = false
@@ -556,20 +559,20 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int64})
     m, n = size(A)
     m == n || throw(DimensionMismatch("Expected square matrix, got $(m)x$(n)"))
     nnz_a = nnz(A)
-    resize!(F.colptr0_64, n + 1)
-    resize!(F.rowval0_64, nnz_a)
+    colptr0_64 = Vector{Int64}(undef, n + 1)
+    rowval0_64 = Vector{Int64}(undef, nnz_a)
     @inbounds for j in 1:(n + 1)
-        F.colptr0_64[j] = A.colptr[j] - Int64(1)
+        colptr0_64[j] = A.colptr[j] - Int64(1)
     end
     @inbounds for k in 1:nnz_a
-        F.rowval0_64[k] = A.rowval[k] - Int64(1)
+        rowval0_64[k] = A.rowval[k] - Int64(1)
     end
 
     opts_ref = Ref(F.options)
     out_ref = Ref{Ptr{Cvoid}}(C_NULL)
     nzval = A.nzval
-    GC.@preserve F nzval opts_ref out_ref begin
-        ri_ptr = nnz_a == 0 ? Ptr{Int64}(C_NULL) : pointer(F.rowval0_64)
+    GC.@preserve F colptr0_64 rowval0_64 nzval opts_ref out_ref begin
+        ri_ptr = nnz_a == 0 ? Ptr{Int64}(C_NULL) : pointer(rowval0_64)
         v_ptr = nnz_a == 0 ? Ptr{Float64}(C_NULL) : pointer(nzval)
         rc = ccall(
             _FN_ANALYZE_I64[],
@@ -577,7 +580,7 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int64})
             (Int64, Int64, Ptr{Int64}, Ptr{Int64}, Ptr{Float64}, Ref{NativeLuOptions}, Ref{Ptr{Cvoid}}),
             Int64(n),
             Int64(nnz_a),
-            pointer(F.colptr0_64),
+            pointer(colptr0_64),
             ri_ptr,
             v_ptr,
             opts_ref,
@@ -586,8 +589,11 @@ function analyze!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int64})
         _check_status(rc, :native_lu_analyze_i64)
     end
 
+    # Swap handle and cached pattern arrays only after native analysis succeeds.
     old = @atomicswap F.handle = out_ref[]
     _c_free(old)
+    F.colptr0_64 = colptr0_64
+    F.rowval0_64 = rowval0_64
     F.n = n
     F.nnz = nnz_a
     F.use_i64 = true
@@ -598,7 +604,7 @@ end
 function factor!(F::NativeLuFactorization, vals::Vector{Float64})
     h = _require_handle(F, :native_lu_factor)
     length(vals) == F.nnz || throw(DimensionMismatch("vals length $(length(vals)) != nnz $(F.nnz)"))
-    GC.@preserve vals begin
+    GC.@preserve F vals begin
         v_ptr = F.nnz == 0 ? Ptr{Float64}(C_NULL) : pointer(vals)
         rc = ccall(_FN_FACTOR[], Int32, (Ptr{Cvoid}, Ptr{Float64}), h, v_ptr)
         _check_status(rc, :native_lu_factor)
@@ -610,7 +616,7 @@ end
 function refactor!(F::NativeLuFactorization, vals::Vector{Float64})
     h = _require_handle(F, :native_lu_refactor)
     length(vals) == F.nnz || throw(DimensionMismatch("vals length $(length(vals)) != nnz $(F.nnz)"))
-    GC.@preserve vals begin
+    GC.@preserve F vals begin
         v_ptr = F.nnz == 0 ? Ptr{Float64}(C_NULL) : pointer(vals)
         rc = ccall(_FN_REFACTOR[], Int32, (Ptr{Cvoid}, Ptr{Float64}), h, v_ptr)
         _check_status(rc, :native_lu_refactor)
@@ -623,28 +629,79 @@ function refactor!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int32})
     if isopen(F) && _pattern_matches_i32(F, A)
         return refactor!(F, A.nzval)
     end
-    analyze!(F, A)
-    return factor!(F, A.nzval)
+    tmp = NativeLuFactorization(F.options)
+    try
+        analyze!(tmp, A)
+        factor!(tmp, A.nzval)
+    catch
+        close(tmp)
+        rethrow()
+    end
+    new_h = @atomicswap tmp.handle = C_NULL
+    old_h = @atomicswap F.handle = new_h
+    _c_free(old_h)
+    F.colptr0 = tmp.colptr0
+    F.rowval0 = tmp.rowval0
+    F.n = tmp.n
+    F.nnz = tmp.nnz
+    F.use_i64 = false
+    F.factored = true
+    return F
 end
 
 function refactor!(F::NativeLuFactorization, A::SparseMatrixCSC{Float64, Int64})
     if isopen(F) && _pattern_matches_i64(F, A)
         return refactor!(F, A.nzval)
     end
-    analyze!(F, A)
-    return factor!(F, A.nzval)
+    tmp = NativeLuFactorization(F.options)
+    try
+        analyze!(tmp, A)
+        factor!(tmp, A.nzval)
+    catch
+        close(tmp)
+        rethrow()
+    end
+    new_h = @atomicswap tmp.handle = C_NULL
+    old_h = @atomicswap F.handle = new_h
+    _c_free(old_h)
+    F.colptr0_64 = tmp.colptr0_64
+    F.rowval0_64 = tmp.rowval0_64
+    F.n = tmp.n
+    F.nnz = tmp.nnz
+    F.use_i64 = true
+    F.factored = true
+    return F
 end
 
-function LinearAlgebra.lu(
+"""
+    native_lu(A::SparseMatrixCSC{Float64, Ti}; kwargs...) -> NativeLuFactorization
+
+Analyze and factorize a square real sparse CSC matrix `A` (`PAQ = LU`) using `native-lu`.
+Does not pirate `LinearAlgebra.lu(::SparseMatrixCSC)`.
+"""
+function native_lu(
     A::SparseMatrixCSC{Float64, Ti};
     kwargs...,
 ) where {Ti<:Union{Int32, Int64}}
     opts = NativeLuOptions(; kwargs...)
     F = NativeLuFactorization(opts)
-    analyze!(F, A)
-    factor!(F, A.nzval)
+    try
+        analyze!(F, A)
+        factor!(F, A.nzval)
+    catch
+        close(F)
+        rethrow()
+    end
     return F
 end
+
+"""
+    NativeLU.factorize(A::SparseMatrixCSC{Float64, Ti}; kwargs...) -> NativeLuFactorization
+
+Module-qualified alias for [`native_lu`](@ref) (does not pirate `LinearAlgebra.factorize`).
+"""
+factorize(A::SparseMatrixCSC{Float64, Ti}; kwargs...) where {Ti<:Union{Int32, Int64}} =
+    native_lu(A; kwargs...)
 
 function LinearAlgebra.lu!(
     F::NativeLuFactorization,
@@ -661,7 +718,7 @@ function LinearAlgebra.ldiv!(x::Vector{Float64}, F::NativeLuFactorization, b::Ve
     h = _require_handle(F, :native_lu_solve)
     length(b) == F.n && length(x) == F.n ||
         throw(DimensionMismatch("Expected vectors of length $(F.n)"))
-    GC.@preserve b x begin
+    GC.@preserve F b x begin
         rc = ccall(
             _FN_SOLVE[],
             Int32,
@@ -683,7 +740,7 @@ function LinearAlgebra.ldiv!(X::Matrix{Float64}, F::NativeLuFactorization, B::Ma
         throw(DimensionMismatch("Expected $(F.n)x$(size(B, 2)) matrices"))
     nrhs = size(B, 2)
     nrhs == 0 && return X
-    GC.@preserve B X begin
+    GC.@preserve F B X begin
         rc = ccall(
             _FN_SOLVE_MULTI[],
             Int32,
@@ -709,7 +766,7 @@ function LinearAlgebra.ldiv!(
     h = _require_handle(F, :native_lu_solve_transpose)
     length(b) == F.n && length(x) == F.n ||
         throw(DimensionMismatch("Expected vectors of length $(F.n)"))
-    GC.@preserve b x begin
+    GC.@preserve F b x begin
         rc = ccall(
             _FN_SOLVE_TRANSPOSE[],
             Int32,
@@ -734,7 +791,7 @@ function LinearAlgebra.ldiv!(
         throw(DimensionMismatch("Expected $(F.n)x$(size(B, 2)) matrices"))
     nrhs = size(B, 2)
     n = F.n
-    GC.@preserve B X begin
+    GC.@preserve F B X begin
         b_base = pointer(B)
         x_base = pointer(X)
         stride_bytes = n * sizeof(Float64)
@@ -791,8 +848,10 @@ end
 function stats(F::NativeLuFactorization)::NativeLuStats
     h = _require_handle(F, :native_lu_stats)
     st_ref = Ref(_zero_stats())
-    rc = ccall(_FN_STATS[], Int32, (Ptr{Cvoid}, Ref{NativeLuStats}), h, st_ref)
-    _check_status(rc, :native_lu_stats)
+    GC.@preserve F st_ref begin
+        rc = ccall(_FN_STATS[], Int32, (Ptr{Cvoid}, Ref{NativeLuStats}), h, st_ref)
+        _check_status(rc, :native_lu_stats)
+    end
     return st_ref[]
 end
 

@@ -135,7 +135,8 @@ int32_t native_lu_factor(
 );
 
 /*
- * Fast zero-allocation numerical refactorization for repeated Newton-Raphson / IPM steps.
+ * Fast numerical refactorization reusing the symbolic plan and numerical workspaces
+ * (minimizing allocation) for repeated Newton-Raphson / IPM steps.
  * Automatically falls back to full pivoting if any pivot becomes unstable.
  */
 int32_t native_lu_refactor(

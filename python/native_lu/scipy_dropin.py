@@ -211,10 +211,11 @@ def _to_canonical_csc(
 
 
 class NativeSuperLU:
-    """Factored general sparse matrix `P A Q = L U` compatible with `scipy.sparse.linalg.SuperLU`.
+    """Factored general sparse matrix `P A Q = L U` (solve-compatible with `scipy.sparse.linalg.SuperLU`).
 
-    Supports `.solve(rhs, trans='N')`, `.refactor(A_or_data)` (zero-alloc values-only fast path),
-    `.L`, `.U`, `.nnz`, `.shape`, `.stats`, `.close()`, and context manager protocol.
+    Supports `.solve(rhs, trans='N')`, `.refactor(A_or_data)` (reuses symbolic plan and numerical
+    workspaces on unchanged pattern), `.L`, `.U` (when exposed by backend; unavailable for BTF/FP32),
+    `.nnz`, `.shape`, `.stats`, `.close()`, and context manager protocol.
     """
 
     def __init__(
@@ -352,14 +353,16 @@ class NativeSuperLU:
         """Refactorize with updated numerical values.
 
         - If `A_or_data` is a 1-D array/sequence matching the analyzed `nnz`, invokes
-          `native_lu_refactor` directly with zero CSC conversion and zero allocation.
+          `native_lu_refactor` directly without CSC conversion, reusing the symbolic plan
+          and numerical workspaces.
         - If `A_or_data` is a sparse matrix/array with identical CSC pattern (and
           `reanalyze=False`), invokes `native_lu_refactor` on its `data` buffer directly.
-        - If the sparsity pattern changed (or `reanalyze=True`), re-analyzes and factors.
+        - If the sparsity pattern changed (or `reanalyze=True`), atomically analyzes and
+          factors a temporary native handle and swaps it into `self` only after
+          factorization succeeds (preserving the previous factorization on failure).
         """
         if self.closed:
             raise RuntimeError("NativeSuperLU handle has already been closed")
-        self._cached_lu = None
 
         if not sp.issparse(A_or_data):
             arr = np.asarray(A_or_data)
@@ -389,6 +392,7 @@ class NativeSuperLU:
                             dtype=np.float64,
                         )
                 self._stats = self._solver.refactor(arr)
+                self._cached_lu = None
                 return self
 
         n, indptr, indices, data, data_perm, dup_reduce_starts, allow_1d = _to_canonical_csc(
@@ -402,6 +406,7 @@ class NativeSuperLU:
         )
         if same_pattern:
             self._stats = self._solver.refactor(data)
+            self._cached_lu = None
             self._data_perm = (
                 np.array(data_perm, copy=True) if data_perm is not None else None
             )
@@ -412,8 +417,8 @@ class NativeSuperLU:
             )
             self._allow_1d_refactor = allow_1d
         else:
-            self._solver.analyze(n, indptr, indices, data)
-            self._stats = self._solver.factor(data)
+            self._stats = self._solver.analyze_and_factor(n, indptr, indices, data)
+            self._cached_lu = None
             self._n = n
             self._pattern_indptr = np.array(indptr, copy=True)
             self._pattern_indices = np.array(indices, copy=True)
