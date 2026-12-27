@@ -1,0 +1,29 @@
+{
+  "owner": "lab-native-lu",
+  "timestamp": "2026-12-27T14:34:48",
+  "command": [
+    "pwsh",
+    "-NoProfile",
+    "-Command",
+    "uv run --no-project --with mkl --with numpy --with scipy --with kvxopt python benches/verify_and_bench.py --manifest benches/manifest_heldout_unsym.json --tier all --include-fp32 --native-threads 1,8 --baselines mkl_pardiso_8t,mkl_pardiso_8t_ip24_10,klu,umfpack,faer_8t,scipy_superlu --repeats 3 --large-repeats 1 --warmup 1 --native-refactor-iters 3 --baseline-refactor-iters 3 --large-refactor-iters 3 --timeout 60 --run-tag v10_heldout_48 --csv-out benches/results_heldout_v10.csv --report-out benches/report_heldout_v10.md"
+  ],
+  "exit_code": 0,
+  "wall_s": 1695.3616,
+  "quiet_verified": true,
+  "pinned_physical_8c": true,
+  "high_priority": false,
+  "env_before": {
+    "cargo_count": 0,
+    "ram_free_gb": 37.0,
+    "ram_total_gb": 63.4,
+    "rustc_count": 0,
+    "cpu_pct": 12.9
+  },
+  "env_after": {
+    "cpu_pct": 11.8,
+    "cargo_count": 0,
+    "ram_total_gb": 63.4,
+    "ram_free_gb": 40.6,
+    "rustc_count": 0
+  }
+}

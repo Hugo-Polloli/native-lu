@@ -126,6 +126,15 @@ pub fn compute_ordering_with_matching(
                 (matched_edges as f64 / off_diag_a as f64).clamp(0.0, 1.0)
             };
             let avg_deg_sym = nnz_sym as f64 / n as f64;
+            let mut max_deg_sym = 0usize;
+            for j in 0..n {
+                let d = sym_ptr[j + 1] - sym_ptr[j];
+                if d > max_deg_sym {
+                    max_deg_sym = d;
+                }
+            }
+            let is_regular_mesh =
+                max_deg_sym <= 24 && (max_deg_sym as f64) <= 4.0 * avg_deg_sym.max(1.0);
 
             // When MC64 matching `row_to_col` is provided, matched pivots sit on the diagonal
             // and multifrontal LU factors G(P_m A Q + (P_m A Q)^T): AMD/ND on A+A^T beat COLAMD
@@ -139,54 +148,36 @@ pub fn compute_ordering_with_matching(
 
             if use_colamd_direct {
                 (colamd::compute_colamd_csc(csc), OrderingStrategy::Colamd)
-            } else if (n >= 8_000 && (6.5..=128.0).contains(&avg_deg_sym))
+            } else if (n >= 8_000 && (8.0..=128.0).contains(&avg_deg_sym))
                 || (n >= 4_000 && (18.0..=128.0).contains(&avg_deg_sym))
+                || (n >= 8_000 && (3.5..8.0).contains(&avg_deg_sym) && is_regular_mesh)
             {
                 // Large 2D/3D CFD, TCAD, chemical, electromagnetics, and structural meshes:
-                // parallel Multilevel Nested Dissection minimizes fill and maximizes
-                // top-level supernode parallelism.
-                (
-                    run_nd_compressed(n, &sym_ptr, &sym_row, num_threads),
-                    OrderingStrategy::NestedDissection,
-                )
-            } else if n >= 8_000 && (2.5..6.5).contains(&avg_deg_sym) {
-                // Sparse large graphs (avg_deg 2.5..6.5): distinguish tree-like power/circuit
-                // networks (e.g. hvdc1, circuit_4) where AMD already gets tiny fill (< 12*n) in
-                // milliseconds from true 2D/3D meshes where Nested Dissection cuts fill sharply.
-                // After exact twin compression, 3D-mesh-like graphs keep average degree >= 5
-                // and go straight to ND (skipping the AMD probe); circuit/power graphs compress
-                // or stay at degree < 5 and are probed.
-                let cg = try_compress_graph(n, &sym_ptr, &sym_row, COMPRESS_MIN_RATIO_ND);
-                let cdeg = match &cg {
-                    Some(c) => c.row_idx.len() as f64 / c.n_comp.max(1) as f64,
-                    None => avg_deg_sym,
-                };
-                if cdeg >= 5.0 {
-                    let perm = match &cg {
-                        Some(c) => c.expand_perm(&nd_aat::compute_nested_dissection_par(
-                            c.n_comp,
-                            &c.col_ptr,
-                            &c.row_idx,
-                            num_threads,
-                        )),
-                        None => nd_aat::compute_nested_dissection_par(
-                            n, &sym_ptr, &sym_row, num_threads,
-                        ),
-                    };
-                    (perm, OrderingStrategy::NestedDissection)
+                // parallel Multilevel Nested Dissection minimizes fill and maximizes top-level
+                // supernode parallelism. Regular low-degree stencils (e.g. 5-point/7-point
+                // tmt_unsym, chem_master1) have no identical twins and skip graph compression.
+                let perm = if max_deg_sym <= 8 {
+                    nd_aat::compute_nested_dissection_par(n, &sym_ptr, &sym_row, num_threads)
                 } else {
-                    let perm_amd = run_amd_compressed(n, &sym_ptr, &sym_row);
-                    let fill_amd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_amd);
-                    if fill_amd <= 12 * n {
-                        (perm_amd, OrderingStrategy::AmdAat)
+                    run_nd_compressed(n, &sym_ptr, &sym_row, num_threads)
+                };
+                (perm, OrderingStrategy::NestedDissection)
+            } else if n >= 8_000 && (2.5..8.0).contains(&avg_deg_sym) {
+                // Irregular / hub-bearing large sparse graphs (circuits/power/chem networks like
+                // dc1, trans4, scircuit, bayer01, hvdc1, circuit_4): probe fast AMD first; keep
+                // AMD whenever fill stays compact (`<= 40 * n`), avoiding expensive ND on hub
+                // graphs whose factor takes only milliseconds, while escalating to ND if fill explodes.
+                let perm_amd = run_amd_compressed(n, &sym_ptr, &sym_row);
+                let fill_amd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_amd);
+                if fill_amd <= 40 * n {
+                    (perm_amd, OrderingStrategy::AmdAat)
+                } else {
+                    let perm_nd = run_nd_compressed(n, &sym_ptr, &sym_row, num_threads);
+                    let fill_nd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_nd);
+                    if fill_nd < fill_amd {
+                        (perm_nd, OrderingStrategy::NestedDissection)
                     } else {
-                        let perm_nd = run_nd_compressed(n, &sym_ptr, &sym_row, num_threads);
-                        let fill_nd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_nd);
-                        if fill_nd < fill_amd {
-                            (perm_nd, OrderingStrategy::NestedDissection)
-                        } else {
-                            (perm_amd, OrderingStrategy::AmdAat)
-                        }
+                        (perm_amd, OrderingStrategy::AmdAat)
                     }
                 }
             } else if (256..4_000).contains(&n) && pattern_sym < 0.75 && avg_deg_sym < 16.0 {

@@ -17,8 +17,9 @@
 use std::time::Instant;
 
 use crate::kernel::dense_lu::{
-    dgemv_n_sub, dgemv_t_sub, dtrsm_left_lower_unit, dtrsm_left_lower_unit_t, dtrsm_left_upper,
-    dtrsm_left_upper_t, dtrsv_lower_unit, dtrsv_lower_unit_t, dtrsv_upper, dtrsv_upper_t,
+    dgemv_n_sub, dgemv_n_sub_par, dgemv_t_sub, dtrsm_left_lower_unit,
+    dtrsm_left_lower_unit_t, dtrsm_left_upper, dtrsm_left_upper_t, dtrsv_lower_unit,
+    dtrsv_lower_unit_par, dtrsv_lower_unit_t, dtrsv_upper, dtrsv_upper_par, dtrsv_upper_t,
 };
 use crate::kernel::gemm_avx512::{dgemm_sub, dgemm_sub_tn};
 use crate::matrix::CscMatrix;
@@ -26,8 +27,31 @@ use crate::numeric::gp_lu::GpFactors;
 use crate::numeric::klu_block::{
     BlockFactor, DenseBlockRef, KluBlockFactors, solve_dense_col_major,
 };
-use crate::numeric::multifrontal::{HybridFactors, LuFactors};
+use crate::numeric::multifrontal::{HybridFactors, LuFactors, MultifrontalBlockFactor};
+use crate::parallel::{DagPool, current_worker_id};
 use crate::types::{LuError, LuOptions};
+
+#[derive(Clone, Copy)]
+struct SyncMutPtr(*mut f64);
+unsafe impl Send for SyncMutPtr {}
+unsafe impl Sync for SyncMutPtr {}
+impl SyncMutPtr {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SyncConstPtr(*const f64);
+unsafe impl Send for SyncConstPtr {}
+unsafe impl Sync for SyncConstPtr {}
+impl SyncConstPtr {
+    #[inline(always)]
+    fn as_ptr(self) -> *const f64 {
+        self.0
+    }
+}
 
 /// Default backward-error threshold above which stalled classical IR triggers GMRES-IR.
 const DEFAULT_GMRES_TRIGGER_TOL: f64 = 1e-12;
@@ -157,6 +181,11 @@ pub struct SolveWorkspace {
     r_trial_lo: Vec<f64>,
     x_best: Vec<f64>,
     gmres: Option<GmresWorkspace>,
+
+    // Two-level parallel solve per-worker scratch buffers
+    par_p_acc: Vec<f64>,
+    par_front_a: Vec<f64>,
+    par_front_b: Vec<f64>,
 }
 
 impl SolveWorkspace {
@@ -312,6 +341,21 @@ impl SolveWorkspace {
     }
 
     #[inline]
+    fn ensure_par_solve(&mut self, n_threads: usize, num_p: usize, max_front: usize) {
+        let p_need = n_threads.saturating_mul(num_p);
+        if self.par_p_acc.len() < p_need {
+            self.par_p_acc.resize(p_need, 0.0);
+        }
+        let f_need = n_threads.saturating_mul(max_front);
+        if self.par_front_a.len() < f_need {
+            self.par_front_a.resize(f_need, 0.0);
+        }
+        if self.par_front_b.len() < f_need {
+            self.par_front_b.resize(f_need, 0.0);
+        }
+    }
+
+    #[inline]
     fn ensure_gmres(&mut self, n: usize, restart: usize, use_dd: bool) {
         if self.r_trial_hi.len() < n {
             self.r_trial_hi.resize(n, 0.0);
@@ -357,6 +401,9 @@ impl SolveWorkspace {
             + self.r_trial_hi.capacity()
             + self.r_trial_lo.capacity()
             + self.x_best.capacity()
+            + self.par_p_acc.capacity()
+            + self.par_front_a.capacity()
+            + self.par_front_b.capacity()
             + self.gmres.as_ref().map_or(0, GmresWorkspace::capacity_f64);
         let f32_cap = self.y_f32.capacity()
             + self.z_f32.capacity()
@@ -399,6 +446,28 @@ pub trait LinearFactor {
         apply_col_scale: bool,
         ws: &mut SolveWorkspace,
     ) -> Result<(), LuError>;
+    /// Single-RHS direct solve `M x = b` optionally using `pool` for parallel execution.
+    fn solve_once_par_ws(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        apply_row_scale: bool,
+        _pool: Option<&DagPool>,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), LuError> {
+        self.solve_once_ws(b, x, apply_row_scale, ws)
+    }
+    /// Single-RHS direct transpose solve `M^T x = b` optionally using `pool` for parallel execution.
+    fn solve_transpose_once_par_ws(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        apply_col_scale: bool,
+        _pool: Option<&DagPool>,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), LuError> {
+        self.solve_transpose_once_ws(b, x, apply_col_scale, ws)
+    }
     /// Multi-RHS direct solve `M X = B` (`nrhs` column-major columns of length `n`).
     fn solve_multi_rhs_once_ws(
         &self,
@@ -598,6 +667,630 @@ pub fn solve_multifrontal_once_ws(
     // 4. Unpermute via perm_c and apply column scaling D_c: x[perm_c[j]] = d_c[perm_c[j]] * z[j]
     let use_cs = factors.col_scale.len() == n;
     if use_cs {
+        for j in 0..n {
+            let orig = factors.perm_c[j];
+            x[orig] = factors.col_scale[orig] * ws.z[j];
+        }
+    } else {
+        for j in 0..n {
+            x[factors.perm_c[j]] = ws.z[j];
+        }
+    }
+
+    Ok(())
+}
+
+/// Two-level parallel single-RHS multifrontal solve `M x = b` using `DagPool`:
+/// - Phase F1: independent leaf subtrees run in parallel writing disjoint rows of `ws.y`
+///   directly and accumulating ancestor top-tree updates into thread-private `par_p_acc`
+///   (zero atomics, zero locks).
+/// - Phase F2: top-tree fronts run bottom-up with intra-front parallel TRSV + GEMV.
+/// - Phase B1: top-tree fronts run top-down with intra-front parallel GEMV + TRSV.
+/// - Phase B2: independent leaf subtrees run top-down in parallel writing disjoint `ws.z`.
+pub fn solve_multifrontal_once_par_ws(
+    factors: &LuFactors,
+    b: &[f64],
+    x: &mut [f64],
+    apply_row_scale: bool,
+    pool: &DagPool,
+    ws: &mut SolveWorkspace,
+) -> Result<(), LuError> {
+    if pool.num_threads() <= 1 {
+        return solve_multifrontal_once_ws(factors, b, x, apply_row_scale, ws);
+    }
+    let Some(sched) = factors.solve_sched.as_ref() else {
+        return solve_multifrontal_once_ws(factors, b, x, apply_row_scale, ws);
+    };
+
+    let n = factors.n;
+    if b.len() != n || x.len() != n {
+        return Err(LuError::DimensionMismatch(format!(
+            "solve_multifrontal_once_par_ws mismatch: n={n}, b={}, x={}",
+            b.len(),
+            x.len()
+        )));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    check_rhs_finite(b)?;
+
+    let max_f = multifrontal_max_front(factors);
+    let n_threads = pool.num_threads();
+    let num_p = sched.p_orig_row.len();
+    ws.ensure_single(n, max_f);
+
+    // 1. Apply row scaling D_r and row permutation perm_r into `ws.y`
+    let use_rs = apply_row_scale && factors.row_scale.len() == n;
+    if n >= 262_144 {
+        let y_p = SyncMutPtr(ws.y.as_mut_ptr());
+        let b_p = SyncConstPtr(b.as_ptr());
+        let perm_r = &factors.perm_r;
+        let row_scale = &factors.row_scale;
+        let chunk = (n.div_ceil(n_threads)).max(4096);
+        pool.parallel_for_chunks(n, chunk, |i0, i1| unsafe {
+            let yp = y_p.as_ptr();
+            let bp = b_p.as_ptr();
+            if use_rs {
+                for i in i0..i1 {
+                    let orig = *perm_r.get_unchecked(i);
+                    *yp.add(i) = *row_scale.get_unchecked(orig) * *bp.add(orig);
+                }
+            } else {
+                for i in i0..i1 {
+                    *yp.add(i) = *bp.add(*perm_r.get_unchecked(i));
+                }
+            }
+        });
+    } else if use_rs {
+        for i in 0..n {
+            let orig = factors.perm_r[i];
+            ws.y[i] = factors.row_scale[orig] * b[orig];
+        }
+    } else {
+        for i in 0..n {
+            ws.y[i] = b[factors.perm_r[i]];
+        }
+    }
+
+    // 2. Phase F1: Parallel independent leaf subtrees (forward L solve)
+    if !sched.leaf_ranges.is_empty() {
+        ws.ensure_par_solve(n_threads, num_p, max_f);
+        ws.par_p_acc[..n_threads * num_p].fill(0.0);
+
+        let y_p = SyncMutPtr(ws.y.as_mut_ptr());
+        let p_acc_p = SyncMutPtr(ws.par_p_acc.as_mut_ptr());
+        let fa_p = SyncMutPtr(ws.par_front_a.as_mut_ptr());
+        let fb_p = SyncMutPtr(ws.par_front_b.as_mut_ptr());
+        let fronts = &factors.fronts;
+        let leaf_ranges = &sched.leaf_ranges;
+        let p_row_id = &sched.p_row_id;
+
+        pool.parallel_for_weighted(&sched.leaf_weights, |leaf_idx| {
+            let tid = current_worker_id().min(n_threads - 1);
+            let (lo, hi) = leaf_ranges[leaf_idx];
+            let yp = y_p.as_ptr();
+            let my_p_acc = unsafe { p_acc_p.as_ptr().add(tid * num_p) };
+            let my_fa = unsafe {
+                std::slice::from_raw_parts_mut(fa_p.as_ptr().add(tid * max_f), max_f)
+            };
+            let my_fb = unsafe {
+                std::slice::from_raw_parts_mut(fb_p.as_ptr().add(tid * max_f), max_f)
+            };
+
+            for f in &fronts[lo..hi] {
+                let k = f.k_elim;
+                if k == 0 {
+                    continue;
+                }
+                let m_f = f.m_f;
+                let m2 = m_f - k;
+
+                if k == 1 {
+                    let y0 = unsafe { *yp.add(f.front_rows[0]) };
+                    if m2 > 0 && y0 != 0.0 {
+                        let l21 = &f.lu_panel[1..m_f];
+                        for i in 0..m2 {
+                            let r = f.front_rows[1 + i];
+                            let delta = -(l21[i] * y0);
+                            let pid = p_row_id[r];
+                            if pid == u32::MAX {
+                                unsafe { *yp.add(r) += delta; }
+                            } else {
+                                unsafe { *my_p_acc.add(pid as usize) += delta; }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if k == 2 {
+                    let y0 = unsafe { *yp.add(f.front_rows[0]) };
+                    let y1 = unsafe { *yp.add(f.front_rows[1]) } - f.lu_panel[1] * y0;
+                    unsafe { *yp.add(f.front_rows[1]) = y1; }
+                    if m2 > 0 {
+                        let c0 = &f.lu_panel[2..m_f];
+                        let c1 = &f.lu_panel[m_f + 2..2 * m_f];
+                        for i in 0..m2 {
+                            let r = f.front_rows[2 + i];
+                            let delta = -(c0[i] * y0 + c1[i] * y1);
+                            let pid = p_row_id[r];
+                            if pid == u32::MAX {
+                                unsafe { *yp.add(r) += delta; }
+                            } else {
+                                unsafe { *my_p_acc.add(pid as usize) += delta; }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let y1 = &mut my_fa[..k];
+                for r in 0..k {
+                    y1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                }
+                dtrsv_lower_unit(k, &f.lu_panel, m_f, y1);
+                for r in 0..k {
+                    unsafe { *yp.add(f.front_rows[r]) = y1[r]; }
+                }
+
+                if m2 > 0 {
+                    let upd = &mut my_fb[..m2];
+                    upd.fill(0.0);
+                    dgemv_n_sub(m2, k, &f.lu_panel[k..], m_f, y1, upd);
+                    for i in 0..m2 {
+                        let r = f.front_rows[k + i];
+                        let pid = p_row_id[r];
+                        if pid == u32::MAX {
+                            unsafe { *yp.add(r) += upd[i]; }
+                        } else {
+                            unsafe { *my_p_acc.add(pid as usize) += upd[i]; }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Reduce thread-private top-tree updates into `ws.y`
+        for t in 0..n_threads {
+            let acc = &ws.par_p_acc[t * num_p..(t + 1) * num_p];
+            for pid in 0..num_p {
+                let v = acc[pid];
+                if v != 0.0 {
+                    ws.y[sched.p_orig_row[pid]] += v;
+                }
+            }
+        }
+    }
+
+    // 3. Phase F2: Top-tree forward substitution with depth-level parallel waves + intra-front BLAS-2
+    if !sched.top_levels.is_empty() {
+        ws.ensure_par_solve(n_threads, num_p, max_f);
+        let p_row_id = &sched.p_row_id;
+        for d in (0..sched.top_levels.len()).rev() {
+            let level = &sched.top_levels[d];
+            if level.is_empty() {
+                continue;
+            }
+            let weights = &sched.top_level_weights[d];
+            let level_work: f64 = weights.iter().sum();
+            let prefix_d = sched.p_row_prefix[d];
+
+            if level.len() >= 2 && level_work >= 131_072.0 {
+                if prefix_d > 0 {
+                    ws.par_p_acc[..n_threads * prefix_d].fill(0.0);
+                }
+                let y_p = SyncMutPtr(ws.y.as_mut_ptr());
+                let p_acc_p = SyncMutPtr(ws.par_p_acc.as_mut_ptr());
+                let fa_p = SyncMutPtr(ws.par_front_a.as_mut_ptr());
+                let fb_p = SyncMutPtr(ws.par_front_b.as_mut_ptr());
+                let fronts = &factors.fronts;
+
+                pool.parallel_for_weighted(weights, |li| {
+                    let s = level[li];
+                    let f = &fronts[s];
+                    let k = f.k_elim;
+                    if k == 0 {
+                        return;
+                    }
+                    let m_f = f.m_f;
+                    let m2 = m_f - k;
+                    let tid = current_worker_id().min(n_threads - 1);
+                    let yp = y_p.as_ptr();
+                    let my_p_acc = unsafe { p_acc_p.as_ptr().add(tid * prefix_d) };
+                    let my_fa = unsafe {
+                        std::slice::from_raw_parts_mut(fa_p.as_ptr().add(tid * max_f), max_f)
+                    };
+                    let my_fb = unsafe {
+                        std::slice::from_raw_parts_mut(fb_p.as_ptr().add(tid * max_f), max_f)
+                    };
+
+                    let y1 = &mut my_fa[..k];
+                    for r in 0..k {
+                        y1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                    }
+                    dtrsv_lower_unit(k, &f.lu_panel, m_f, y1);
+                    for r in 0..k {
+                        unsafe { *yp.add(f.front_rows[r]) = y1[r]; }
+                    }
+                    if m2 > 0 {
+                        let upd = &mut my_fb[..m2];
+                        upd.fill(0.0);
+                        dgemv_n_sub(m2, k, &f.lu_panel[k..], m_f, y1, upd);
+                        for i in 0..m2 {
+                            let pid = p_row_id[f.front_rows[k + i]] as usize;
+                            unsafe { *my_p_acc.add(pid) += upd[i]; }
+                        }
+                    }
+                });
+
+                if prefix_d > 0 {
+                    for t in 0..n_threads {
+                        let acc = &ws.par_p_acc[t * prefix_d..(t + 1) * prefix_d];
+                        for pid in 0..prefix_d {
+                            let v = acc[pid];
+                            if v != 0.0 {
+                                ws.y[sched.p_orig_row[pid]] += v;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &s in level {
+                    let f = &factors.fronts[s];
+                    let k = f.k_elim;
+                    if k == 0 {
+                        continue;
+                    }
+                    let m_f = f.m_f;
+                    let m2 = m_f - k;
+                    if k == 1 {
+                        let y0 = ws.y[f.front_rows[0]];
+                        if m2 > 0 && y0 != 0.0 {
+                            let l21 = &f.lu_panel[1..m_f];
+                            for i in 0..m2 {
+                                ws.y[f.front_rows[1 + i]] -= l21[i] * y0;
+                            }
+                        }
+                        continue;
+                    }
+                    if k == 2 {
+                        let y0 = ws.y[f.front_rows[0]];
+                        let y1 = ws.y[f.front_rows[1]] - f.lu_panel[1] * y0;
+                        ws.y[f.front_rows[1]] = y1;
+                        if m2 > 0 {
+                            let c0 = &f.lu_panel[2..m_f];
+                            let c1 = &f.lu_panel[m_f + 2..2 * m_f];
+                            for i in 0..m2 {
+                                ws.y[f.front_rows[2 + i]] -= c0[i] * y0 + c1[i] * y1;
+                            }
+                        }
+                        continue;
+                    }
+                    let y1 = &mut ws.front_a[..k];
+                    for r in 0..k {
+                        y1[r] = ws.y[f.front_rows[r]];
+                    }
+                    dtrsv_lower_unit_par(k, &f.lu_panel, m_f, y1, pool);
+                    for r in 0..k {
+                        ws.y[f.front_rows[r]] = y1[r];
+                    }
+                    if m2 > 0 {
+                        let upd = &mut ws.front_b[..m2];
+                        upd.fill(0.0);
+                        dgemv_n_sub_par(m2, k, &f.lu_panel[k..], m_f, y1, upd, pool);
+                        for i in 0..m2 {
+                            ws.y[f.front_rows[k + i]] += upd[i];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for &s in &sched.top_nodes {
+            let f = &factors.fronts[s];
+            let k = f.k_elim;
+            if k == 0 {
+                continue;
+            }
+            let m_f = f.m_f;
+            let m2 = m_f - k;
+
+            if k == 1 {
+                let y0 = ws.y[f.front_rows[0]];
+                if m2 > 0 && y0 != 0.0 {
+                    let l21 = &f.lu_panel[1..m_f];
+                    for i in 0..m2 {
+                        ws.y[f.front_rows[1 + i]] -= l21[i] * y0;
+                    }
+                }
+                continue;
+            }
+            if k == 2 {
+                let y0 = ws.y[f.front_rows[0]];
+                let y1 = ws.y[f.front_rows[1]] - f.lu_panel[1] * y0;
+                ws.y[f.front_rows[1]] = y1;
+                if m2 > 0 {
+                    let c0 = &f.lu_panel[2..m_f];
+                    let c1 = &f.lu_panel[m_f + 2..2 * m_f];
+                    for i in 0..m2 {
+                        ws.y[f.front_rows[2 + i]] -= c0[i] * y0 + c1[i] * y1;
+                    }
+                }
+                continue;
+            }
+
+            let y1 = &mut ws.front_a[..k];
+            for r in 0..k {
+                y1[r] = ws.y[f.front_rows[r]];
+            }
+            dtrsv_lower_unit_par(k, &f.lu_panel, m_f, y1, pool);
+            for r in 0..k {
+                ws.y[f.front_rows[r]] = y1[r];
+            }
+
+            if m2 > 0 {
+                let upd = &mut ws.front_b[..m2];
+                upd.fill(0.0);
+                dgemv_n_sub_par(m2, k, &f.lu_panel[k..], m_f, y1, upd, pool);
+                for i in 0..m2 {
+                    ws.y[f.front_rows[k + i]] += upd[i];
+                }
+            }
+        }
+    }
+
+    // 4. Phase B1: Top-tree backward substitution with depth-level parallel waves (zero reduction!)
+    if !sched.top_levels.is_empty() {
+        for d in 0..sched.top_levels.len() {
+            let level = &sched.top_levels[d];
+            if level.is_empty() {
+                continue;
+            }
+            let weights = &sched.top_level_weights[d];
+            let level_work: f64 = weights.iter().sum();
+
+            if level.len() >= 2 && level_work >= 131_072.0 {
+                let y_ro = SyncConstPtr(ws.y.as_ptr());
+                let z_p = SyncMutPtr(ws.z.as_mut_ptr());
+                let fa_p = SyncMutPtr(ws.par_front_a.as_mut_ptr());
+                let fb_p = SyncMutPtr(ws.par_front_b.as_mut_ptr());
+                let fronts = &factors.fronts;
+
+                pool.parallel_for_weighted(weights, |li| {
+                    let s = level[li];
+                    let f = &fronts[s];
+                    let k = f.k_elim;
+                    if k == 0 {
+                        return;
+                    }
+                    let m_f = f.m_f;
+                    let n2 = f.n_f - k;
+                    let tid = current_worker_id().min(n_threads - 1);
+                    let yp = y_ro.as_ptr();
+                    let zp = z_p.as_ptr();
+                    let my_fa = unsafe {
+                        std::slice::from_raw_parts_mut(fa_p.as_ptr().add(tid * max_f), max_f)
+                    };
+                    let my_fb = unsafe {
+                        std::slice::from_raw_parts_mut(fb_p.as_ptr().add(tid * max_f), max_f)
+                    };
+
+                    let w1 = &mut my_fa[..k];
+                    for r in 0..k {
+                        w1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                    }
+                    if n2 > 0 {
+                        let z2 = &mut my_fb[..n2];
+                        for j in 0..n2 {
+                            z2[j] = unsafe { *zp.add(f.front_cols[k + j]) };
+                        }
+                        dgemv_n_sub(k, n2, &f.u12, k, z2, w1);
+                    }
+                    dtrsv_upper(k, &f.lu_panel, m_f, w1);
+                    for r in 0..k {
+                        unsafe { *zp.add(f.front_cols[r]) = w1[r]; }
+                    }
+                });
+            } else {
+                for &s in level {
+                    let f = &factors.fronts[s];
+                    let k = f.k_elim;
+                    if k == 0 {
+                        continue;
+                    }
+                    let m_f = f.m_f;
+                    let n2 = f.n_f - k;
+                    if k == 1 {
+                        let mut w0 = ws.y[f.front_rows[0]];
+                        for j in 0..n2 {
+                            w0 -= f.u12[j] * ws.z[f.front_cols[1 + j]];
+                        }
+                        ws.z[f.front_cols[0]] = w0 / f.lu_panel[0];
+                        continue;
+                    }
+                    if k == 2 {
+                        let mut w0 = ws.y[f.front_rows[0]];
+                        let mut w1 = ws.y[f.front_rows[1]];
+                        for j in 0..n2 {
+                            let zj = ws.z[f.front_cols[2 + j]];
+                            w0 -= f.u12[2 * j] * zj;
+                            w1 -= f.u12[2 * j + 1] * zj;
+                        }
+                        let z1 = w1 / f.lu_panel[m_f + 1];
+                        let z0 = (w0 - f.lu_panel[m_f] * z1) / f.lu_panel[0];
+                        ws.z[f.front_cols[0]] = z0;
+                        ws.z[f.front_cols[1]] = z1;
+                        continue;
+                    }
+                    let w1 = &mut ws.front_a[..k];
+                    for r in 0..k {
+                        w1[r] = ws.y[f.front_rows[r]];
+                    }
+                    if n2 > 0 {
+                        let z2 = &mut ws.front_b[..n2];
+                        for j in 0..n2 {
+                            z2[j] = ws.z[f.front_cols[k + j]];
+                        }
+                        dgemv_n_sub_par(k, n2, &f.u12, k, z2, w1, pool);
+                    }
+                    dtrsv_upper_par(k, &f.lu_panel, m_f, w1, pool);
+                    for r in 0..k {
+                        ws.z[f.front_cols[r]] = w1[r];
+                    }
+                }
+            }
+        }
+    } else {
+        for &s in sched.top_nodes.iter().rev() {
+            let f = &factors.fronts[s];
+            let k = f.k_elim;
+            if k == 0 {
+                continue;
+            }
+            let m_f = f.m_f;
+            let n2 = f.n_f - k;
+
+            if k == 1 {
+                let mut w0 = ws.y[f.front_rows[0]];
+                for j in 0..n2 {
+                    w0 -= f.u12[j] * ws.z[f.front_cols[1 + j]];
+                }
+                ws.z[f.front_cols[0]] = w0 / f.lu_panel[0];
+                continue;
+            }
+            if k == 2 {
+                let mut w0 = ws.y[f.front_rows[0]];
+                let mut w1 = ws.y[f.front_rows[1]];
+                for j in 0..n2 {
+                    let zj = ws.z[f.front_cols[2 + j]];
+                    w0 -= f.u12[2 * j] * zj;
+                    w1 -= f.u12[2 * j + 1] * zj;
+                }
+                let z1 = w1 / f.lu_panel[m_f + 1];
+                let z0 = (w0 - f.lu_panel[m_f] * z1) / f.lu_panel[0];
+                ws.z[f.front_cols[0]] = z0;
+                ws.z[f.front_cols[1]] = z1;
+                continue;
+            }
+
+            let w1 = &mut ws.front_a[..k];
+            for r in 0..k {
+                w1[r] = ws.y[f.front_rows[r]];
+            }
+
+            if n2 > 0 {
+                let z2 = &mut ws.front_b[..n2];
+                for j in 0..n2 {
+                    z2[j] = ws.z[f.front_cols[k + j]];
+                }
+                dgemv_n_sub_par(k, n2, &f.u12, k, z2, w1, pool);
+            }
+
+            dtrsv_upper_par(k, &f.lu_panel, m_f, w1, pool);
+            for r in 0..k {
+                ws.z[f.front_cols[r]] = w1[r];
+            }
+        }
+    }
+
+    // 5. Phase B2: Parallel independent leaf subtrees (backward U solve, zero reduction needed!)
+    if !sched.leaf_ranges.is_empty() {
+        let y_ro = SyncConstPtr(ws.y.as_ptr());
+        let z_p = SyncMutPtr(ws.z.as_mut_ptr());
+        let fa_p = SyncMutPtr(ws.par_front_a.as_mut_ptr());
+        let fb_p = SyncMutPtr(ws.par_front_b.as_mut_ptr());
+        let fronts = &factors.fronts;
+        let leaf_ranges = &sched.leaf_ranges;
+
+        pool.parallel_for_weighted(&sched.leaf_weights, |leaf_idx| {
+            let tid = current_worker_id().min(n_threads - 1);
+            let (lo, hi) = leaf_ranges[leaf_idx];
+            let yp = y_ro.as_ptr();
+            let zp = z_p.as_ptr();
+            let my_fa = unsafe {
+                std::slice::from_raw_parts_mut(fa_p.as_ptr().add(tid * max_f), max_f)
+            };
+            let my_fb = unsafe {
+                std::slice::from_raw_parts_mut(fb_p.as_ptr().add(tid * max_f), max_f)
+            };
+
+            for f in fronts[lo..hi].iter().rev() {
+                let k = f.k_elim;
+                if k == 0 {
+                    continue;
+                }
+                let m_f = f.m_f;
+                let n2 = f.n_f - k;
+
+                if k == 1 {
+                    let mut w0 = unsafe { *yp.add(f.front_rows[0]) };
+                    for j in 0..n2 {
+                        w0 -= f.u12[j] * unsafe { *zp.add(f.front_cols[1 + j]) };
+                    }
+                    unsafe { *zp.add(f.front_cols[0]) = w0 / f.lu_panel[0]; }
+                    continue;
+                }
+                if k == 2 {
+                    let mut w0 = unsafe { *yp.add(f.front_rows[0]) };
+                    let mut w1 = unsafe { *yp.add(f.front_rows[1]) };
+                    for j in 0..n2 {
+                        let zj = unsafe { *zp.add(f.front_cols[2 + j]) };
+                        w0 -= f.u12[2 * j] * zj;
+                        w1 -= f.u12[2 * j + 1] * zj;
+                    }
+                    let z1 = w1 / f.lu_panel[m_f + 1];
+                    let z0 = (w0 - f.lu_panel[m_f] * z1) / f.lu_panel[0];
+                    unsafe {
+                        *zp.add(f.front_cols[0]) = z0;
+                        *zp.add(f.front_cols[1]) = z1;
+                    }
+                    continue;
+                }
+
+                let w1 = &mut my_fa[..k];
+                for r in 0..k {
+                    w1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                }
+
+                if n2 > 0 {
+                    let z2 = &mut my_fb[..n2];
+                    for j in 0..n2 {
+                        z2[j] = unsafe { *zp.add(f.front_cols[k + j]) };
+                    }
+                    dgemv_n_sub(k, n2, &f.u12, k, z2, w1);
+                }
+
+                dtrsv_upper(k, &f.lu_panel, m_f, w1);
+                for r in 0..k {
+                    unsafe { *zp.add(f.front_cols[r]) = w1[r]; }
+                }
+            }
+        });
+    }
+
+    // 6. Unpermute via perm_c and apply column scaling D_c into `x`
+    let use_cs = factors.col_scale.len() == n;
+    if n >= 262_144 {
+        let z_ro = SyncConstPtr(ws.z.as_ptr());
+        let x_p = SyncMutPtr(x.as_mut_ptr());
+        let perm_c = &factors.perm_c;
+        let col_scale = &factors.col_scale;
+        let chunk = (n.div_ceil(n_threads)).max(4096);
+        pool.parallel_for_chunks(n, chunk, |j0, j1| unsafe {
+            let zp = z_ro.as_ptr();
+            let xp = x_p.as_ptr();
+            if use_cs {
+                for j in j0..j1 {
+                    let orig = *perm_c.get_unchecked(j);
+                    *xp.add(orig) = *col_scale.get_unchecked(orig) * *zp.add(j);
+                }
+            } else {
+                for j in j0..j1 {
+                    *xp.add(*perm_c.get_unchecked(j)) = *zp.add(j);
+                }
+            }
+        });
+    } else if use_cs {
         for j in 0..n {
             let orig = factors.perm_c[j];
             x[orig] = factors.col_scale[orig] * ws.z[j];
@@ -1087,6 +1780,23 @@ impl LinearFactor for LuFactors {
     }
 
     #[inline]
+    fn solve_once_par_ws(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        apply_row_scale: bool,
+        pool: Option<&DagPool>,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), LuError> {
+        match pool {
+            Some(p) if p.num_threads() > 1 => {
+                solve_multifrontal_once_par_ws(self, b, x, apply_row_scale, p, ws)
+            }
+            _ => solve_multifrontal_once_ws(self, b, x, apply_row_scale, ws),
+        }
+    }
+
+    #[inline]
     fn solve_transpose_once_ws(
         &self,
         b: &[f64],
@@ -1534,6 +2244,18 @@ pub fn solve_btf_once_ws(
     apply_row_scale: bool,
     ws: &mut SolveWorkspace,
 ) -> Result<(), LuError> {
+    solve_btf_once_par_ws(factors, b, x, apply_row_scale, None, ws)
+}
+
+/// Parallel-aware single-RHS BTF solve `A x = b` forwarding `pool` to large multifrontal blocks.
+pub fn solve_btf_once_par_ws(
+    factors: &KluBlockFactors,
+    b: &[f64],
+    x: &mut [f64],
+    apply_row_scale: bool,
+    pool: Option<&DagPool>,
+    ws: &mut SolveWorkspace,
+) -> Result<(), LuError> {
     let n = factors.n;
     if b.len() != n || x.len() != n {
         return Err(LuError::DimensionMismatch(format!(
@@ -1584,8 +2306,12 @@ pub fn solve_btf_once_ws(
                 )?;
             }
             BlockFactor::Multifrontal(mf) => {
-                if let Some(lu_f) = mf.as_any().downcast_ref::<LuFactors>() {
-                    // Reuse workspace buffers for zero-alloc inner multifrontal solve.
+                let lu_opt: Option<&LuFactors> = mf
+                    .as_any()
+                    .downcast_ref::<MultifrontalBlockFactor>()
+                    .map(|mbf| &mbf.factors)
+                    .or_else(|| mf.as_any().downcast_ref::<LuFactors>());
+                if let Some(lu_f) = lu_opt {
                     let dim = end - start;
                     let mut tmp_b = std::mem::take(&mut ws.btf_block_work);
                     let mut tmp_x = std::mem::take(&mut ws.batch_block_b);
@@ -1596,13 +2322,23 @@ pub fn solve_btf_once_ws(
                         tmp_x.resize(dim, 0.0);
                     }
                     tmp_b[..dim].copy_from_slice(&ws.btf_rhs[start..end]);
-                    let res = solve_multifrontal_once_ws(
-                        lu_f,
-                        &tmp_b[..dim],
-                        &mut tmp_x[..dim],
-                        true,
-                        ws,
-                    );
+                    let res = match pool {
+                        Some(p) if p.num_threads() > 1 => solve_multifrontal_once_par_ws(
+                            lu_f,
+                            &tmp_b[..dim],
+                            &mut tmp_x[..dim],
+                            true,
+                            p,
+                            ws,
+                        ),
+                        _ => solve_multifrontal_once_ws(
+                            lu_f,
+                            &tmp_b[..dim],
+                            &mut tmp_x[..dim],
+                            true,
+                            ws,
+                        ),
+                    };
                     if res.is_ok() {
                         ws.btf_sol[start..end].copy_from_slice(&tmp_x[..dim]);
                     }
@@ -1972,6 +2708,18 @@ impl LinearFactor for KluBlockFactors {
     }
 
     #[inline]
+    fn solve_once_par_ws(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        apply_row_scale: bool,
+        pool: Option<&DagPool>,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), LuError> {
+        solve_btf_once_par_ws(self, b, x, apply_row_scale, pool, ws)
+    }
+
+    #[inline]
     fn solve_transpose_once_ws(
         &self,
         b: &[f64],
@@ -2037,6 +2785,34 @@ impl LinearFactor for HybridFactors {
             HybridFactors::Multifrontal { factors, .. } => {
                 solve_multifrontal_once_ws(factors, b, x, apply_row_scale, ws)
             }
+            HybridFactors::SparseGp {
+                factors,
+                row_scale,
+                col_scale,
+                ..
+            } => solve_gp_once_ws(factors, row_scale, col_scale, b, x, apply_row_scale, ws),
+        }
+    }
+
+    #[inline]
+    fn solve_once_par_ws(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        apply_row_scale: bool,
+        pool: Option<&DagPool>,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), LuError> {
+        match self {
+            HybridFactors::BtfKlu { factors, .. } => {
+                solve_btf_once_par_ws(factors, b, x, apply_row_scale, pool, ws)
+            }
+            HybridFactors::Multifrontal { factors, .. } => match pool {
+                Some(p) if p.num_threads() > 1 => {
+                    solve_multifrontal_once_par_ws(factors, b, x, apply_row_scale, p, ws)
+                }
+                _ => solve_multifrontal_once_ws(factors, b, x, apply_row_scale, ws),
+            },
             HybridFactors::SparseGp {
                 factors,
                 row_scale,
@@ -2711,11 +3487,16 @@ impl Default for GmresIrOptions {
 impl GmresIrOptions {
     /// Derive [`GmresIrOptions`] from [`LuOptions`].
     pub fn from_lu_options(opts: &LuOptions) -> Self {
+        let target = if opts.ir_tol > 0.0 {
+            (opts.ir_tol * 0.25).min(opts.ir_tol)
+        } else {
+            1e-14
+        };
         Self {
             max_classical_ir_steps: opts.ir_max_iters,
             ir_tol: opts.ir_tol,
             gmres_trigger_tol: opts.ir_tol,
-            target_berr: opts.ir_tol.min(1e-14),
+            target_berr: target,
             use_gmres_fallback: opts.use_gmres_ir,
             ..Self::default()
         }
@@ -2754,6 +3535,7 @@ fn gmres_cycle<F: LinearFactor + ?Sized>(
     inner_rel_tol: f64,
     equilibrate: bool,
     transpose: bool,
+    pool: Option<&DagPool>,
     gws: &mut GmresWorkspace,
     solve_ws: &mut SolveWorkspace,
 ) -> Result<(usize, usize, f64), LuError> {
@@ -2805,9 +3587,9 @@ fn gmres_cycle<F: LinearFactor + ?Sized>(
             let vj = &gws.v[j * n..(j + 1) * n];
             let zj = &mut gws.z[j * n..(j + 1) * n];
             if transpose {
-                factors.solve_transpose_once_ws(vj, zj, !use_scale, solve_ws)?;
+                factors.solve_transpose_once_par_ws(vj, zj, !use_scale, pool, solve_ws)?;
             } else {
-                factors.solve_once_ws(vj, zj, !use_scale, solve_ws)?;
+                factors.solve_once_par_ws(vj, zj, !use_scale, pool, solve_ws)?;
             }
         }
 
@@ -2957,6 +3739,8 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     opts: &GmresIrOptions,
     transpose: bool,
     skip_berr_when_zero_steps: bool,
+    pool: Option<&DagPool>,
+    cached_a_inf: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
     let n = a.n_cols;
@@ -2988,9 +3772,9 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     };
 
     if transpose {
-        factors.solve_transpose_once_ws(b, x, true, ws)?;
+        factors.solve_transpose_once_par_ws(b, x, true, pool, ws)?;
     } else {
-        factors.solve_once_ws(b, x, true, ws)?;
+        factors.solve_once_par_ws(b, x, true, pool, ws)?;
     }
 
     if zero_steps_fast {
@@ -2998,14 +3782,28 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     }
 
     ws.ensure_ir(n, 0);
-    let (a_inf, b_inf, mut best_berr) = compute_backward_error_and_inf_norm(
-        a,
-        x,
-        b,
-        &mut ws.ax_buf[..n],
-        &mut ws.row_sums[..n],
-        transpose,
-    );
+    let (a_inf, b_inf, mut best_berr) = if let Some(cached) = cached_a_inf {
+        let b_inf = vec_inf_norm(b);
+        let berr = compute_backward_error_with_norms(
+            a,
+            x,
+            b,
+            &mut ws.ax_buf[..n],
+            cached,
+            b_inf,
+            transpose,
+        );
+        (cached, b_inf, berr)
+    } else {
+        compute_backward_error_and_inf_norm(
+            a,
+            x,
+            b,
+            &mut ws.ax_buf[..n],
+            &mut ws.row_sums[..n],
+            transpose,
+        )
+    };
 
     if let Some(t0) = t_direct {
         report.direct_solve_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3045,9 +3843,9 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             }
 
             let solve_res = if transpose {
-                factors.solve_transpose_once_ws(&r_tmp[..n], &mut dx_tmp[..n], true, ws)
+                factors.solve_transpose_once_par_ws(&r_tmp[..n], &mut dx_tmp[..n], true, pool, ws)
             } else {
-                factors.solve_once_ws(&r_tmp[..n], &mut dx_tmp[..n], true, ws)
+                factors.solve_once_par_ws(&r_tmp[..n], &mut dx_tmp[..n], true, pool, ws)
             };
 
             if solve_res.is_err() {
@@ -3172,7 +3970,11 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     let mut r_lo = std::mem::take(&mut ws.r_lo);
     let mut r_trial_lo = std::mem::take(&mut ws.r_trial_lo);
 
-    let mut cur_berr = if opts.use_dd_residual {
+    // Use fast f64 residual while `best_berr > 1e-13` (10x faster than double-double SpMV on
+    // large matrices like `pre2`), escalating to exact 106-bit DD residual only when needed.
+    let mut use_dd_now = opts.use_dd_residual && (!best_berr.is_finite() || best_berr <= 1e-13 || opts.target_berr < 1e-13);
+
+    let mut cur_berr = if use_dd_now {
         compute_backward_error_dd_res(
             a,
             x,
@@ -3207,9 +4009,9 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
 
     for _ in 0..opts.max_gmres_outer_steps {
         let inner_rel_tol = if best_berr_work > opts.target_berr {
-            (opts.target_berr / cur_berr.max(1e-300) * 0.05).clamp(1e-14, 1e-3)
+            (opts.target_berr / cur_berr.max(1e-300) * 0.2).clamp(1e-12, 0.05)
         } else {
-            1e-5
+            1e-4
         };
 
         let cycle_res = gmres_cycle(
@@ -3220,6 +4022,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             inner_rel_tol,
             equil_active,
             transpose,
+            pool,
             &mut gws,
             ws,
         );
@@ -3234,8 +4037,9 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             if equil_active && !tried_unequilibrated && best_berr_work > opts.ir_tol {
                 equil_active = false;
                 tried_unequilibrated = true;
+                use_dd_now = opts.use_dd_residual;
                 x.copy_from_slice(&x_best[..n]);
-                cur_berr = if opts.use_dd_residual {
+                cur_berr = if use_dd_now {
                     compute_backward_error_dd_res(
                         a,
                         x,
@@ -3260,7 +4064,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             x_trial[i] = x[i] + dx[i];
         }
 
-        let trial_berr = if opts.use_dd_residual {
+        let trial_berr = if use_dd_now {
             compute_backward_error_dd_res(
                 a,
                 &x_trial[..n],
@@ -3296,7 +4100,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
         if berr_improved_best || eq_improved {
             x.copy_from_slice(&x_trial[..n]);
             r_hi[..n].copy_from_slice(&r_trial_hi[..n]);
-            if opts.use_dd_residual {
+            if use_dd_now {
                 r_lo[..n].copy_from_slice(&r_trial_lo[..n]);
             }
             cur_berr = trial_berr;
@@ -3308,14 +4112,32 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             }
         } else {
             stale_cycles += 1;
+            if !use_dd_now && opts.use_dd_residual && best_berr_work > opts.ir_tol {
+                use_dd_now = true;
+                x.copy_from_slice(&x_best[..n]);
+                cur_berr = compute_backward_error_dd_res(
+                    a,
+                    x,
+                    b,
+                    &mut r_hi[..n],
+                    &mut r_lo[..n],
+                    a_inf,
+                    b_inf,
+                    transpose,
+                );
+                cur_eq_norm = weighted_l2_norm(&r_hi[..n], equil_active);
+                stale_cycles = 0;
+                continue;
+            }
             // On matrices with 20-decade D_r scaling (e.g. lhr71), equilibrated GMRES
             // minimizes ||D_r r||_2 and can stall before unweighted ||r||_inf reaches ir_tol.
             // Switch to unweighted right-preconditioned GMRES from x_best to polish remaining rows!
             if equil_active && !tried_unequilibrated && best_berr_work > opts.ir_tol {
                 equil_active = false;
                 tried_unequilibrated = true;
+                use_dd_now = opts.use_dd_residual;
                 x.copy_from_slice(&x_best[..n]);
-                cur_berr = if opts.use_dd_residual {
+                cur_berr = if use_dd_now {
                     compute_backward_error_dd_res(
                         a,
                         x,
@@ -3378,7 +4200,7 @@ pub fn solve_with_gmres_ir_ws<F: LinearFactor + ?Sized>(
     transpose: bool,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    solve_with_gmres_ir_core(a, factors, b, x, opts, transpose, false, ws)
+    solve_with_gmres_ir_core(a, factors, b, x, opts, transpose, false, None, None, ws)
 }
 
 /// Solve `A x = b` with full hybrid Classical IR + DD-GMRES-IR telemetry.
@@ -3393,6 +4215,42 @@ pub fn solve_with_gmres_ir<F: LinearFactor + ?Sized>(
     solve_with_gmres_ir_ws(a, factors, b, x, opts, false, &mut ws)
 }
 
+/// Parallel-aware IR + GMRES-IR solver with optional cached `||op(A)||_inf` norm.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_with_ir_par_ws<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &LuOptions,
+    pool: Option<&DagPool>,
+    cached_a_inf: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(usize, f64), LuError> {
+    let gmres_opts = GmresIrOptions::from_lu_options(opts);
+    let (steps, berr, _) =
+        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, false, true, pool, cached_a_inf, ws)?;
+    Ok((steps, berr))
+}
+
+/// Parallel-aware transpose IR + GMRES-IR solver with optional cached `||A^T||_inf`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_transpose_with_ir_par_ws<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &LuOptions,
+    pool: Option<&DagPool>,
+    cached_a_one: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(usize, f64), LuError> {
+    let gmres_opts = GmresIrOptions::from_lu_options(opts);
+    let (steps, berr, _) =
+        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, true, true, pool, cached_a_one, ws)?;
+    Ok((steps, berr))
+}
+
 /// Solve `A x = b` with iterative refinement (and automatic GMRES-IR fallback when
 /// `opts.use_gmres_ir` is enabled), reusing `ws`.
 ///
@@ -3405,10 +4263,7 @@ pub fn solve_with_ir_ws<F: LinearFactor + ?Sized>(
     opts: &LuOptions,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64), LuError> {
-    let gmres_opts = GmresIrOptions::from_lu_options(opts);
-    let (steps, berr, _) =
-        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, false, true, ws)?;
-    Ok((steps, berr))
+    solve_with_ir_par_ws(a, factors, b, x, opts, None, None, ws)
 }
 
 /// Solve `A x = b` with iterative refinement (allocates a temporary workspace).
@@ -3432,10 +4287,7 @@ pub fn solve_transpose_with_ir_ws<F: LinearFactor + ?Sized>(
     opts: &LuOptions,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64), LuError> {
-    let gmres_opts = GmresIrOptions::from_lu_options(opts);
-    let (steps, berr, _) =
-        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, true, true, ws)?;
-    Ok((steps, berr))
+    solve_transpose_with_ir_par_ws(a, factors, b, x, opts, None, None, ws)
 }
 
 /// Solve `A^T x = b` with iterative refinement.
@@ -3509,8 +4361,18 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
         }
 
         // Run classical IR + GMRES-IR starting from the already-computed BLAS-3 solution.
-        let (steps, berr, _) =
-            solve_with_gmres_ir_core(a, factors, b_col, x_col, &gmres_opts, false, false, ws)?;
+        let (steps, berr, _) = solve_with_gmres_ir_core(
+            a,
+            factors,
+            b_col,
+            x_col,
+            &gmres_opts,
+            false,
+            false,
+            None,
+            Some(a_inf),
+            ws,
+        )?;
         if steps > max_steps {
             max_steps = steps;
         }
@@ -3619,6 +4481,7 @@ mod tests {
                 n,
                 ..LuStats::default()
             },
+            solve_sched: None,
         };
         (a, factors)
     }

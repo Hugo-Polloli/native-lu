@@ -680,7 +680,12 @@ def main() -> int:
                 if not mtx_path.exists():
                     res = {"status": "missing", "error": f"file not found: {mtx_path}"}
                 elif bname.startswith("mkl_pardiso"):
-                    t = int(bname.split("_")[-1].rstrip("t")) if bname.endswith("t") else 8
+                    par_fac = 0
+                    base_part = bname
+                    if "_ip24_" in bname:
+                        base_part, pf_str = bname.rsplit("_ip24_", 1)
+                        par_fac = int(pf_str)
+                    t = int(base_part.split("_")[-1].rstrip("t")) if base_part.endswith("t") else 8
                     res = mpb.run_single_isolated(
                         mtx_path,
                         threads=t,
@@ -689,6 +694,7 @@ def main() -> int:
                         refactor_iters=eff_base_ref,
                         adaptive_sec=args.adaptive_sec,
                         ordering=3,
+                        par_fac=par_fac,
                         timeout_s=args.timeout,
                     )
                 elif bname in ("scipy_superlu", "umfpack", "klu"):

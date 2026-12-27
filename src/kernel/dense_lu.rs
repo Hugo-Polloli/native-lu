@@ -583,7 +583,7 @@ mod simd_f64 {
         }
     }
 
-    /// 4-column unrolled AVX-512 `y[0..m] -= A[0..m, 0..n] * x[0..n]`.
+    /// 8-column unrolled AVX-512 `y[0..m] -= A[0..m, 0..n] * x[0..n]`.
     #[target_feature(enable = "avx512f,fma")]
     pub unsafe fn dgemv_n_sub_avx512(
         m: usize,
@@ -599,6 +599,81 @@ mod simd_f64 {
             while i0 < m {
                 let i1 = (i0 + ROW_BLK).min(m);
                 let mut j = 0usize;
+                while j + 8 <= n {
+                    let v0 = _mm512_set1_pd(*x.add(j));
+                    let v1 = _mm512_set1_pd(*x.add(j + 1));
+                    let v2 = _mm512_set1_pd(*x.add(j + 2));
+                    let v3 = _mm512_set1_pd(*x.add(j + 3));
+                    let v4 = _mm512_set1_pd(*x.add(j + 4));
+                    let v5 = _mm512_set1_pd(*x.add(j + 5));
+                    let v6 = _mm512_set1_pd(*x.add(j + 6));
+                    let v7 = _mm512_set1_pd(*x.add(j + 7));
+                    let a0 = a.add(j * lda);
+                    let a1 = a.add((j + 1) * lda);
+                    let a2 = a.add((j + 2) * lda);
+                    let a3 = a.add((j + 3) * lda);
+                    let a4 = a.add((j + 4) * lda);
+                    let a5 = a.add((j + 5) * lda);
+                    let a6 = a.add((j + 6) * lda);
+                    let a7 = a.add((j + 7) * lda);
+                    let mut i = i0;
+                    while i + 16 <= i1 {
+                        let mut r0 = _mm512_loadu_pd(y.add(i));
+                        let mut r1 = _mm512_loadu_pd(y.add(i + 8));
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a0.add(i)), v0, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a0.add(i + 8)), v0, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a1.add(i)), v1, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a1.add(i + 8)), v1, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a2.add(i)), v2, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a2.add(i + 8)), v2, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a3.add(i)), v3, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a3.add(i + 8)), v3, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a4.add(i)), v4, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a4.add(i + 8)), v4, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a5.add(i)), v5, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a5.add(i + 8)), v5, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a6.add(i)), v6, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a6.add(i + 8)), v6, r1);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a7.add(i)), v7, r0);
+                        r1 = _mm512_fnmadd_pd(_mm512_loadu_pd(a7.add(i + 8)), v7, r1);
+                        _mm512_storeu_pd(y.add(i), r0);
+                        _mm512_storeu_pd(y.add(i + 8), r1);
+                        i += 16;
+                    }
+                    while i + 8 <= i1 {
+                        let mut r0 = _mm512_loadu_pd(y.add(i));
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a0.add(i)), v0, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a1.add(i)), v1, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a2.add(i)), v2, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a3.add(i)), v3, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a4.add(i)), v4, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a5.add(i)), v5, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a6.add(i)), v6, r0);
+                        r0 = _mm512_fnmadd_pd(_mm512_loadu_pd(a7.add(i)), v7, r0);
+                        _mm512_storeu_pd(y.add(i), r0);
+                        i += 8;
+                    }
+                    if i < i1 {
+                        let (s0, s1, s2, s3) =
+                            (*x.add(j), *x.add(j + 1), *x.add(j + 2), *x.add(j + 3));
+                        let (s4, s5, s6, s7) =
+                            (*x.add(j + 4), *x.add(j + 5), *x.add(j + 6), *x.add(j + 7));
+                        while i < i1 {
+                            let mut r = *y.add(i);
+                            r = (-*a0.add(i)).mul_add(s0, r);
+                            r = (-*a1.add(i)).mul_add(s1, r);
+                            r = (-*a2.add(i)).mul_add(s2, r);
+                            r = (-*a3.add(i)).mul_add(s3, r);
+                            r = (-*a4.add(i)).mul_add(s4, r);
+                            r = (-*a5.add(i)).mul_add(s5, r);
+                            r = (-*a6.add(i)).mul_add(s6, r);
+                            r = (-*a7.add(i)).mul_add(s7, r);
+                            *y.add(i) = r;
+                            i += 1;
+                        }
+                    }
+                    j += 8;
+                }
                 while j + 4 <= n {
                     let v0 = _mm512_set1_pd(*x.add(j));
                     let v1 = _mm512_set1_pd(*x.add(j + 1));
@@ -653,6 +728,143 @@ mod simd_f64 {
                     j += 1;
                 }
                 i0 = i1;
+            }
+        }
+    }
+
+    /// 4-column unrolled AVX2 `y[0..m] -= A[0..m, 0..n] * x[0..n]`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dgemv_n_sub_avx2(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        x: *const f64,
+        y: *mut f64,
+    ) {
+        const ROW_BLK: usize = 512;
+        unsafe {
+            let mut i0 = 0usize;
+            while i0 < m {
+                let i1 = (i0 + ROW_BLK).min(m);
+                let mut j = 0usize;
+                while j + 4 <= n {
+                    let v0 = _mm256_set1_pd(*x.add(j));
+                    let v1 = _mm256_set1_pd(*x.add(j + 1));
+                    let v2 = _mm256_set1_pd(*x.add(j + 2));
+                    let v3 = _mm256_set1_pd(*x.add(j + 3));
+                    let a0 = a.add(j * lda);
+                    let a1 = a.add((j + 1) * lda);
+                    let a2 = a.add((j + 2) * lda);
+                    let a3 = a.add((j + 3) * lda);
+                    let mut i = i0;
+                    while i + 8 <= i1 {
+                        let mut r0 = _mm256_loadu_pd(y.add(i));
+                        let mut r1 = _mm256_loadu_pd(y.add(i + 4));
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a0.add(i)), v0, r0);
+                        r1 = _mm256_fnmadd_pd(_mm256_loadu_pd(a0.add(i + 4)), v0, r1);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a1.add(i)), v1, r0);
+                        r1 = _mm256_fnmadd_pd(_mm256_loadu_pd(a1.add(i + 4)), v1, r1);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a2.add(i)), v2, r0);
+                        r1 = _mm256_fnmadd_pd(_mm256_loadu_pd(a2.add(i + 4)), v2, r1);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a3.add(i)), v3, r0);
+                        r1 = _mm256_fnmadd_pd(_mm256_loadu_pd(a3.add(i + 4)), v3, r1);
+                        _mm256_storeu_pd(y.add(i), r0);
+                        _mm256_storeu_pd(y.add(i + 4), r1);
+                        i += 8;
+                    }
+                    while i + 4 <= i1 {
+                        let mut r0 = _mm256_loadu_pd(y.add(i));
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a0.add(i)), v0, r0);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a1.add(i)), v1, r0);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a2.add(i)), v2, r0);
+                        r0 = _mm256_fnmadd_pd(_mm256_loadu_pd(a3.add(i)), v3, r0);
+                        _mm256_storeu_pd(y.add(i), r0);
+                        i += 4;
+                    }
+                    let (s0, s1, s2, s3) = (*x.add(j), *x.add(j + 1), *x.add(j + 2), *x.add(j + 3));
+                    while i < i1 {
+                        let mut r = *y.add(i);
+                        r = (-*a0.add(i)).mul_add(s0, r);
+                        r = (-*a1.add(i)).mul_add(s1, r);
+                        r = (-*a2.add(i)).mul_add(s2, r);
+                        r = (-*a3.add(i)).mul_add(s3, r);
+                        *y.add(i) = r;
+                        i += 1;
+                    }
+                    j += 4;
+                }
+                while j < n {
+                    let s0 = *x.add(j);
+                    if s0 != 0.0 {
+                        axpy_sub_avx2(i1 - i0, s0, a.add(j * lda + i0), y.add(i0));
+                    }
+                    j += 1;
+                }
+                i0 = i1;
+            }
+        }
+    }
+
+    /// 4-column unrolled AVX2 `y[0..n] -= A[0..m, 0..n]^T * x[0..m]`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dgemv_t_sub_avx2(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        x: *const f64,
+        y: *mut f64,
+    ) {
+        unsafe {
+            let mut j = 0usize;
+            while j + 4 <= n {
+                let a0 = a.add(j * lda);
+                let a1 = a.add((j + 1) * lda);
+                let a2 = a.add((j + 2) * lda);
+                let a3 = a.add((j + 3) * lda);
+                let mut s0 = _mm256_setzero_pd();
+                let mut s1 = _mm256_setzero_pd();
+                let mut s2 = _mm256_setzero_pd();
+                let mut s3 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    let xv = _mm256_loadu_pd(x.add(i));
+                    s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0.add(i)), xv, s0);
+                    s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a1.add(i)), xv, s1);
+                    s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a2.add(i)), xv, s2);
+                    s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a3.add(i)), xv, s3);
+                    i += 4;
+                }
+                let mut b0 = [0.0f64; 4];
+                let mut b1 = [0.0f64; 4];
+                let mut b2 = [0.0f64; 4];
+                let mut b3 = [0.0f64; 4];
+                _mm256_storeu_pd(b0.as_mut_ptr(), s0);
+                _mm256_storeu_pd(b1.as_mut_ptr(), s1);
+                _mm256_storeu_pd(b2.as_mut_ptr(), s2);
+                _mm256_storeu_pd(b3.as_mut_ptr(), s3);
+                let mut r0: f64 = b0.iter().sum();
+                let mut r1: f64 = b1.iter().sum();
+                let mut r2: f64 = b2.iter().sum();
+                let mut r3: f64 = b3.iter().sum();
+                while i < m {
+                    let xv = *x.add(i);
+                    r0 = (*a0.add(i)).mul_add(xv, r0);
+                    r1 = (*a1.add(i)).mul_add(xv, r1);
+                    r2 = (*a2.add(i)).mul_add(xv, r2);
+                    r3 = (*a3.add(i)).mul_add(xv, r3);
+                    i += 1;
+                }
+                *y.add(j) -= r0;
+                *y.add(j + 1) -= r1;
+                *y.add(j + 2) -= r2;
+                *y.add(j + 3) -= r3;
+                j += 4;
+            }
+            while j < n {
+                *y.add(j) -= dot_avx2(m, a.add(j * lda), x);
+                j += 1;
             }
         }
     }
@@ -1442,9 +1654,16 @@ unsafe fn dgemv_n_sub_raw(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if level == SimdLevel::Avx512 && m >= 8 {
-        unsafe { simd_f64::dgemv_n_sub_avx512(m, n, a, lda, x, y) };
-        return;
+    match level {
+        SimdLevel::Avx512 if m >= 8 => {
+            unsafe { simd_f64::dgemv_n_sub_avx512(m, n, a, lda, x, y) };
+            return;
+        }
+        SimdLevel::Avx2 if m >= 4 => {
+            unsafe { simd_f64::dgemv_n_sub_avx2(m, n, a, lda, x, y) };
+            return;
+        }
+        _ => {}
     }
     for j in 0..n {
         let xj = unsafe { *x.add(j) };
@@ -1452,6 +1671,82 @@ unsafe fn dgemv_n_sub_raw(
             unsafe { axpy_sub_f64(level, m, xj, a.add(j * lda), y) };
         }
     }
+}
+
+/// Parallel `y[0..m] -= A[0..m, 0..n] * x[0..n]` via [`DagPool`].
+///
+/// Uses disjoint row slabs for tall matrices (`m >= n`) and contiguous column slabs with a tiny
+/// thread-local reduction for wide matrices (`n > m`, such as multifrontal `U12` blocks).
+pub fn dgemv_n_sub_par(
+    m: usize,
+    n: usize,
+    a: &[f64],
+    lda: usize,
+    x: &[f64],
+    y: &mut [f64],
+    pool: &DagPool,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= (n - 1) * lda + m);
+    let level = active_simd_level();
+    let work = m.saturating_mul(n);
+    let nt = pool.num_threads();
+    if nt <= 1 || work < 393_216 {
+        unsafe {
+            dgemv_n_sub_raw(level, m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        }
+        return;
+    }
+    if n > m && n >= 256 && m <= 2048 {
+        let n_chunks = nt.min(n / 64).max(1);
+        if n_chunks > 1 {
+            let mut acc = vec![0.0_f64; n_chunks * m];
+            let a_p = SyncConstPtr(a.as_ptr());
+            let x_p = SyncConstPtr(x.as_ptr());
+            let acc_p = SyncMutPtr(acc.as_mut_ptr());
+            pool.parallel_for_chunks(n_chunks, 1, |c0, c1| {
+                for c in c0..c1 {
+                    let j0 = (c * n) / n_chunks;
+                    let j1 = ((c + 1) * n) / n_chunks;
+                    if j1 > j0 {
+                        unsafe {
+                            dgemv_n_sub_raw(
+                                level,
+                                m,
+                                j1 - j0,
+                                a_p.ptr().add(j0 * lda),
+                                lda,
+                                x_p.ptr().add(j0),
+                                acc_p.ptr().add(c * m),
+                            );
+                        }
+                    }
+                }
+            });
+            for c in 0..n_chunks {
+                let src = &acc[c * m..(c + 1) * m];
+                for i in 0..m {
+                    y[i] += src[i];
+                }
+            }
+            return;
+        }
+    }
+    if m < 256 {
+        unsafe {
+            dgemv_n_sub_raw(level, m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        }
+        return;
+    }
+    let a_p = SyncConstPtr(a.as_ptr());
+    let x_p = SyncConstPtr(x.as_ptr());
+    let y_p = SyncMutPtr(y.as_mut_ptr());
+    let chunk = (m.div_ceil(nt)).max(64);
+    pool.parallel_for_chunks(m, chunk, |i0, i1| unsafe {
+        dgemv_n_sub_raw(level, i1 - i0, n, a_p.ptr().add(i0), lda, x_p.ptr(), y_p.ptr().add(i0));
+    });
 }
 
 /// Computes `y[0..n] -= A[0..m, 0..n]^T * x[0..m]` (col-major `A` with stride `lda >= m`).
@@ -1465,6 +1760,45 @@ pub fn dgemv_t_sub(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut
     unsafe {
         dgemv_t_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
     }
+}
+
+/// Parallel `y[0..n] -= A[0..m, 0..n]^T * x[0..m]` across disjoint column slabs via [`DagPool`].
+pub fn dgemv_t_sub_par(
+    m: usize,
+    n: usize,
+    a: &[f64],
+    lda: usize,
+    x: &[f64],
+    y: &mut [f64],
+    pool: &DagPool,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(lda >= m && x.len() >= m && y.len() >= n && a.len() >= (n - 1) * lda + m);
+    let level = active_simd_level();
+    let work = m.saturating_mul(n);
+    if pool.num_threads() <= 1 || n < 128 || work < 393_216 {
+        unsafe {
+            dgemv_t_sub_raw(level, m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        }
+        return;
+    }
+    let a_p = SyncConstPtr(a.as_ptr());
+    let x_p = SyncConstPtr(x.as_ptr());
+    let y_p = SyncMutPtr(y.as_mut_ptr());
+    let chunk = (n.div_ceil(pool.num_threads())).max(32);
+    pool.parallel_for_chunks(n, chunk, |j0, j1| unsafe {
+        dgemv_t_sub_raw(
+            level,
+            m,
+            j1 - j0,
+            a_p.ptr().add(j0 * lda),
+            lda,
+            x_p.ptr(),
+            y_p.ptr().add(j0),
+        );
+    });
 }
 
 #[inline]
@@ -1481,14 +1815,126 @@ unsafe fn dgemv_t_sub_raw(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if level == SimdLevel::Avx512 && m >= 8 {
-        unsafe { simd_f64::dgemv_t_sub_avx512(m, n, a, lda, x, y) };
-        return;
+    match level {
+        SimdLevel::Avx512 if m >= 8 => {
+            unsafe { simd_f64::dgemv_t_sub_avx512(m, n, a, lda, x, y) };
+            return;
+        }
+        SimdLevel::Avx2 if m >= 4 => {
+            unsafe { simd_f64::dgemv_t_sub_avx2(m, n, a, lda, x, y) };
+            return;
+        }
+        _ => {}
     }
     for j in 0..n {
         unsafe {
             *y.add(j) -= dot_f64(level, m, a.add(j * lda), x);
         }
+    }
+}
+
+/// Parallel `L * x = x` (unit lower triangular col-major) using [`DagPool`] on large trailing GEMVs.
+pub fn dtrsv_lower_unit_par(n: usize, l: &[f64], ldl: usize, x: &mut [f64], pool: &DagPool) {
+    if n <= 1 {
+        return;
+    }
+    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    let level = active_simd_level();
+    if pool.num_threads() <= 1 || n < 768 {
+        unsafe { dtrsv_lower_unit_raw(level, n, l.as_ptr(), ldl, x.as_mut_ptr()) };
+        return;
+    }
+    let nb = 192usize;
+    let l_ptr = l.as_ptr();
+    let x_ptr = x.as_mut_ptr();
+    let mut k0 = 0usize;
+    while k0 < n {
+        let k1 = (k0 + nb).min(n);
+        let kb = k1 - k0;
+        unsafe {
+            dtrsv_lower_unit_raw(level, kb, l_ptr.add(k0 * ldl + k0), ldl, x_ptr.add(k0));
+        }
+        let rem = n - k1;
+        if rem > 0 {
+            if rem >= 256 && rem.saturating_mul(kb) >= 393_216 {
+                let a_p = SyncConstPtr(unsafe { l_ptr.add(k0 * ldl + k1) });
+                let x_src = SyncConstPtr(unsafe { x_ptr.add(k0) });
+                let y_dst = SyncMutPtr(unsafe { x_ptr.add(k1) });
+                let chunk = (rem.div_ceil(pool.num_threads())).max(64);
+                pool.parallel_for_chunks(rem, chunk, |i0, i1| unsafe {
+                    dgemv_n_sub_raw(
+                        level,
+                        i1 - i0,
+                        kb,
+                        a_p.ptr().add(i0),
+                        ldl,
+                        x_src.ptr(),
+                        y_dst.ptr().add(i0),
+                    );
+                });
+            } else {
+                unsafe {
+                    dgemv_n_sub_raw(
+                        level,
+                        rem,
+                        kb,
+                        l_ptr.add(k0 * ldl + k1),
+                        ldl,
+                        x_ptr.add(k0),
+                        x_ptr.add(k1),
+                    );
+                }
+            }
+        }
+        k0 = k1;
+    }
+}
+
+/// Parallel `U * x = x` (upper triangular col-major) using [`DagPool`] on large trailing GEMVs.
+pub fn dtrsv_upper_par(n: usize, u: &[f64], ldu: usize, x: &mut [f64], pool: &DagPool) {
+    if n == 0 {
+        return;
+    }
+    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    let level = active_simd_level();
+    if pool.num_threads() <= 1 || n < 768 {
+        unsafe { dtrsv_upper_raw(level, n, u.as_ptr(), ldu, x.as_mut_ptr()) };
+        return;
+    }
+    let nb = 192usize;
+    let u_ptr = u.as_ptr();
+    let x_ptr = x.as_mut_ptr();
+    let mut k1 = n;
+    while k1 > 0 {
+        let k0 = k1.saturating_sub(nb);
+        let kb = k1 - k0;
+        unsafe {
+            dtrsv_upper_raw(level, kb, u_ptr.add(k0 * ldu + k0), ldu, x_ptr.add(k0));
+        }
+        if k0 > 0 {
+            if k0 >= 256 && k0.saturating_mul(kb) >= 393_216 {
+                let a_p = SyncConstPtr(unsafe { u_ptr.add(k0 * ldu) });
+                let x_src = SyncConstPtr(unsafe { x_ptr.add(k0) });
+                let y_dst = SyncMutPtr(x_ptr);
+                let chunk = (k0.div_ceil(pool.num_threads())).max(64);
+                pool.parallel_for_chunks(k0, chunk, |i0, i1| unsafe {
+                    dgemv_n_sub_raw(
+                        level,
+                        i1 - i0,
+                        kb,
+                        a_p.ptr().add(i0),
+                        ldu,
+                        x_src.ptr(),
+                        y_dst.ptr().add(i0),
+                    );
+                });
+            } else {
+                unsafe {
+                    dgemv_n_sub_raw(level, k0, kb, u_ptr.add(k0 * ldu), ldu, x_ptr.add(k0), x_ptr);
+                }
+            }
+        }
+        k1 = k0;
     }
 }
 

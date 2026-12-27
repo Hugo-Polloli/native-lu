@@ -460,14 +460,19 @@ pub fn mc64_match_and_scale_with_workspace(
             max_norm = max_norm.max(cm);
         }
     }
-    let spread_big = min_norm.is_finite() && min_norm > 0.0 && (max_norm / min_norm) > 1e4;
+    let spread = if min_norm.is_finite() && min_norm > 0.0 {
+        max_norm / min_norm
+    } else {
+        1.0
+    };
+    let spread_big = spread > 1e4;
+    let spread_extreme = spread > 1e12;
     if lap.on {
-        lap.parts
-            .push(("log10_spread", (max_norm / min_norm).log10()));
+        lap.parts.push(("log10_spread", spread.log10()));
     }
     let scan_budget_unwarmed = (SCAN_BUDGET_FACTOR * nnz as u64).saturating_add(SCAN_BUDGET_FLOOR);
 
-    let mut attempt = 0u32;
+    let mut attempt = if spread_extreme { 1u32 } else { 0u32 };
     let (matched, dead_components, use_ruiz_warm) = loop {
         let use_ruiz_warm = spread_big && attempt == 1;
         let scan_budget = if spread_big && attempt == 0 {
@@ -509,7 +514,7 @@ pub fn mc64_match_and_scale_with_workspace(
                     ws.pre_col_scale[i] = (1.0 / cm.sqrt()).clamp(1e-250, 1e250);
                 }
             }
-            for _sweep in 0..3 {
+            for _sweep in 0..4 {
                 ws.row_max.fill(0.0);
                 let mut max_dev = 0.0_f64;
                 for j in 0..n {
@@ -628,16 +633,35 @@ pub fn mc64_match_and_scale_with_workspace(
         }
 
         lap.mark("costs");
-        // Arrow-aware sparse-first column ordering:
-        // - On arrow matrices (very high max degree vs average), sort by increasing degree.
-        // - Otherwise preserve natural spatial locality while placing degree-1 (Karp-Sipser) columns
-        //   first in natural order so they immediately claim their unique rows.
+        // Arrow-aware sparse-first column ordering preserving spatial locality:
+        // - On arrow matrices (hub columns), bucket into 4 ascending degree bands in natural
+        //   column order so sparse columns match first without random DRAM thrashing.
+        // - Otherwise place degree-1 (Karp-Sipser) columns first in natural order.
         let avg_deg = total_active_nnz / n_active_cols.max(1);
         let is_arrow = max_col_deg > 64 && max_col_deg > 16 * avg_deg.max(1);
         if is_arrow {
-            ws.col_order.extend(0..n as u32);
-            let degs = &ws.col_active_deg;
-            ws.col_order.sort_unstable_by_key(|&j| degs[j as usize]);
+            for j in 0..n {
+                if ws.col_active_deg[j] <= 1 {
+                    ws.col_order.push(j as u32);
+                }
+            }
+            for j in 0..n {
+                let d = ws.col_active_deg[j];
+                if (2..=4).contains(&d) {
+                    ws.col_order.push(j as u32);
+                }
+            }
+            for j in 0..n {
+                let d = ws.col_active_deg[j];
+                if (5..=16).contains(&d) {
+                    ws.col_order.push(j as u32);
+                }
+            }
+            for j in 0..n {
+                if ws.col_active_deg[j] > 16 {
+                    ws.col_order.push(j as u32);
+                }
+            }
         } else {
             for j in 0..n {
                 if ws.col_active_deg[j] == 1 {
@@ -953,24 +977,22 @@ pub fn mc64_match_and_scale_with_workspace(
                         let j = j_u32 as usize;
                         ensure_col!(j);
                         let vj = ws.v[j];
+                        let di_minus_vj = di - vj;
                         let sp = col_ptr[j];
                         let ep = col_ptr[j + 1];
                         edge_scans += (ep - sp) as u64;
                         for k in sp..ep {
                             let cost = ws.edge_cost[k];
-                            if !cost.is_finite() {
+                            let i2 = row_idx[k];
+                            let nd = (cost - ws.u[i2] + di_minus_vj).max(di);
+                            if !(nd < lsp) {
                                 continue;
                             }
-                            let i2 = row_idx[k];
                             if ws.visited[i2] || ws.dead_row[i2] {
                                 continue;
                             }
-                            let rc = (cost - ws.u[i2] - vj).max(0.0);
-                            let nd = di + rc;
-                            if nd >= lsp {
-                                continue;
-                            }
                             let i2_u32 = i2 as u32;
+                            let rc = nd - di;
                             if ws.row_match[i2] == UNMATCHED {
                                 lsp = nd;
                                 best_row = i2_u32;

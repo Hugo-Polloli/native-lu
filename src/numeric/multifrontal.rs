@@ -34,7 +34,7 @@ use crate::ordering::btf::{
 use crate::ordering::compute_ordering_with_matching;
 use crate::parallel::DagPool;
 use crate::preproc::{
-    Mc64Workspace, analyze_diagonal_strength, apply_scaling_in_place, apply_scaling_values,
+    Mc64Workspace, apply_scaling_in_place, apply_scaling_values,
     preprocess_matrix_with_workspace,
 };
 use crate::symbolic::etree::NO_PARENT;
@@ -48,9 +48,9 @@ use crate::types::{
 // Tuning Constants & Thresholds
 // ============================================================================
 
-/// Small-matrix 1T gate: below 2.0e6 symbolic FLOPs, run postorder inline sequentially
+/// Small-matrix 1T gate: below 1.0e7 symbolic FLOPs, run postorder inline sequentially
 /// with zero thread-pool wake/join latency.
-pub const SMALL_MATRIX_1T_FLOP_THRESHOLD: f64 = 2.0e6;
+pub const SMALL_MATRIX_1T_FLOP_THRESHOLD: f64 = 1.0e7;
 
 /// Minimum root front dimension to defer to the caller thread for full top-level parallelism.
 pub const INTRA_FRONT_PAR_THRESHOLD: usize = 128;
@@ -126,6 +126,236 @@ impl FrontLuData {
     }
 }
 
+/// Precomputed two-level parallel solve schedule for `LuFactors`:
+/// - `leaf_ranges`: independent contiguous postorder supernode ranges `[lo..hi)` whose eliminated
+///   rows and columns are strictly disjoint across all ranges (executed in parallel with zero atomics).
+/// - `top_nodes`: upper-closed ancestor supernodes in ascending postorder (executed bottom-up in
+///   forward solve and top-down in backward solve with intra-front parallel GEMV/TRSV).
+/// - `p_row_id[r]` / `p_orig_row`: compact mapping `0..p_orig_row.len()` for rows eliminated in
+///   `top_nodes` (`u32::MAX` for rows owned exclusively by one leaf range).
+/// - `p_col_id[c]` / `p_orig_col`: exact dual for transpose `U^T` forward solve.
+#[derive(Clone, Debug)]
+pub struct SolveSchedule {
+    pub leaf_ranges: Vec<(usize, usize)>,
+    pub leaf_weights: Vec<f64>,
+    pub top_nodes: Vec<usize>,
+    /// `top_nodes` grouped by tree depth (`0` = roots, `1` = children of roots, ...).
+    /// All nodes within `top_levels[d]` belong to strictly disjoint subtrees.
+    pub top_levels: Vec<Vec<usize>>,
+    /// Per-level node NNZ weights aligned with `top_levels`.
+    pub top_level_weights: Vec<Vec<f64>>,
+    /// Number of `p_orig_row` entries strictly shallower than depth `d` (`p_row_prefix[0] == 0`).
+    pub p_row_prefix: Vec<usize>,
+    pub p_row_id: Vec<u32>,
+    pub p_orig_row: Vec<usize>,
+    pub p_col_id: Vec<u32>,
+    pub p_orig_col: Vec<usize>,
+}
+
+/// Build a two-level parallel solve schedule from postordered `fronts` and `snode_parent`.
+/// Returns `None` for small factorizations (`nnz_lu < 300_000`) so tiny solves stay inline.
+pub(crate) fn build_solve_schedule(
+    n: usize,
+    fronts: &[FrontLuData],
+    snode_parent: &[usize],
+) -> Option<Arc<SolveSchedule>> {
+    let num_sn = fronts.len();
+    if n == 0 || num_sn == 0 || snode_parent.len() != num_sn {
+        return None;
+    }
+
+    let mut node_nnz = vec![0.0f64; num_sn];
+    let mut sub_nnz = vec![0.0f64; num_sn];
+    let mut sub_start: Vec<usize> = (0..num_sn).collect();
+    let mut sub_size = vec![1usize; num_sn];
+    let mut has_child = vec![false; num_sn];
+    let mut total_nnz = 0.0f64;
+
+    for s in 0..num_sn {
+        let f = &fronts[s];
+        let k = f.k_elim;
+        let nnz = (f.m_f * k + k * f.n_f.saturating_sub(k)) as f64;
+        node_nnz[s] = nnz;
+        sub_nnz[s] += nnz;
+        total_nnz += nnz;
+        let p = snode_parent[s];
+        if p != NO_PARENT {
+            if p <= s || p >= num_sn {
+                return None;
+            }
+            has_child[p] = true;
+            sub_nnz[p] += sub_nnz[s];
+            sub_size[p] += sub_size[s];
+            if sub_start[s] < sub_start[p] {
+                sub_start[p] = sub_start[s];
+            }
+        }
+    }
+
+    if total_nnz < 300_000.0 {
+        return None;
+    }
+
+    // Verify postorder subtree contiguity invariant (`[sub_start[s]..=s]` has exact length `sub_size[s]`).
+    for s in 0..num_sn {
+        if s + 1 - sub_start[s] != sub_size[s] {
+            return None;
+        }
+    }
+
+    // Select an upper-closed top tree `in_top` so leaf subtrees below `in_top` are ~16..64 balanced
+    // independent chunks while only giant fronts (>= 1M nnz = 8 MiB) or tree ancestors above the
+    // leaf budget stay in `top_nodes` for level-parallel / intra-front parallel GEMV/TRSV.
+    let target_leaf_nnz = (total_nnz / 32.0).max(128_000.0);
+    let mut in_top = vec![false; num_sn];
+    for s in 0..num_sn {
+        if (has_child[s] && sub_nnz[s] > target_leaf_nnz) || node_nnz[s] >= 1_048_576.0 {
+            in_top[s] = true;
+        }
+    }
+    for s in 0..num_sn {
+        if in_top[s] {
+            let p = snode_parent[s];
+            if p != NO_PARENT {
+                in_top[p] = true;
+            }
+        }
+    }
+
+    let mut top_nodes = Vec::new();
+    let mut leaf_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut leaf_weights: Vec<f64> = Vec::new();
+
+    for s in 0..num_sn {
+        if in_top[s] {
+            top_nodes.push(s);
+        } else {
+            let p = snode_parent[s];
+            if p == NO_PARENT || in_top[p] {
+                let lo = sub_start[s];
+                let hi = s + 1;
+                let w = sub_nnz[s];
+                if let (Some(last_r), Some(last_w)) =
+                    (leaf_ranges.last_mut(), leaf_weights.last_mut())
+                    && last_r.1 == lo
+                    && (*last_w + w) <= target_leaf_nnz
+                {
+                    last_r.1 = hi;
+                    *last_w += w;
+                } else {
+                    leaf_ranges.push((lo, hi));
+                    leaf_weights.push(w);
+                }
+            }
+        }
+    }
+
+    // Group `top_nodes` by tree depth (0 = roots) so sibling top separators run in parallel waves.
+    let mut depth = vec![0usize; num_sn];
+    let mut max_depth = 0usize;
+    for &s in top_nodes.iter().rev() {
+        let p = snode_parent[s];
+        let d = if p == NO_PARENT { 0 } else { depth[p] + 1 };
+        depth[s] = d;
+        if d > max_depth {
+            max_depth = d;
+        }
+    }
+    let mut top_levels: Vec<Vec<usize>> = if top_nodes.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); max_depth + 1]
+    };
+    let mut top_level_weights: Vec<Vec<f64>> = if top_nodes.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); max_depth + 1]
+    };
+    for &s in &top_nodes {
+        let d = depth[s];
+        top_levels[d].push(s);
+        top_level_weights[d].push(node_nnz[s].max(1.0));
+    }
+
+    // Order `p_orig_row` / `p_orig_col` by increasing depth so all update rows of `top_levels[d]`
+    // strictly satisfy `p_row_id[r] < p_row_prefix[d]`, bounding per-level reduction work!
+    let mut p_orig_row = Vec::new();
+    let mut p_orig_col = Vec::new();
+    let mut p_row_prefix = Vec::with_capacity(top_levels.len());
+    for level in &top_levels {
+        p_row_prefix.push(p_orig_row.len());
+        for &s in level {
+            let f = &fronts[s];
+            p_orig_row.extend_from_slice(&f.front_rows[..f.k_elim]);
+            p_orig_col.extend_from_slice(&f.front_cols[..f.k_elim]);
+        }
+    }
+
+    // Cap thread-private top-row accumulator size (~1 MiB per thread = 131,072 f64s) so
+    // pathological deep chains never blow L3 cache; fall back to intra-front-only top_nodes.
+    if p_orig_row.len() > 131_072 {
+        leaf_ranges.clear();
+        leaf_weights.clear();
+        top_nodes.clear();
+        top_nodes.extend(0..num_sn);
+        return Some(Arc::new(SolveSchedule {
+            leaf_ranges,
+            leaf_weights,
+            top_nodes,
+            top_levels: Vec::new(),
+            top_level_weights: Vec::new(),
+            p_row_prefix: Vec::new(),
+            p_row_id: Vec::new(),
+            p_orig_row: Vec::new(),
+            p_col_id: Vec::new(),
+            p_orig_col: Vec::new(),
+        }));
+    }
+
+    let mut p_row_id = vec![u32::MAX; n];
+    for (pid, &r) in p_orig_row.iter().enumerate() {
+        p_row_id[r] = pid as u32;
+    }
+    let mut p_col_id = vec![u32::MAX; n];
+    for (pid, &c) in p_orig_col.iter().enumerate() {
+        p_col_id[c] = pid as u32;
+    }
+
+    // Verify strict ancestor-shallower invariant for every level before enabling parallel top waves.
+    let mut levels_valid = !top_levels.is_empty();
+    'verify: for (d, level) in top_levels.iter().enumerate() {
+        let prefix = p_row_prefix[d];
+        for &s in level {
+            let f = &fronts[s];
+            for &r in &f.front_rows[f.k_elim..f.m_f] {
+                let pid = p_row_id[r];
+                if pid == u32::MAX || (pid as usize) >= prefix {
+                    levels_valid = false;
+                    break 'verify;
+                }
+            }
+        }
+    }
+    if !levels_valid {
+        top_levels.clear();
+        top_level_weights.clear();
+        p_row_prefix.clear();
+    }
+
+    Some(Arc::new(SolveSchedule {
+        leaf_ranges,
+        leaf_weights,
+        top_nodes,
+        top_levels,
+        top_level_weights,
+        p_row_prefix,
+        p_row_id,
+        p_orig_row,
+        p_col_id,
+        p_orig_col,
+    }))
+}
+
 /// Complete unsymmetric multifrontal `PAQ = LU` factorization.
 ///
 /// Represents the scaled, matched, postordered matrix:
@@ -150,6 +380,8 @@ pub struct LuFactors {
     pub max_front_n: usize,
     /// Aggregated factorization diagnostics.
     pub stats: LuStats,
+    /// Optional precomputed two-level parallel solve schedule (built when `nnz_lu >= 300_000`).
+    pub solve_sched: Option<Arc<SolveSchedule>>,
 }
 
 impl LuFactors {
@@ -1188,6 +1420,7 @@ fn factor_multifrontal_core(
                 factor_ms: t0.elapsed().as_secs_f64() * 1e3,
                 ..LuStats::default()
             },
+            solve_sched: None,
         });
     }
 
@@ -1262,9 +1495,10 @@ fn factor_multifrontal_core(
 
     // Scale-invariant small_pivot_tol relative to max entry magnitude of scaled B.
     // Under strict mode (`small_pivot_tol == 0.0`), enforce machine-noise singular floor
-    // `4e-15 * scale_ref` (~18 * f64::EPSILON) so exact algebraic rank deficiency
-    // (duplicate rows/cols leaving ~1.5e-15..2.5e-15 cancellation noise) is rejected cleanly
-    // while preserving real ill-conditioned matrices up to `cond ~ 1e14`.
+    // `2.8e-15 * scale_ref` (~12.6 * f64::EPSILON) so exact algebraic rank deficiency
+    // (linear-combination rows/cols leaving ~1.5e-15..2.5e-15 cancellation noise) is rejected
+    // cleanly while preserving real ill-conditioned matrices up to `cond ~ 1e14` (e.g. `rim`
+    // whose legitimate pressure-mode pivot sits at `3.9e-15..5.3e-15` across compilers/ISAs).
     let scale_ref = if mc64_scaled {
         max_abs_b.max(1.0)
     } else {
@@ -1274,12 +1508,75 @@ fn factor_multifrontal_core(
         (opts.small_pivot_tol * max_abs_b).max(f64::MIN_POSITIVE * 1e6)
     } else if opts.scaling == ScalingMode::None {
         // Without scaling, entries across rows/columns can legitimately span >15 orders
-        // of magnitude (e.g. scaled permutation matrices); only reject exact zero or
-        // non-invertible pivots rather than comparing against global `max_abs_b`.
+        // of magnitude (e.g. scaled permutation matrices); keep panel tolerance at 0.0 and
+        // enforce per-(row,col) local cancellation floor in the post-panel pivot check below.
         0.0
     } else {
-        (4e-15 * scale_ref).max(f64::MIN_POSITIVE * 1e6)
+        (2.8e-15 * scale_ref).max(f64::MIN_POSITIVE * 1e6)
     };
+
+    // Under `ScalingMode::None` + strict singular mode (`small_pivot_tol == 0.0`), compute exact
+    // per-row and per-column entry norms in postordered coordinates so rank-deficient cancellation
+    // (e.g. `row 1 = 2.5 * row 0`) is rejected cleanly while scaled permutation / wildly unbalanced
+    // triangular matrices (`|piv| == min(row_max, col_max)`) pass without false positives.
+    let strict_rc_norms_owned: Option<(Vec<f64>, Vec<f64>)> =
+        if opts.small_pivot_tol == 0.0 && opts.scaling == ScalingMode::None {
+            let mut rm = vec![0.0f64; n];
+            let mut cm = vec![0.0f64; n];
+            for col in 0..n {
+                let mut cmax = cm[col];
+                for k in perm_map.lower_col_ptr[col]..perm_map.lower_col_ptr[col + 1] {
+                    let av = ws.lower_vals[k].abs();
+                    if av > cmax {
+                        cmax = av;
+                    }
+                    let r = perm_map.lower_new_row[k] as usize;
+                    if av > rm[r] {
+                        rm[r] = av;
+                    }
+                }
+                cm[col] = cmax;
+            }
+            for row in 0..n {
+                let mut rmax = rm[row];
+                for k in perm_map.upper_row_ptr[row]..perm_map.upper_row_ptr[row + 1] {
+                    let av = ws.upper_vals[k].abs();
+                    if av > rmax {
+                        rmax = av;
+                    }
+                    let c = perm_map.upper_new_col[k] as usize;
+                    if av > cm[c] {
+                        cm[c] = av;
+                    }
+                }
+                rm[row] = rmax;
+            }
+            let mut min_n = f64::INFINITY;
+            let mut max_n = 0.0f64;
+            for &v in rm.iter().chain(cm.iter()) {
+                if v > 0.0 && v.is_finite() {
+                    if v < min_n {
+                        min_n = v;
+                    }
+                    if v > max_n {
+                        max_n = v;
+                    }
+                }
+            }
+            // Only apply local per-(row,col) cancellation floor when the unscaled matrix's
+            // row/column norms do not span >8 decades (on 1e+-12 unscaled matrices, a valid
+            // pivot dr[i]*dc[i] can legitimately be 1e-16 smaller than min(row_max, col_max)).
+            if min_n.is_finite() && min_n > 0.0 && (max_n / min_n) <= 1e8 {
+                Some((rm, cm))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let strict_rc_norms: Option<(&[f64], &[f64])> = strict_rc_norms_owned
+        .as_ref()
+        .map(|(rm, cm)| (rm.as_slice(), cm.as_slice()));
 
     let _ = prof;
 
@@ -1352,6 +1649,7 @@ fn factor_multifrontal_core(
                 opts,
                 base_pivot_tol,
                 scaled_small_pivot_tol,
+                strict_rc_norms,
                 dispatch,
                 max_front_bytes,
                 &mut fws,
@@ -1383,6 +1681,7 @@ fn factor_multifrontal_core(
                     opts,
                     base_pivot_tol,
                     scaled_small_pivot_tol,
+                    strict_rc_norms,
                     None,
                     max_front_bytes,
                     &mut fws,
@@ -1448,6 +1747,7 @@ fn factor_multifrontal_core(
                         opts,
                         base_pivot_tol,
                         scaled_small_pivot_tol,
+                        strict_rc_norms,
                         nested_dispatch,
                         max_front_bytes,
                         &mut fws,
@@ -1483,6 +1783,7 @@ fn factor_multifrontal_core(
                         opts,
                         base_pivot_tol,
                         scaled_small_pivot_tol,
+                        strict_rc_norms,
                         top_dispatch,
                         max_front_bytes,
                         &mut fws,
@@ -1561,6 +1862,12 @@ fn factor_multifrontal_core(
         )));
     }
 
+    let solve_sched = if pool.num_threads() > 1 && (stats.nnz_l + stats.nnz_u) >= 300_000 {
+        build_solve_schedule(n, &fronts, &sym.snode_parent)
+    } else {
+        None
+    };
+
     stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     if prof {
         eprintln!(
@@ -1584,6 +1891,7 @@ fn factor_multifrontal_core(
         max_front_m,
         max_front_n,
         stats,
+        solve_sched,
     })
 }
 
@@ -1638,6 +1946,7 @@ fn factor_supernode(
     opts: &LuOptions,
     base_pivot_tol: f64,
     scaled_small_pivot_tol: f64,
+    strict_rc_norms: Option<(&[f64], &[f64])>,
     dispatch: Option<ParDispatch<'_>>,
     max_front_bytes: usize,
     fws: &mut FrontWorkspace,
@@ -2018,13 +2327,22 @@ fn factor_supernode(
                     "non-finite pivot {d} at supernode {s} col {j}"
                 )));
             }
+            let piv_floor = if opts.small_pivot_tol == 0.0 {
+                if let Some((rm, cm)) = strict_rc_norms {
+                    let local_ref = rm[front_rows[j]].min(cm[front_cols[j]]);
+                    (2.8e-15 * local_ref).max(f64::MIN_POSITIVE * 1e6)
+                } else {
+                    scaled_small_pivot_tol
+                }
+            } else {
+                0.0
+            };
             if d == 0.0
                 || !(1.0 / d).is_finite()
-                || (opts.small_pivot_tol == 0.0 && d.abs() <= scaled_small_pivot_tol)
+                || (opts.small_pivot_tol == 0.0 && d.abs() <= piv_floor)
             {
                 return Err(LuError::Singular(format!(
-                    "singular pivot {d:e} (<= {:e}) at supernode {s} col {j}",
-                    scaled_small_pivot_tol
+                    "singular pivot {d:e} (<= {piv_floor:e}) at supernode {s} col {j}",
                 )));
             }
         }
@@ -3115,20 +3433,10 @@ fn preanalyze_mf_block(
     let dim = block_mat.n_cols;
     let nnz = block_mat.nnz();
     let avg_deg = nnz as f64 / dim.max(1) as f64;
-    // For extreme-spread BTF blocks (e.g., 20-decade chemical Jacobians like `lhr34`/`lhr71`),
-    // 4-sweep Auto Ruiz leaves huge residual spread, whereas pure `ScalingMode::Mc64` guarantees
-    // `|d_r[i] * a_ij * d_c[j]| <= 1.0` strictly on every entry and `= 1.0` on matched pivots!
-    let block_scaling = if opts.scaling == ScalingMode::Auto {
-        let chk = analyze_diagonal_strength(block_mat, 0.05);
-        if !chk.strong_zero_free_diagonal || chk.norm_spread > 1e6 {
-            ScalingMode::Mc64
-        } else {
-            ScalingMode::Auto
-        }
-    } else {
-        opts.scaling
-    };
-    let local_matching = preprocess_matrix_with_workspace(block_mat, block_scaling, mc64_ws)?;
+    // Let `preprocess_matrix_with_workspace` dispatch `opts.scaling` directly (under
+    // `ScalingMode::Auto`, this runs fast 10-sweep post-Ruiz diagonal dominance verification and
+    // falls back to full MC64 only when needed, avoiding redundant double MC64 on BTF blocks).
+    let local_matching = preprocess_matrix_with_workspace(block_mat, opts.scaling, mc64_ws)?;
     if !local_matching.is_full_rank() {
         return Err(LuError::StructurallySingular {
             rank: local_matching.structural_rank,
@@ -3557,18 +3865,13 @@ pub fn hybrid_analyze(
 }
 
 /// Conservative O(min(n, 2048)) pre-screen for `BtfMode::Auto` skipping Tarjan SCC on large
-/// symmetric-pattern PDE/CFD/FEM meshes (`avg_deg >= 15`, identity matching, zero single-entry
-/// columns, >= 99% sampled pattern symmetry). Never fires under `BtfMode::Force`.
-fn btf_auto_fast_skip_symmetric_mesh(mat: &CscMatrix, matching: &MatchingResult) -> bool {
+/// symmetric-pattern PDE/CFD/FEM meshes (`avg_deg >= 15`, zero-free diagonal, zero single-entry
+/// columns, >= 99% sampled pattern symmetry) directly from `mat` without prior MC64.
+fn btf_auto_fast_skip_symmetric_mesh_raw(mat: &CscMatrix) -> bool {
     let n = mat.n_cols;
     let nnz = mat.nnz();
     if n < 2048 || nnz < n.saturating_mul(15) {
         return false;
-    }
-    for (j, &r) in matching.col_to_row.iter().enumerate() {
-        if r != j {
-            return false;
-        }
     }
     for j in 0..n {
         if mat.col_ptr[j + 1] - mat.col_ptr[j] < 2 {
@@ -3580,8 +3883,13 @@ fn btf_auto_fast_skip_symmetric_mesh(mat: &CscMatrix, matching: &MatchingResult)
     let mut matched = 0usize;
     let mut j = 0usize;
     while j < n && checked < 2048 {
-        let rows = &mat.row_idx[mat.col_ptr[j]..mat.col_ptr[j + 1]];
-        if rows.binary_search(&j).is_err() {
+        let start = mat.col_ptr[j];
+        let end = mat.col_ptr[j + 1];
+        let rows = &mat.row_idx[start..end];
+        let Ok(rel) = rows.binary_search(&j) else {
+            return false;
+        };
+        if mat.values[start + rel] == 0.0 {
             return false;
         }
         let step_k = (rows.len() / 8).max(1);
@@ -3599,7 +3907,115 @@ fn btf_auto_fast_skip_symmetric_mesh(mat: &CscMatrix, matching: &MatchingResult)
         }
         j += stride;
     }
-    checked >= 256 && matched * 100 >= checked * 99
+    if !(checked >= 256 && matched * 100 >= checked * 99) {
+        return false;
+    }
+    // Confirm every column has a nonzero diagonal entry (zero-free diagonal guarantees
+    // identity is a valid maximum transversal without running Hopcroft-Karp).
+    for j in 0..n {
+        let start = mat.col_ptr[j];
+        let end = mat.col_ptr[j + 1];
+        let Ok(rel) = mat.row_idx[start..end].binary_search(&j) else {
+            return false;
+        };
+        if mat.values[start + rel] == 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Helper finishing a BTF-KLU analysis plan once `btf` has been accepted.
+fn finalize_btf_klu_analysis(
+    mat: &CscMatrix,
+    opts: &LuOptions,
+    pool: &DagPool,
+    mc64_ws: &mut Mc64Workspace,
+    matching: MatchingResult,
+    btf: BtfDecomposition,
+    mc64_scaled: bool,
+    t0: Instant,
+) -> Result<HybridAnalysis, LuError> {
+    let n = mat.n_cols;
+    let nnz_a = mat.nnz();
+    let extracted = extract_btf_blocks_with_limit(mat, &btf, opts.btf_small_block_limit)?;
+    let t_pre0 = Instant::now();
+    let mut mf_candidates: Vec<&CscMatrix> = Vec::new();
+    let mut mf_weights: Vec<f64> = Vec::new();
+    for blk in &extracted.blocks {
+        if let BtfBlock::Block { matrix, .. } = blk
+            && should_dispatch_multifrontal(matrix)
+        {
+            mf_candidates.push(matrix);
+            mf_weights.push(matrix.nnz() as f64 + matrix.n_cols as f64);
+        }
+    }
+    let mut pre_mf_blocks = Vec::with_capacity(mf_candidates.len());
+    let mut used_ord = opts.ordering;
+    if mf_candidates.len() == 1 || pool.num_threads() <= 1 {
+        for &matrix in &mf_candidates {
+            if let Some(pre) = preanalyze_mf_block(matrix, opts, mc64_ws, Some(pool))? {
+                used_ord = pre.ordering_used;
+                pre_mf_blocks.push(pre);
+            }
+        }
+    } else if !mf_candidates.is_empty() {
+        let slots: DisjointVec<Option<Result<Option<PreAnalyzedMfBlock>, LuError>>> =
+            DisjointVec::from_vec((0..mf_candidates.len()).map(|_| None).collect());
+        pool.parallel_for_weighted(&mf_weights, |idx| {
+            let matrix = mf_candidates[idx];
+            let res = TLS_MC64_WS.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut ws) => preanalyze_mf_block(matrix, opts, &mut ws, None),
+                Err(_) => {
+                    let mut local_ws = Mc64Workspace::new();
+                    preanalyze_mf_block(matrix, opts, &mut local_ws, None)
+                }
+            });
+            // SAFETY: each `idx` is processed by at most one task.
+            unsafe {
+                slots.write(idx, Some(res));
+            }
+        });
+        for slot in slots.into_vec() {
+            if let Some(res) = slot {
+                if let Some(pre) = res? {
+                    used_ord = pre.ordering_used;
+                    pre_mf_blocks.push(pre);
+                }
+            }
+        }
+    }
+    let pre_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
+    let gp_only_order = |block_mat: &CscMatrix, o: &LuOptions| -> Option<Vec<usize>> {
+        let addr = block_mat.col_ptr.as_ptr() as usize;
+        if pre_mf_blocks.iter().any(|b| b.col_ptr_addr == addr) {
+            return None;
+        }
+        default_sparse_block_ordering(block_mat, o)
+    };
+    let t_plan0 = Instant::now();
+    let mut plan = klu_plan_blocks(extracted, opts, pool, Some(&gp_only_order));
+    plan.bind_source_values(&mat.values);
+    crate::symbolic::profile_log(
+        "hybrid_btf",
+        &[
+            ("mf_preanalyze", pre_ms),
+            ("klu_plan", t_plan0.elapsed().as_secs_f64() * 1e3),
+            ("total", t0.elapsed().as_secs_f64() * 1e3),
+        ],
+    );
+    let analyze_ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok(HybridAnalysis {
+        n,
+        nnz_a,
+        matching,
+        plan: HybridPlan::BtfKlu { btf, plan },
+        analyze_ms,
+        ordering_used: used_ord,
+        mf_perm_cache: None,
+        btf_pre_mf: pre_mf_blocks,
+        mc64_scaled,
+    })
 }
 
 /// Variant of [`hybrid_analyze`] accepting an explicit reusable [`Mc64Workspace`].
@@ -3621,9 +4037,55 @@ pub fn hybrid_analyze_with_mc64_ws(
     let n = mat.n_cols;
     let nnz_a = mat.nnz();
 
-    // 1. Preprocessing: MC64 maximum-product matching + dual scaling / Ruiz equilibration.
+    // 1. Structural BTF-first fast path (Dulmage-Mendelsohn invariance):
+    // For `ScalingMode::Auto | None | Ruiz` with BTF enabled, check unweighted maximum transversal
+    // + Tarjan SCC FIRST. Reducible circuit/chemical matrices peel off singletons and small blocks
+    // in ~1-3 ms without ever paying global MC64 (and large MF blocks run local preprocessing ONCE).
+    let skip_btf_mesh =
+        opts.btf == BtfMode::Auto && btf_auto_fast_skip_symmetric_mesh_raw(mat);
+    let mut btf_already_checked_irreducible = false;
+    let mut struct_rank_verified = false;
+
+    if opts.btf != BtfMode::Off
+        && n > 1
+        && !skip_btf_mesh
+        && matches!(opts.scaling, ScalingMode::Auto | ScalingMode::None | ScalingMode::Ruiz)
+    {
+        let t_btf0 = Instant::now();
+        let struct_matching = crate::ordering::btf::max_cardinality_matching(mat)?;
+        if !struct_matching.is_full_rank() {
+            return Err(LuError::StructurallySingular {
+                rank: struct_matching.structural_rank,
+                n,
+            });
+        }
+        struct_rank_verified = true;
+        let btf = btf_decompose(mat, Some(&struct_matching))?;
+        let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
+        crate::symbolic::profile_log(
+            "btf_first",
+            &[("decompose", btf_ms), ("blocks", btf.num_blocks as f64)],
+        );
+        if should_use_btf_for_mode(&btf, opts.btf) {
+            let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
+            return finalize_btf_klu_analysis(
+                mat,
+                opts,
+                pool,
+                mc64_ws,
+                struct_matching,
+                btf,
+                mc64_scaled,
+                t0,
+            );
+        }
+        btf_already_checked_irreducible = true;
+    }
+
+    // 2. Preprocessing: MC64 maximum-product matching + dual scaling / Ruiz equilibration.
+    let t_pre_start = Instant::now();
     let matching = preprocess_matrix_with_workspace(mat, opts.scaling, mc64_ws)?;
-    let t_mc64 = t0.elapsed().as_secs_f64() * 1e3;
+    let t_mc64 = t_pre_start.elapsed().as_secs_f64() * 1e3;
     crate::symbolic::profile_log("mc64", &[("match_scale", t_mc64)]);
     if !matching.is_full_rank() {
         return Err(LuError::StructurallySingular {
@@ -3631,10 +4093,10 @@ pub fn hybrid_analyze_with_mc64_ws(
             n,
         });
     }
-    // Under `ScalingMode::None | ScalingMode::Ruiz`, MC64 was skipped so `matching.structural_rank`
-    // was not computed; verify exact structural rank via O(nnz) max-cardinality matching so
-    // structurally singular matrices are always rejected cleanly regardless of `ScalingMode`.
-    if n > 0 && matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz) {
+    if n > 0
+        && !struct_rank_verified
+        && matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz)
+    {
         let rank_chk = crate::ordering::btf::max_cardinality_matching(mat)?;
         if !rank_chk.is_full_rank() {
             return Err(LuError::StructurallySingular {
@@ -3646,13 +4108,12 @@ pub fn hybrid_analyze_with_mc64_ws(
 
     let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
 
-    // 2. BTF decomposition (unless BtfMode::Off, tiny n <= 1, or symmetric dense mesh in Auto).
+    // 3. BTF decomposition for explicit `ScalingMode::Mc64 | Mc64ThenRuiz` when not yet checked.
     let skip_btf = opts.btf == BtfMode::Off
         || n <= 1
-        || (opts.btf == BtfMode::Auto && btf_auto_fast_skip_symmetric_mesh(mat, &matching));
-    let use_btf = if skip_btf {
-        false
-    } else {
+        || btf_already_checked_irreducible
+        || skip_btf_mesh;
+    if !skip_btf {
         let t_btf0 = Instant::now();
         let btf = btf_decompose(mat, Some(&matching))?;
         let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
@@ -3661,97 +4122,18 @@ pub fn hybrid_analyze_with_mc64_ws(
             &[("decompose", btf_ms), ("blocks", btf.num_blocks as f64)],
         );
         if should_use_btf_for_mode(&btf, opts.btf) {
-            // KLU-style unscaled BTF extraction: use MC64 ONLY for the zero-free matching
-            // permutation `P_m`, never global `D_r/D_c`, so extreme off-diagonal BTF entries
-            // never distort small diagonal blocks (e.g., 20-decade chemical Jacobians `lhr34`/`lhr71`).
-            // Large multifrontal blocks compute their own local equilibration inside `preanalyze_mf_block`.
-            let extracted =
-                extract_btf_blocks_with_limit(mat, &btf, opts.btf_small_block_limit)?;
-            // Pre-analyze every large dense BTF block ONCE during `analyze()` so first
-            // `factor()` performs zero ordering, zero symbolic analysis, and zero map builds.
-            let t_pre0 = Instant::now();
-            let mut mf_candidates: Vec<&CscMatrix> = Vec::new();
-            let mut mf_weights: Vec<f64> = Vec::new();
-            for blk in &extracted.blocks {
-                if let BtfBlock::Block { matrix, .. } = blk
-                    && should_dispatch_multifrontal(matrix)
-                {
-                    mf_candidates.push(matrix);
-                    mf_weights.push(matrix.nnz() as f64 + matrix.n_cols as f64);
-                }
-            }
-            let mut pre_mf_blocks = Vec::with_capacity(mf_candidates.len());
-            let mut used_ord = opts.ordering;
-            if mf_candidates.len() == 1 || pool.num_threads() <= 1 {
-                for &matrix in &mf_candidates {
-                    if let Some(pre) = preanalyze_mf_block(matrix, opts, mc64_ws, Some(pool))? {
-                        used_ord = pre.ordering_used;
-                        pre_mf_blocks.push(pre);
-                    }
-                }
-            } else if !mf_candidates.is_empty() {
-                let slots: DisjointVec<Option<Result<Option<PreAnalyzedMfBlock>, LuError>>> =
-                    DisjointVec::from_vec((0..mf_candidates.len()).map(|_| None).collect());
-                pool.parallel_for_weighted(&mf_weights, |idx| {
-                    let matrix = mf_candidates[idx];
-                    let res = TLS_MC64_WS.with(|cell| match cell.try_borrow_mut() {
-                        Ok(mut ws) => preanalyze_mf_block(matrix, opts, &mut ws, None),
-                        Err(_) => {
-                            let mut local_ws = Mc64Workspace::new();
-                            preanalyze_mf_block(matrix, opts, &mut local_ws, None)
-                        }
-                    });
-                    // SAFETY: each `idx` is processed by at most one task.
-                    unsafe {
-                        slots.write(idx, Some(res));
-                    }
-                });
-                for slot in slots.into_vec() {
-                    if let Some(res) = slot {
-                        if let Some(pre) = res? {
-                            used_ord = pre.ordering_used;
-                            pre_mf_blocks.push(pre);
-                        }
-                    }
-                }
-            }
-            let pre_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
-            // Pre-compute per-block KLU plan (AMD/COLAMD orderings for sparse GP blocks only,
-            // skipping large blocks already pre-analyzed for multifrontal so we never order twice!).
-            let gp_only_order = |block_mat: &CscMatrix, o: &LuOptions| -> Option<Vec<usize>> {
-                let addr = block_mat.col_ptr.as_ptr() as usize;
-                if pre_mf_blocks.iter().any(|b| b.col_ptr_addr == addr) {
-                    return None;
-                }
-                default_sparse_block_ordering(block_mat, o)
-            };
-            let t_plan0 = Instant::now();
-            let mut plan = klu_plan_blocks(extracted, opts, pool, Some(&gp_only_order));
-            plan.bind_source_values(&mat.values);
-            crate::symbolic::profile_log(
-                "hybrid_btf",
-                &[
-                    ("mf_preanalyze", pre_ms),
-                    ("klu_plan", t_plan0.elapsed().as_secs_f64() * 1e3),
-                    ("total", t0.elapsed().as_secs_f64() * 1e3),
-                ],
-            );
-            let analyze_ms = t0.elapsed().as_secs_f64() * 1e3;
-            return Ok(HybridAnalysis {
-                n,
-                nnz_a,
+            return finalize_btf_klu_analysis(
+                mat,
+                opts,
+                pool,
+                mc64_ws,
                 matching,
-                plan: HybridPlan::BtfKlu { btf, plan },
-                analyze_ms,
-                ordering_used: used_ord,
-                mf_perm_cache: None,
-                btf_pre_mf: pre_mf_blocks,
+                btf,
                 mc64_scaled,
-            });
+                t0,
+            );
         }
-        false
-    };
-    let _ = use_btf;
+    }
 
     // 3. Single irreducible block: fill-reducing ordering on matched graph + symbolic analysis.
     let avg_deg = nnz_a as f64 / n.max(1) as f64;

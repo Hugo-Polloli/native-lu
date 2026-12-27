@@ -125,9 +125,9 @@ pub fn build_sym_etree(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> Vec<us
     etree_from_upper_buckets(n, &row_ptr, &row_cols)
 }
 
-/// Minimum `nnz` before the bucket construction fans out to scoped threads (thread spawn costs
-/// roughly 50 us each on Windows, so smaller matrices stay serial).
-const PAR_BUCKET_MIN_NNZ: usize = 250_000;
+/// Minimum `nnz` before the bucket construction fans out to scoped threads (avoiding OS thread
+/// creation storms on small/medium matrices where serial bucketing finishes in < 2 ms).
+const PAR_BUCKET_MIN_NNZ: usize = 1_500_000;
 
 /// Resolve a requested thread count (`0` = automatic, capped at 8) for symbolic analysis.
 pub(crate) fn resolve_threads(requested: usize) -> usize {
@@ -172,9 +172,20 @@ pub(crate) fn bucket_sym_edges(
     by_hi: bool,
     threads: usize,
 ) -> EdgeBuckets {
+    bucket_sym_edges_with_min_nnz(mat, col_map, row_map, by_hi, threads, PAR_BUCKET_MIN_NNZ)
+}
+
+fn bucket_sym_edges_with_min_nnz(
+    mat: &CscMatrix,
+    col_map: &[u32],
+    row_map: &[u32],
+    by_hi: bool,
+    threads: usize,
+    par_min_nnz: usize,
+) -> EdgeBuckets {
     let n = mat.n_cols;
     let nnz = mat.nnz();
-    let t = if nnz >= PAR_BUCKET_MIN_NNZ {
+    let t = if nnz >= par_min_nnz {
         threads.clamp(1, 16)
     } else {
         1
@@ -1004,7 +1015,7 @@ mod tests {
             }
         }
         let a = trip.to_csc().unwrap();
-        assert!(a.nnz() >= PAR_BUCKET_MIN_NNZ);
+        assert!(a.nnz() >= 250_000);
 
         let ord: Vec<usize> = (0..n).map(|k| (k * 7919 + 13) % n).collect();
         let mut inv = vec![0usize; n];
@@ -1022,8 +1033,8 @@ mod tests {
         let (col_map, row_map) = permuted_maps(Some(&r2c), &inv);
         let row_map = row_map.unwrap();
         for by_hi in [true, false] {
-            let s = bucket_sym_edges(&a, &col_map, &row_map, by_hi, 1);
-            let p = bucket_sym_edges(&a, &col_map, &row_map, by_hi, 8);
+            let s = bucket_sym_edges_with_min_nnz(&a, &col_map, &row_map, by_hi, 1, 0);
+            let p = bucket_sym_edges_with_min_nnz(&a, &col_map, &row_map, by_hi, 8, 0);
             assert_eq!(s.ptr, p.ptr);
             assert_eq!(s.vals, p.vals);
             assert_eq!(s.off_diag_directed, p.off_diag_directed);

@@ -13,7 +13,7 @@ use crate::types::{LuError, MatchingResult, ScalingMode};
 const MIN_SCALE: f64 = 1e-280;
 const MAX_SCALE: f64 = 1e280;
 const DEFAULT_DIAG_REL_TOL: f64 = 0.05;
-const PAR_NNZ_THRESHOLD: usize = 250_000;
+const PAR_NNZ_THRESHOLD: usize = 2_000_000;
 const AUTO_RUIZ_MAX_ITERS: usize = 4;
 const AUTO_RUIZ_TOL: f64 = 0.05;
 const FAST_SAFE_MIN: f64 = 1e-100;
@@ -883,14 +883,23 @@ pub fn preprocess_matrix_with_workspace(
             } else if check.strong_zero_free_diagonal {
                 let mut row_scale = vec![1.0_f64; n];
                 let mut col_scale = vec![1.0_f64; n];
+                let max_iters = if check.norm_spread > 1e6 {
+                    10
+                } else {
+                    AUTO_RUIZ_MAX_ITERS
+                };
                 ruiz_equilibrate_from_with_initial_norms(
                     csc,
                     &mut row_scale,
                     &mut col_scale,
                     Some((row_max, col_max)),
                     RuizOptions {
-                        max_iters: AUTO_RUIZ_MAX_ITERS,
-                        tol: AUTO_RUIZ_TOL,
+                        max_iters,
+                        tol: if check.norm_spread > 1e6 {
+                            1e-2
+                        } else {
+                            AUTO_RUIZ_TOL
+                        },
                         ..RuizOptions::default()
                     },
                 );
@@ -902,6 +911,80 @@ pub fn preprocess_matrix_with_workspace(
                     row_scale,
                     col_scale,
                 })
+            } else if check.zero_diag_count == 0 && check.norm_spread > 1e2 {
+                // Badly scaled zero-free-diagonal matrices (e.g. TCAD & circuit Jacobians like
+                // dc1, trans4, 2D_27628_bjtcai, 3D_28984_Tetra, 2D_54019_highK) often become
+                // strongly diagonally dominant after fast O(nnz) Ruiz equilibration, avoiding
+                // expensive MC64 while matrices with genuinely weak post-Ruiz diagonals
+                // (e.g. mosfet2, e40r0100) still route to full MC64.
+                let mut row_scale = vec![1.0_f64; n];
+                let mut col_scale = vec![1.0_f64; n];
+                let max_iters = 6;
+                ruiz_equilibrate_from_with_initial_norms(
+                    csc,
+                    &mut row_scale,
+                    &mut col_scale,
+                    Some((row_max, col_max)),
+                    RuizOptions {
+                        max_iters,
+                        tol: 1e-2,
+                        ..RuizOptions::default()
+                    },
+                );
+                let mut s_rmax = vec![0.0_f64; n];
+                let mut s_cmax = vec![0.0_f64; n];
+                let mut s_diag = vec![0.0_f64; n];
+                for j in 0..n {
+                    let cj = col_scale[j];
+                    let mut cmax = 0.0_f64;
+                    let mut d = 0.0_f64;
+                    for k in csc.col_ptr[j]..csc.col_ptr[j + 1] {
+                        let i = csc.row_idx[k];
+                        let a = scale_entry(row_scale[i], csc.values[k], cj).abs();
+                        cmax = fmax_fast(cmax, a);
+                        s_rmax[i] = fmax_fast(s_rmax[i], a);
+                        if i == j {
+                            d = a;
+                        }
+                    }
+                    s_cmax[j] = cmax;
+                    s_diag[j] = d;
+                }
+                let mut min_dom = f64::INFINITY;
+                let mut strong_cnt = 0usize;
+                for j in 0..n {
+                    let denom = fmax_fast(s_rmax[j], s_cmax[j]);
+                    if s_diag[j] < f64::MIN_POSITIVE
+                        || !s_diag[j].is_finite()
+                        || denom <= 0.0
+                        || !denom.is_finite()
+                    {
+                        min_dom = 0.0;
+                        break;
+                    }
+                    let dom = s_diag[j] / denom;
+                    if dom < min_dom {
+                        min_dom = dom;
+                    }
+                    if dom >= DEFAULT_DIAG_REL_TOL {
+                        strong_cnt += 1;
+                    }
+                }
+                if min_dom.is_finite()
+                    && min_dom >= 1e-8
+                    && strong_cnt.saturating_mul(100) >= n.saturating_mul(85)
+                {
+                    let id: Vec<usize> = (0..n).collect();
+                    Ok(MatchingResult {
+                        col_to_row: id.clone(),
+                        row_to_col: id,
+                        structural_rank: n,
+                        row_scale,
+                        col_scale,
+                    })
+                } else {
+                    mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws)
+                }
             } else {
                 mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws)
             }

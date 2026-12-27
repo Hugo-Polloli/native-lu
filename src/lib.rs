@@ -29,8 +29,8 @@ use crate::numeric::multifrontal::{
     hybrid_refactor_values,
 };
 use crate::numeric::solve::{
-    ScaledGpFactors, SolveWorkspace, solve_multi_rhs_with_ir_ws, solve_transpose_with_ir_ws,
-    solve_with_ir_ws,
+    ScaledGpFactors, SolveWorkspace, solve_multi_rhs_with_ir_ws, solve_transpose_with_ir_par_ws,
+    solve_with_ir_par_ws,
 };
 use crate::parallel::DagPool;
 
@@ -76,6 +76,8 @@ pub struct LuSolver {
     analysis: Option<HybridAnalysis>,
     factors: Option<SolverFactors>,
     solve_ws: SolveWorkspace,
+    cached_a_inf: Option<f64>,
+    cached_a_one: Option<f64>,
     stats: LuStats,
     analyzed: bool,
     factored: bool,
@@ -91,6 +93,8 @@ impl LuSolver {
             analysis: None,
             factors: None,
             solve_ws: SolveWorkspace::new(),
+            cached_a_inf: None,
+            cached_a_one: None,
             stats: LuStats::default(),
             analyzed: false,
             factored: false,
@@ -160,6 +164,8 @@ impl LuSolver {
         self.matrix = Some(matrix.clone());
         self.analysis = Some(analysis);
         self.factors = None;
+        self.cached_a_inf = None;
+        self.cached_a_one = None;
         self.stats = stats;
         self.analyzed = true;
         self.factored = false;
@@ -179,6 +185,13 @@ impl LuSolver {
                     self.n(),
                     self.n()
                 )));
+            }
+            if let Some(analyzed) = &self.matrix {
+                if matrix.col_ptr != analyzed.col_ptr || matrix.row_idx != analyzed.row_idx {
+                    return Err(LuError::InvalidMatrix(
+                        "factor matrix sparsity pattern differs from analyzed pattern; call analyze() first".into(),
+                    ));
+                }
             }
         }
         self.factor_values(&matrix.values)
@@ -210,6 +223,8 @@ impl LuSolver {
         // never leaves stale or half-built factors attached to updated matrix values.
         self.factored = false;
         self.factors = None;
+        self.cached_a_inf = None;
+        self.cached_a_one = None;
 
         let _ = self.ensure_pool();
         let pool = self.pool.as_ref().expect("pool initialized");
@@ -283,6 +298,8 @@ impl LuSolver {
             validate_finite_slice(values, "matrix")?;
             mat.values.copy_from_slice(values);
         }
+        self.cached_a_inf = None;
+        self.cached_a_one = None;
 
         let pool = self.pool.as_ref().expect("pool initialized");
         let analysis = self.analysis.as_ref().expect("analysis present");
@@ -395,15 +412,39 @@ impl LuSolver {
 
         let t0 = Instant::now();
         let mut fallback_needed = false;
+        if self.options.ir_max_iters > 0 && self.cached_a_inf.is_none() {
+            let mat = self.matrix.as_ref().expect("matrix present");
+            self.cached_a_inf = Some(mat.inf_norm());
+        }
+        let cached_a_inf = self.cached_a_inf;
         let result = {
             let mat = self.matrix.as_ref().expect("matrix present");
             let factors = self.factors.as_ref().expect("factors present");
+            let pool = self.pool.as_ref();
             match factors {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_with_ir_ws(mat, factors, rhs, x, &self.options, &mut self.solve_ws)
+                    solve_with_ir_par_ws(
+                        mat,
+                        factors,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_with_ir_ws(mat, factors, rhs, x, &self.options, &mut self.solve_ws)
+                    solve_with_ir_par_ws(
+                        mat,
+                        factors,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -416,7 +457,16 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_with_ir_ws(mat, &scaled, rhs, x, &self.options, &mut self.solve_ws)
+                    solve_with_ir_par_ws(
+                        mat,
+                        &scaled,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )
                 }
                 SolverFactors::Fp32 { factors, .. } => {
                     match solve_fp32_with_gmres_ir(
@@ -441,12 +491,31 @@ impl LuSolver {
         let (ir_iters, berr) = if fallback_needed {
             self.fallback_fp32_to_fp64()?;
             let mat = self.matrix.as_ref().expect("matrix present");
+            let pool = self.pool.as_ref();
             match self.factors.as_ref().expect("fp64 factors") {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_with_ir_ws(mat, factors, rhs, x, &self.options, &mut self.solve_ws)?
+                    solve_with_ir_par_ws(
+                        mat,
+                        factors,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )?
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_with_ir_ws(mat, factors, rhs, x, &self.options, &mut self.solve_ws)?
+                    solve_with_ir_par_ws(
+                        mat,
+                        factors,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )?
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -459,7 +528,16 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_with_ir_ws(mat, &scaled, rhs, x, &self.options, &mut self.solve_ws)?
+                    solve_with_ir_par_ws(
+                        mat,
+                        &scaled,
+                        rhs,
+                        x,
+                        &self.options,
+                        pool,
+                        cached_a_inf,
+                        &mut self.solve_ws,
+                    )?
                 }
                 SolverFactors::Fp32 { .. } => unreachable!(),
             }
@@ -508,27 +586,37 @@ impl LuSolver {
 
         let t0 = Instant::now();
         let mut fallback_needed = false;
+        if self.options.ir_max_iters > 0 && self.cached_a_one.is_none() {
+            let mat = self.matrix.as_ref().expect("matrix present");
+            self.cached_a_one = Some(mat.one_norm());
+        }
+        let cached_a_one = self.cached_a_one;
         let result = {
             let mat = self.matrix.as_ref().expect("matrix present");
             let factors = self.factors.as_ref().expect("factors present");
+            let pool = self.pool.as_ref();
             match factors {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )
                 }
@@ -543,12 +631,14 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         &scaled,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )
                 }
@@ -575,24 +665,29 @@ impl LuSolver {
         let (ir_iters, berr) = if fallback_needed {
             self.fallback_fp32_to_fp64()?;
             let mat = self.matrix.as_ref().expect("matrix present");
+            let pool = self.pool.as_ref();
             match self.factors.as_ref().expect("fp64 factors") {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )?
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         factors,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )?
                 }
@@ -607,12 +702,14 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_transpose_with_ir_ws(
+                    solve_transpose_with_ir_par_ws(
                         mat,
                         &scaled,
                         rhs,
                         x,
                         &self.options,
+                        pool,
+                        cached_a_one,
                         &mut self.solve_ws,
                     )?
                 }

@@ -1,6 +1,7 @@
 target/
 benches/faer_baseline/target/
 benches/matrices/
+benches/matrices_heldout/
 audit_v10/tmp_*
 paper/*.aux
 paper/*.log

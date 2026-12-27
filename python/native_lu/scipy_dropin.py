@@ -42,6 +42,7 @@ def _to_canonical_csc(
     NDArray[np.float64],
     Optional[NDArray[np.intp]],
     Optional[NDArray[np.intp]],
+    bool,
 ]:
     """Convert any SciPy sparse matrix/array or 2-D ndarray to canonical CSC buffers.
 
@@ -70,7 +71,7 @@ def _to_canonical_csc(
         if A.format == "csc":
             if A.has_canonical_format:
                 data = np.ascontiguousarray(A.data, dtype=np.float64)
-                return n, A.indptr, A.indices, data, None, None
+                return n, A.indptr, A.indices, data, None, None, True
 
             raw_indptr = np.asarray(A.indptr)
             raw_indices = np.asarray(A.indices)
@@ -84,6 +85,7 @@ def _to_canonical_csc(
                     np.ascontiguousarray(raw_data, dtype=np.float64),
                     None,
                     None,
+                    True,
                 )
 
             col_lens = np.diff(raw_indptr)
@@ -105,7 +107,7 @@ def _to_canonical_csc(
                     if is_identity
                     else np.ascontiguousarray(raw_data[order], dtype=np.float64)
                 )
-                return n, raw_indptr, sorted_rows, data, data_perm, None
+                return n, raw_indptr, sorted_rows, data, data_perm, None, True
 
             unique_mask = np.empty(nnz, dtype=bool)
             unique_mask[0] = True
@@ -119,14 +121,66 @@ def _to_canonical_csc(
             canon_data = np.ascontiguousarray(
                 np.add.reduceat(raw_data[order], reduce_starts), dtype=np.float64
             )
-            return n, canon_indptr, canon_indices, canon_data, order, reduce_starts
+            return n, canon_indptr, canon_indices, canon_data, order, reduce_starts, True
+
+        if A.format in ("csr", "coo"):
+            raw_data = np.asarray(A.data, dtype=np.float64)
+            nnz = int(raw_data.size)
+            if nnz == 0:
+                csc = A.tocsc()
+                return (
+                    n,
+                    csc.indptr,
+                    csc.indices,
+                    np.ascontiguousarray(csc.data, dtype=np.float64),
+                    None,
+                    None,
+                    True,
+                )
+            if A.format == "csr":
+                row_lens = np.diff(np.asarray(A.indptr))
+                rows = np.repeat(np.arange(n, dtype=np.int64), row_lens)
+                cols = np.asarray(A.indices, dtype=np.int64)
+            else:
+                rows = np.asarray(A.row, dtype=np.int64)
+                cols = np.asarray(A.col, dtype=np.int64)
+            order = np.lexsort((rows, cols)).astype(np.intp, copy=False)
+            sorted_rows = rows[order]
+            sorted_cols = cols[order]
+            dup_mask = (
+                (sorted_rows[1:] == sorted_rows[:-1])
+                & (sorted_cols[1:] == sorted_cols[:-1])
+                if nnz > 1
+                else np.empty(0, dtype=bool)
+            )
+            if not np.any(dup_mask):
+                counts = np.bincount(sorted_cols, minlength=n)
+                canon_indptr = np.empty(n + 1, dtype=np.int64)
+                canon_indptr[0] = 0
+                np.cumsum(counts, out=canon_indptr[1:])
+                canon_indices = sorted_rows.astype(np.int64, copy=False)
+                canon_data = np.ascontiguousarray(raw_data[order], dtype=np.float64)
+                return n, canon_indptr, canon_indices, canon_data, order, None, True
+            unique_mask = np.empty(nnz, dtype=bool)
+            unique_mask[0] = True
+            unique_mask[1:] = ~dup_mask
+            reduce_starts = np.flatnonzero(unique_mask).astype(np.intp, copy=False)
+            canon_indices = sorted_rows[unique_mask].astype(np.int64, copy=False)
+            counts = np.bincount(sorted_cols[unique_mask], minlength=n)
+            canon_indptr = np.empty(n + 1, dtype=np.int64)
+            canon_indptr[0] = 0
+            np.cumsum(counts, out=canon_indptr[1:])
+            canon_data = np.ascontiguousarray(
+                np.add.reduceat(raw_data[order], reduce_starts), dtype=np.float64
+            )
+            return n, canon_indptr, canon_indices, canon_data, order, reduce_starts, True
 
         csc = A.tocsc()
         if not csc.has_canonical_format:
             csc.sum_duplicates()
             csc.sort_indices()
         data = np.ascontiguousarray(csc.data, dtype=np.float64)
-        return n, csc.indptr, csc.indices, data, None, None
+        return n, csc.indptr, csc.indices, data, None, None, False
 
     if isinstance(A, np.ndarray):
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -148,6 +202,7 @@ def _to_canonical_csc(
             np.ascontiguousarray(csc.data, dtype=np.float64),
             None,
             None,
+            False,
         )
 
     raise TypeError(
@@ -172,6 +227,7 @@ class NativeSuperLU:
         pattern_indices: NDArray[Any],
         data_perm: Optional[NDArray[np.intp]] = None,
         dup_reduce_starts: Optional[NDArray[np.intp]] = None,
+        allow_1d_refactor: bool = True,
     ) -> None:
         self._solver = solver
         self._n = int(n)
@@ -186,6 +242,7 @@ class NativeSuperLU:
             if dup_reduce_starts is not None
             else None
         )
+        self._allow_1d_refactor: bool = bool(allow_1d_refactor)
         self._cached_lu: Optional[Tuple[sp.csc_matrix, sp.csc_matrix]] = None
 
     @property
@@ -311,6 +368,10 @@ class NativeSuperLU:
                     raise ValueError(
                         "reanalyze=True requires a sparse matrix, not a 1-D data vector"
                     )
+                if not self._allow_1d_refactor:
+                    raise ValueError(
+                        "1-D value-vector refactor requires the initial matrix to be CSC, CSR, or COO; pass a 2-D sparse/dense matrix instead"
+                    )
                 if self._data_perm is not None:
                     arr_f64 = np.asarray(arr, dtype=np.float64)
                     if arr_f64.size != self._data_perm.size:
@@ -326,7 +387,7 @@ class NativeSuperLU:
                 self._stats = self._solver.refactor(arr)
                 return self
 
-        n, indptr, indices, data, data_perm, dup_reduce_starts = _to_canonical_csc(
+        n, indptr, indices, data, data_perm, dup_reduce_starts, allow_1d = _to_canonical_csc(
             A_or_data  # type: ignore[arg-type]
         )
         same_pattern = (
@@ -345,6 +406,7 @@ class NativeSuperLU:
                 if dup_reduce_starts is not None
                 else None
             )
+            self._allow_1d_refactor = allow_1d
         else:
             self._solver.analyze(n, indptr, indices, data)
             self._stats = self._solver.factor(data)
@@ -359,6 +421,7 @@ class NativeSuperLU:
                 if dup_reduce_starts is not None
                 else None
             )
+            self._allow_1d_refactor = allow_1d
         return self
 
 
@@ -448,7 +511,7 @@ def splu(
 
     Drop-in replacement for `scipy.sparse.linalg.splu`.
     """
-    n, indptr, indices, data, data_perm, dup_reduce_starts = _to_canonical_csc(A)
+    n, indptr, indices, data, data_perm, dup_reduce_starts, allow_1d = _to_canonical_csc(A)
 
     extra: Dict[str, Any] = {}
     if ordering is not None:
@@ -497,6 +560,7 @@ def splu(
         pattern_indices=indices,
         data_perm=data_perm,
         dup_reduce_starts=dup_reduce_starts,
+        allow_1d_refactor=allow_1d,
     )
 
 

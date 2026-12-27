@@ -85,6 +85,49 @@ const LARGE_FRONT_MIN_ELEMS: usize = 262_144; // 1 MiB
 const LARGE_FRONT_MAX_ELEMS: usize = 64 * 1024 * 1024; // 256 MiB
 const LARGE_FRONT_GLOBAL_CAP: usize = 4;
 
+/// Scoped RAII guard enabling x86 MXCSR Flush-to-Zero (FTZ, bit 15) and Denormals-Are-Zero
+/// (DAZ, bit 6) during `f32` factorization (Zounon et al. 2022), preventing severe x86 subnormal
+/// microcode stalls during sparse fill-in while restoring the caller's exact MXCSR on exit.
+struct FtzDazGuard {
+    #[cfg(target_arch = "x86_64")]
+    prev_mxcsr: u32,
+}
+
+impl FtzDazGuard {
+    #[inline]
+    fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            const FTZ_DAZ_MASK: u32 = 0x8040;
+            #[allow(deprecated)]
+            unsafe {
+                let prev = std::arch::x86_64::_mm_getcsr();
+                if (prev & FTZ_DAZ_MASK) != FTZ_DAZ_MASK {
+                    std::arch::x86_64::_mm_setcsr(prev | FTZ_DAZ_MASK);
+                }
+                Self { prev_mxcsr: prev }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for FtzDazGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[allow(deprecated)]
+            unsafe {
+                std::arch::x86_64::_mm_setcsr(self.prev_mxcsr);
+            }
+        }
+    }
+}
+
 /// Returns `true` when `mode` explicitly opts into `PrecisionMode::Fp32Ir`.
 #[inline]
 pub const fn is_fp32_ir_mode(mode: PrecisionMode) -> bool {
@@ -1352,6 +1395,7 @@ fn run_fp32_multifrontal_dag(
 
     // Execute assembly forest bottom-up, deferring giant roots to top-level 8T execution.
     if !use_dag_par {
+        let _ftz = FtzDazGuard::enter();
         for s in 0..num_sn {
             factor_snode(s, true);
             if aborted.load(Ordering::Acquire) {
@@ -1367,10 +1411,12 @@ fn run_fp32_multifrontal_dag(
             &sym.cp_weight,
             |s| {
                 if !is_deferred_root[s] {
+                    let _ftz = FtzDazGuard::enter();
                     factor_snode(s, false);
                 }
             },
         );
+        let _ftz = FtzDazGuard::enter();
         for &r in &deferred_roots {
             if aborted.load(Ordering::Acquire) {
                 break;

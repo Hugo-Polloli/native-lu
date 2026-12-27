@@ -555,6 +555,7 @@ def solve_single_matrix(
     refactor_iters: int = 3,
     adaptive_sec: float = 5.0,
     ordering: int = 3,
+    par_fac: int = 0,
 ) -> dict[str, Any]:
     """Run maximally tuned Intel MKL PARDISO (`mtype = 11`, unsymmetric) on one `.mtx`.
 
@@ -641,6 +642,9 @@ def solve_single_matrix(
         iparm[12] = 1
         # Report nnz(L+U) in iparm(18) -> iparm[17] = -1
         iparm[17] = -1
+        # Optional two-level parallel factorization: iparm(24) -> iparm[23] (0=default, 1 or 10=2-level)
+        if par_fac:
+            iparm[23] = int(par_fac)
 
         x = np.zeros(n, dtype=np.float64)
         b_copy = b.copy()
@@ -779,6 +783,7 @@ def run_single_isolated(
     refactor_iters: int = 3,
     adaptive_sec: float = 5.0,
     ordering: int = 3,
+    par_fac: int = 0,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Run MKL PARDISO in an isolated subprocess with hard timeout."""
@@ -799,6 +804,8 @@ def run_single_isolated(
         str(adaptive_sec),
         "--ordering",
         str(ordering),
+        "--par-fac",
+        str(par_fac),
     ]
     env = os.environ.copy()
     env["MKL_NUM_THREADS"] = str(threads)
@@ -903,6 +910,12 @@ def main() -> None:
         default=3,
         help="PARDISO iparm(2): 3=parallel OpenMP ND (default), 2=METIS ND",
     )
+    ap.add_argument(
+        "--par-fac",
+        type=int,
+        default=0,
+        help="PARDISO iparm(24) / iparm[23]: 0=default, 1 or 10=two-level parallel factorization",
+    )
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--run-tag", type=str, default="dev_unsealed")
     ap.add_argument("--csv-out", type=Path)
@@ -928,6 +941,7 @@ def main() -> None:
             refactor_iters=args.refactor_iters,
             adaptive_sec=args.adaptive_sec,
             ordering=args.ordering,
+            par_fac=args.par_fac,
         )
         print(json.dumps(res))
         return
