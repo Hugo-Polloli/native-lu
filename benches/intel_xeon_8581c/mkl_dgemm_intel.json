@@ -2,67 +2,69 @@
   "cpu": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz",
   "mkl_lib": "libmkl_rt.so.3",
   "mkl_version": "Intel(R) oneAPI Math Kernel Library Version 2026.3-Product Build 20261215 for Intel(R) 64 architecture applications",
-  "mkl_verbose_header": [],
+  "mkl_verbose_header": [
+    "MKL_VERBOSE oneMKL 2026 Update 3 Product build 20261215 for Intel(R) 64 architecture Intel(R) Advanced Vector Extensions 512 (Intel(R) AVX-512) with support for INT8, BF16, FP16 (limited) instructions, and Intel(R) Advanced Matrix Extensions (Intel(R) AMX) with INT8 and BF16, Lnx 2.30GHz lp64 intel_thread"
+  ],
   "mkl_cblas_dgemm": [
     {
       "threads": 1,
       "m": 1024,
       "n": 1024,
       "k": 256,
-      "median_ms": 5.17,
-      "best_ms": 4.841,
-      "median_gflops": 103.85,
-      "best_gflops": 110.9
+      "median_ms": 6.205,
+      "best_ms": 5.292,
+      "median_gflops": 86.52,
+      "best_gflops": 101.44
     },
     {
       "threads": 1,
       "m": 2048,
       "n": 2048,
       "k": 512,
-      "median_ms": 42.794,
-      "best_ms": 39.295,
-      "median_gflops": 100.36,
-      "best_gflops": 109.3
+      "median_ms": 49.68,
+      "best_ms": 48.075,
+      "median_gflops": 86.45,
+      "best_gflops": 89.34
     },
     {
       "threads": 1,
       "m": 2048,
       "n": 2048,
       "k": 2048,
-      "median_ms": 172.796,
-      "best_ms": 165.687,
-      "median_gflops": 99.42,
-      "best_gflops": 103.69
+      "median_ms": 197.99,
+      "best_ms": 196.491,
+      "median_gflops": 86.77,
+      "best_gflops": 87.43
     },
     {
       "threads": 8,
       "m": 1024,
       "n": 1024,
       "k": 256,
-      "median_ms": 1.721,
-      "best_ms": 1.698,
-      "median_gflops": 311.92,
-      "best_gflops": 316.15
+      "median_ms": 1.007,
+      "best_ms": 0.97,
+      "median_gflops": 532.97,
+      "best_gflops": 553.26
     },
     {
       "threads": 8,
       "m": 2048,
       "n": 2048,
       "k": 512,
-      "median_ms": 6.416,
-      "best_ms": 5.909,
-      "median_gflops": 669.38,
-      "best_gflops": 726.83
+      "median_ms": 6.932,
+      "best_ms": 6.746,
+      "median_gflops": 619.6,
+      "best_gflops": 636.64
     },
     {
       "threads": 8,
       "m": 2048,
       "n": 2048,
       "k": 2048,
-      "median_ms": 26.658,
-      "best_ms": 26.278,
-      "median_gflops": 644.45,
-      "best_gflops": 653.78
+      "median_ms": 27.973,
+      "best_ms": 27.387,
+      "median_gflops": 614.15,
+      "best_gflops": 627.29
     }
   ]
 }

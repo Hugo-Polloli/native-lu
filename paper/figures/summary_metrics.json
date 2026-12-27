@@ -1,6 +1,6 @@
 {
   "n_matrices": 116,
-  "n_large_hard": 54,
+  "n_large_hard": 51,
   "large_hard_matrices": [
     "2D_54019_highK",
     "ASIC_100k",
@@ -14,7 +14,6 @@
     "bcircuit",
     "cage11",
     "cage12",
-    "circuit_2",
     "circuit_4",
     "crashbasis",
     "dc1",
@@ -25,7 +24,6 @@
     "g7jac200",
     "hcircuit",
     "hvdc2",
-    "lhr34",
     "lhr71",
     "lung2",
     "mac_econ_fwd500",
@@ -39,10 +37,9 @@
     "rajat21",
     "rajat24",
     "rajat29",
-    "rma10",
+    "rim",
     "scircuit",
     "shyy161",
-    "sinc12",
     "sinc15",
     "sme3Dc",
     "ss1",
@@ -62,7 +59,7 @@
   ],
   "run_tags": [
     "v1.0.0_sealed",
-    "v10_post_crush"
+    "v10_sealed_same_session"
   ],
   "solvers": {
     "native_lu_8t": {
@@ -71,46 +68,46 @@
       "gold": 113,
       "timeout": 1,
       "fail": 3,
-      "median_berr": 1.677e-16,
-      "max_berr": 8.144e-13,
+      "median_berr": 1.801e-16,
+      "max_berr": 7.429e-13,
       "geomean_ms": {
-        "analyze_ms": 36.38144176204797,
-        "factor_ms": 10.742650889446642,
-        "refactor_ms": 6.790658869651425,
-        "solve_ms": 1.5534522517525648,
-        "total_ms": 52.66571331959927
+        "analyze_ms": 35.503055741964815,
+        "factor_ms": 9.98406241945002,
+        "refactor_ms": 6.662068966225002,
+        "solve_ms": 1.5062966661120452,
+        "total_ms": 50.26622247411677
       },
-      "large_hard_pass": 53,
+      "large_hard_pass": 50,
       "large_hard_geomean_ms": {
-        "analyze_ms": 142.76770912324338,
-        "factor_ms": 53.14308633753864,
-        "refactor_ms": 39.666808504647335,
-        "solve_ms": 7.117048422175577,
-        "total_ms": 230.12057804075664
+        "analyze_ms": 154.03916658702676,
+        "factor_ms": 51.70674569254346,
+        "refactor_ms": 39.95239540617025,
+        "solve_ms": 7.514692058023596,
+        "total_ms": 236.49378455659706
       }
     },
     "native_lu_8t_fp32": {
       "count": 116,
-      "pass": 112,
-      "gold": 112,
-      "timeout": 2,
-      "fail": 4,
-      "median_berr": 2.1765e-16,
-      "max_berr": 5.9e-13,
+      "pass": 113,
+      "gold": 113,
+      "timeout": 1,
+      "fail": 3,
+      "median_berr": 2.358e-16,
+      "max_berr": 5.955e-13,
       "geomean_ms": {
-        "analyze_ms": 34.856533092251425,
-        "factor_ms": 14.463183418984379,
-        "refactor_ms": 5.337733414625332,
-        "solve_ms": 2.488227108520386,
-        "total_ms": 55.93286283339334
+        "analyze_ms": 35.20451284570292,
+        "factor_ms": 15.595490696968374,
+        "refactor_ms": 5.747903502235421,
+        "solve_ms": 1.8199822434352526,
+        "total_ms": 56.605607446099576
       },
-      "large_hard_pass": 52,
+      "large_hard_pass": 50,
       "large_hard_geomean_ms": {
-        "analyze_ms": 136.78028776109656,
-        "factor_ms": 72.82473638776865,
-        "refactor_ms": 30.50592570162827,
-        "solve_ms": 11.554080430472734,
-        "total_ms": 245.38814113314672
+        "analyze_ms": 153.12801620855893,
+        "factor_ms": 92.70384574136874,
+        "refactor_ms": 35.29046348027634,
+        "solve_ms": 8.848591725135437,
+        "total_ms": 279.80432939763745
       }
     },
     "native_lu_1t": {
@@ -119,22 +116,22 @@
       "gold": 113,
       "timeout": 1,
       "fail": 3,
-      "median_berr": 1.776e-16,
-      "max_berr": 5.433e-13,
+      "median_berr": 1.628e-16,
+      "max_berr": 6.014e-13,
       "geomean_ms": {
-        "analyze_ms": 53.16643044085173,
-        "factor_ms": 22.993380227692125,
-        "refactor_ms": 15.56970917944793,
-        "solve_ms": 2.388695493033254,
-        "total_ms": 85.41869987258642
+        "analyze_ms": 51.27292268623586,
+        "factor_ms": 22.13579131556517,
+        "refactor_ms": 15.331778176274424,
+        "solve_ms": 2.204743491360552,
+        "total_ms": 81.89260020821321
       },
-      "large_hard_pass": 53,
+      "large_hard_pass": 50,
       "large_hard_geomean_ms": {
-        "analyze_ms": 235.83366107911178,
-        "factor_ms": 138.27146302439314,
-        "refactor_ms": 106.1330049782987,
-        "solve_ms": 13.218260163762901,
-        "total_ms": 432.80651985902995
+        "analyze_ms": 250.5710996326255,
+        "factor_ms": 145.10295574422486,
+        "refactor_ms": 112.5040171417383,
+        "solve_ms": 12.944185023909908,
+        "total_ms": 456.33226838534875
       }
     },
     "mkl_pardiso_8t": {
@@ -143,22 +140,22 @@
       "gold": 102,
       "timeout": 1,
       "fail": 12,
-      "median_berr": 9.1515e-17,
-      "max_berr": 3.822e-12,
+      "median_berr": 9.196e-17,
+      "max_berr": 7.048e-12,
       "geomean_ms": {
-        "analyze_ms": 55.95933068517673,
-        "factor_ms": 18.673256540652037,
-        "refactor_ms": 13.28423609538211,
-        "solve_ms": 4.406610209455156,
-        "total_ms": 90.292728206963
+        "analyze_ms": 39.99624783896979,
+        "factor_ms": 10.282718503892848,
+        "refactor_ms": 8.610668097660978,
+        "solve_ms": 2.7366657863599713,
+        "total_ms": 58.709927394596015
       },
-      "large_hard_pass": 47,
+      "large_hard_pass": 43,
       "large_hard_geomean_ms": {
-        "analyze_ms": 210.2188047092331,
-        "factor_ms": 118.14775551985865,
-        "refactor_ms": 85.7546579612889,
-        "solve_ms": 21.583634868865552,
-        "total_ms": 403.15412498434677
+        "analyze_ms": 149.11002287929935,
+        "factor_ms": 65.08659785107233,
+        "refactor_ms": 58.39387135092489,
+        "solve_ms": 14.859445561228162,
+        "total_ms": 262.72642396328234
       }
     },
     "umfpack": {
@@ -176,13 +173,13 @@
         "solve_ms": 8.994494313172273,
         "total_ms": 123.23698278475145
       },
-      "large_hard_pass": 45,
+      "large_hard_pass": 42,
       "large_hard_geomean_ms": {
-        "analyze_ms": 129.0357150217882,
-        "factor_ms": 524.0670807137038,
-        "refactor_ms": 522.5716779179804,
-        "solve_ms": 50.18208518984615,
-        "total_ms": 886.6784296439897
+        "analyze_ms": 153.327053609406,
+        "factor_ms": 622.5794877145781,
+        "refactor_ms": 621.4570939206,
+        "solve_ms": 58.193166698540956,
+        "total_ms": 1059.8548649360423
       }
     },
     "klu": {
@@ -200,13 +197,13 @@
         "solve_ms": 1.8100731416262419,
         "total_ms": 55.06857607484111
       },
-      "large_hard_pass": 27,
+      "large_hard_pass": 25,
       "large_hard_geomean_ms": {
-        "analyze_ms": 39.16294896019908,
-        "factor_ms": 247.87438737922866,
-        "refactor_ms": 226.78433896400233,
-        "solve_ms": 11.70666676088603,
-        "total_ms": 352.1316703680458
+        "analyze_ms": 39.42745917516895,
+        "factor_ms": 234.30041720884634,
+        "refactor_ms": 213.92321916702758,
+        "solve_ms": 11.73505605414504,
+        "total_ms": 339.8462447151051
       }
     },
     "faer_8t": {
@@ -224,13 +221,13 @@
         "solve_ms": 2.4116685408695284,
         "total_ms": 166.0843793754542
       },
-      "large_hard_pass": 37,
+      "large_hard_pass": 34,
       "large_hard_geomean_ms": {
-        "analyze_ms": 142.23699080155762,
-        "factor_ms": 871.2551374106763,
-        "refactor_ms": 715.2771506901395,
-        "solve_ms": 17.335055233231834,
-        "total_ms": 1130.3878902331116
+        "analyze_ms": 163.71884203095496,
+        "factor_ms": 1035.963688292452,
+        "refactor_ms": 846.2390193665375,
+        "solve_ms": 20.45337061548828,
+        "total_ms": 1344.2355904846643
       }
     },
     "scipy_superlu": {
@@ -248,13 +245,13 @@
         "solve_ms": 2.8233416598323666,
         "total_ms": 143.77745302806787
       },
-      "large_hard_pass": 36,
+      "large_hard_pass": 33,
       "large_hard_geomean_ms": {
         "analyze_ms": null,
-        "factor_ms": 1145.679104185864,
+        "factor_ms": 1422.9725108841208,
         "refactor_ms": null,
-        "solve_ms": 16.06135576309652,
-        "total_ms": 1171.5549547503285
+        "solve_ms": 19.73811897642743,
+        "total_ms": 1455.4694598824703
       }
     },
     "cudss": {
@@ -272,125 +269,125 @@
         "solve_ms": 3.844608482138206,
         "total_ms": 230.09331514394813
       },
-      "large_hard_pass": 48,
+      "large_hard_pass": 44,
       "large_hard_geomean_ms": {
-        "analyze_ms": 676.8096909224313,
-        "factor_ms": 73.96141489239042,
-        "refactor_ms": 62.35981331349826,
-        "solve_ms": 9.613323467205232,
-        "total_ms": 878.9273101646444
+        "analyze_ms": 773.7232106769641,
+        "factor_ms": 82.87620837372786,
+        "refactor_ms": 71.1628530553894,
+        "solve_ms": 10.466412859801475,
+        "total_ms": 1008.0743949994122
       }
     }
   },
   "head_to_head_vs_native_8t": {
     "native_lu_8t_fp32": {
-      "common_pass": 112,
+      "common_pass": 113,
       "analyze_ms": {
-        "geomean_speedup": 0.990909759023059,
+        "geomean_speedup": 0.9915910647682922,
         "wins": 52,
-        "n": 112
+        "n": 113
       },
       "factor_ms": {
-        "geomean_speedup": 1.4172228778097864,
-        "wins": 76,
-        "n": 112
+        "geomean_speedup": 1.5620385812679503,
+        "wins": 87,
+        "n": 113
       },
       "refactor_ms": {
-        "geomean_speedup": 0.830501844554025,
+        "geomean_speedup": 0.862780546310138,
         "wins": 39,
-        "n": 112
+        "n": 113
       },
       "solve_ms": {
-        "geomean_speedup": 1.7027996287036569,
-        "wins": 78,
-        "n": 112
+        "geomean_speedup": 1.2082495330304834,
+        "wins": 69,
+        "n": 113
       },
       "total_ms": {
-        "geomean_speedup": 1.1085706017914914,
-        "wins": 77,
-        "n": 112
+        "geomean_speedup": 1.1261162001033016,
+        "wins": 79,
+        "n": 113
       }
     },
     "native_lu_1t": {
       "common_pass": 113,
       "analyze_ms": {
-        "geomean_speedup": 1.4613612838266727,
-        "wins": 94,
+        "geomean_speedup": 1.444183369986121,
+        "wins": 92,
         "n": 113
       },
       "factor_ms": {
-        "geomean_speedup": 2.1403823380577647,
-        "wins": 98,
+        "geomean_speedup": 2.2171126727375303,
+        "wins": 100,
         "n": 113
       },
       "refactor_ms": {
-        "geomean_speedup": 2.29281274148986,
+        "geomean_speedup": 2.301353866794632,
         "wins": 101,
         "n": 113
       },
       "solve_ms": {
-        "geomean_speedup": 1.5376690788779566,
+        "geomean_speedup": 1.463684771374614,
         "wins": 94,
         "n": 113
       },
       "total_ms": {
-        "geomean_speedup": 1.621903407141327,
-        "wins": 100,
+        "geomean_speedup": 1.6291775307042744,
+        "wins": 101,
         "n": 113
       }
     },
     "mkl_pardiso_8t": {
       "common_pass": 102,
       "analyze_ms": {
-        "geomean_speedup": 1.7098113457875803,
-        "wins": 75,
+        "geomean_speedup": 1.2535908792632606,
+        "wins": 60,
         "n": 102
       },
       "factor_ms": {
-        "geomean_speedup": 1.8793088058447964,
-        "wins": 76,
+        "geomean_speedup": 1.107177417291841,
+        "wins": 62,
         "n": 102
       },
       "refactor_ms": {
-        "geomean_speedup": 2.1317208734141215,
-        "wins": 86,
+        "geomean_speedup": 1.3964251592702754,
+        "wins": 76,
         "n": 102
       },
       "solve_ms": {
-        "geomean_speedup": 3.027065263396827,
-        "wins": 99,
+        "geomean_speedup": 1.9275140605456504,
+        "wins": 97,
         "n": 102
       },
       "total_ms": {
-        "geomean_speedup": 1.896231260279325,
-        "wins": 87,
+        "geomean_speedup": 1.2913860652410578,
+        "wins": 69,
         "n": 102
       }
     },
     "umfpack": {
       "common_pass": 105,
       "analyze_ms": {
-        "geomean_speedup": 0.6927887858115584,
-        "wins": 31,
+        "geomean_speedup": 0.6987904078298097,
+        "wins": 28,
         "n": 105
       },
       "factor_ms": {
-        "geomean_speedup": 9.071328594942253,
+        "geomean_speedup": 9.431415261709452,
         "wins": 105,
         "n": 105
       },
       "refactor_ms": {
-        "geomean_speedup": 14.072499339667942,
+        "geomean_speedup": 13.925100418156399,
         "wins": 105,
         "n": 105
       },
       "solve_ms": {
-        "geomean_speedup": 7.122517458764481,
+        "geomean_speedup": 7.0269591009789325,
         "wins": 105,
         "n": 105
       },
       "total_ms": {
-        "geomean_speedup": 2.8564103787891657,
+        "geomean_speedup": 2.9122462981219037,
         "wins": 95,
         "n": 105
       }
@@ -398,56 +395,56 @@
     "klu": {
       "common_pass": 81,
       "analyze_ms": {
-        "geomean_speedup": 0.3466033110523262,
-        "wins": 1,
+        "geomean_speedup": 0.3559034345603943,
+        "wins": 2,
         "n": 81
       },
       "factor_ms": {
-        "geomean_speedup": 7.912683485028477,
+        "geomean_speedup": 8.207732758181944,
         "wins": 71,
         "n": 81
       },
       "refactor_ms": {
-        "geomean_speedup": 12.718789075805724,
-        "wins": 80,
+        "geomean_speedup": 12.379547478889737,
+        "wins": 79,
         "n": 81
       },
       "solve_ms": {
-        "geomean_speedup": 2.2010345291580307,
-        "wins": 68,
+        "geomean_speedup": 2.2223468006878755,
+        "wins": 62,
         "n": 81
       },
       "total_ms": {
-        "geomean_speedup": 2.1360000239460537,
-        "wins": 51,
+        "geomean_speedup": 2.191819409155044,
+        "wins": 52,
         "n": 81
       }
     },
     "faer_8t": {
       "common_pass": 97,
       "analyze_ms": {
-        "geomean_speedup": 1.0856647108392528,
-        "wins": 50,
+        "geomean_speedup": 1.09720041175362,
+        "wins": 51,
         "n": 97
       },
       "factor_ms": {
-        "geomean_speedup": 16.538067006737986,
+        "geomean_speedup": 17.01418486529839,
         "wins": 97,
         "n": 97
       },
       "refactor_ms": {
-        "geomean_speedup": 21.063556752771706,
+        "geomean_speedup": 20.685069886343804,
         "wins": 97,
         "n": 97
       },
       "solve_ms": {
-        "geomean_speedup": 2.25897037686256,
-        "wins": 73,
+        "geomean_speedup": 2.2440100194632646,
+        "wins": 72,
         "n": 97
       },
       "total_ms": {
-        "geomean_speedup": 4.609450043283597,
-        "wins": 88,
+        "geomean_speedup": 4.668228244621397,
+        "wins": 87,
         "n": 97
       }
     },
@@ -459,7 +456,7 @@
         "n": 0
       },
       "factor_ms": {
-        "geomean_speedup": 20.619364856953577,
+        "geomean_speedup": 21.21255952075267,
         "wins": 96,
         "n": 96
       },
@@ -469,12 +466,12 @@
         "n": 0
       },
       "solve_ms": {
-        "geomean_speedup": 2.720665174332866,
-        "wins": 87,
+        "geomean_speedup": 2.7051213175462916,
+        "wins": 88,
         "n": 96
       },
       "total_ms": {
-        "geomean_speedup": 4.1046057195762895,
+        "geomean_speedup": 4.158537434019779,
         "wins": 85,
         "n": 96
       }
@@ -482,27 +479,27 @@
     "cudss": {
       "common_pass": 102,
       "analyze_ms": {
-        "geomean_speedup": 5.569968888909158,
+        "geomean_speedup": 5.757423067100723,
         "wins": 102,
         "n": 102
       },
       "factor_ms": {
-        "geomean_speedup": 1.5485268077400451,
-        "wins": 71,
+        "geomean_speedup": 1.6772000148777044,
+        "wins": 78,
         "n": 102
       },
       "refactor_ms": {
-        "geomean_speedup": 1.8497511172233512,
+        "geomean_speedup": 1.8879362459332256,
         "wins": 82,
         "n": 102
       },
       "solve_ms": {
-        "geomean_speedup": 2.4380550775003957,
-        "wins": 76,
+        "geomean_speedup": 2.528966015996114,
+        "wins": 79,
         "n": 102
       },
       "total_ms": {
-        "geomean_speedup": 4.472269089850875,
+        "geomean_speedup": 4.728551484350594,
         "wins": 100,
         "n": 102
       }
@@ -510,184 +507,184 @@
   },
   "head_to_head_large_hard": {
     "native_lu_8t_fp32": {
-      "common_pass": 52,
+      "common_pass": 50,
       "analyze_ms": {
-        "geomean_speedup": 1.0034266653900186,
-        "wins": 28,
-        "n": 52
+        "geomean_speedup": 0.9940849434682383,
+        "wins": 22,
+        "n": 50
       },
       "factor_ms": {
-        "geomean_speedup": 1.4841560436413808,
-        "wins": 32,
-        "n": 52
+        "geomean_speedup": 1.7928772058601512,
+        "wins": 42,
+        "n": 50
       },
       "refactor_ms": {
-        "geomean_speedup": 0.8369197023561611,
-        "wins": 18,
-        "n": 52
+        "geomean_speedup": 0.883312830720185,
+        "wins": 17,
+        "n": 50
       },
       "solve_ms": {
-        "geomean_speedup": 1.7986832037036407,
-        "wins": 38,
-        "n": 52
+        "geomean_speedup": 1.1775055660048783,
+        "wins": 32,
+        "n": 50
       },
       "total_ms": {
-        "geomean_speedup": 1.1368313309732887,
-        "wins": 38,
-        "n": 52
+        "geomean_speedup": 1.1831360808160052,
+        "wins": 39,
+        "n": 50
       }
     },
     "native_lu_1t": {
-      "common_pass": 53,
+      "common_pass": 50,
       "analyze_ms": {
-        "geomean_speedup": 1.6518697577162202,
-        "wins": 47,
-        "n": 53
+        "geomean_speedup": 1.6266713536849824,
+        "wins": 41,
+        "n": 50
       },
       "factor_ms": {
-        "geomean_speedup": 2.6018711473805074,
-        "wins": 52,
-        "n": 53
+        "geomean_speedup": 2.8062674183177214,
+        "wins": 49,
+        "n": 50
       },
       "refactor_ms": {
-        "geomean_speedup": 2.6756124069286837,
-        "wins": 52,
-        "n": 53
+        "geomean_speedup": 2.815951734507595,
+        "wins": 49,
+        "n": 50
       },
       "solve_ms": {
-        "geomean_speedup": 1.857267139363128,
-        "wins": 50,
-        "n": 53
+        "geomean_speedup": 1.7225170271733385,
+        "wins": 48,
+        "n": 50
       },
       "total_ms": {
-        "geomean_speedup": 1.8807814735385142,
-        "wins": 53,
-        "n": 53
+        "geomean_speedup": 1.9295740445818794,
+        "wins": 48,
+        "n": 50
       }
     },
     "mkl_pardiso_8t": {
-      "common_pass": 47,
+      "common_pass": 43,
       "analyze_ms": {
-        "geomean_speedup": 1.5425311757377913,
-        "wins": 35,
-        "n": 47
+        "geomean_speedup": 1.0088559445262946,
+        "wins": 21,
+        "n": 43
       },
       "factor_ms": {
-        "geomean_speedup": 2.1942743769042767,
-        "wins": 39,
-        "n": 47
+        "geomean_speedup": 1.185463707051501,
+        "wins": 28,
+        "n": 43
       },
       "refactor_ms": {
-        "geomean_speedup": 2.145115386691973,
-        "wins": 41,
-        "n": 47
+        "geomean_speedup": 1.3804870991103473,
+        "wins": 34,
+        "n": 43
       },
       "solve_ms": {
-        "geomean_speedup": 3.021458263732298,
-        "wins": 45,
-        "n": 47
+        "geomean_speedup": 1.8990460631214305,
+        "wins": 41,
+        "n": 43
       },
       "total_ms": {
-        "geomean_speedup": 1.805978417111942,
-        "wins": 42,
-        "n": 47
+        "geomean_speedup": 1.1316452759780764,
+        "wins": 27,
+        "n": 43
       }
     },
     "umfpack": {
-      "common_pass": 45,
+      "common_pass": 42,
       "analyze_ms": {
-        "geomean_speedup": 1.0537904536132428,
-        "wins": 22,
-        "n": 45
+        "geomean_speedup": 1.1064874719679516,
+        "wins": 20,
+        "n": 42
       },
       "factor_ms": {
-        "geomean_speedup": 12.329016687883051,
-        "wins": 45,
-        "n": 45
+        "geomean_speedup": 13.916396796778145,
+        "wins": 42,
+        "n": 42
       },
       "refactor_ms": {
-        "geomean_speedup": 16.442688736706955,
-        "wins": 45,
-        "n": 45
+        "geomean_speedup": 18.223580224433093,
+        "wins": 42,
+        "n": 42
       },
       "solve_ms": {
-        "geomean_speedup": 8.72231098611135,
-        "wins": 45,
-        "n": 45
+        "geomean_speedup": 8.565668563541333,
+        "wins": 42,
+        "n": 42
       },
       "total_ms": {
-        "geomean_speedup": 4.721077356925409,
-        "wins": 44,
-        "n": 45
+        "geomean_speedup": 5.131346962517482,
+        "wins": 41,
+        "n": 42
       }
     },
     "klu": {
-      "common_pass": 27,
+      "common_pass": 25,
       "analyze_ms": {
-        "geomean_speedup": 0.42822386777202415,
-        "wins": 1,
-        "n": 27
+        "geomean_speedup": 0.4547943601275149,
+        "wins": 2,
+        "n": 25
       },
       "factor_ms": {
-        "geomean_speedup": 13.715205863203275,
-        "wins": 26,
-        "n": 27
+        "geomean_speedup": 13.596979156060122,
+        "wins": 24,
+        "n": 25
       },
       "refactor_ms": {
-        "geomean_speedup": 19.597241388164456,
-        "wins": 27,
-        "n": 27
+        "geomean_speedup": 18.901705925537666,
+        "wins": 25,
+        "n": 25
       },
       "solve_ms": {
-        "geomean_speedup": 2.8852781115118225,
-        "wins": 26,
-        "n": 27
+        "geomean_speedup": 2.768994548161369,
+        "wins": 22,
+        "n": 25
       },
       "total_ms": {
-        "geomean_speedup": 3.045263436233586,
-        "wins": 21,
-        "n": 27
+        "geomean_speedup": 3.0874001546681225,
+        "wins": 19,
+        "n": 25
       }
     },
     "faer_8t": {
-      "common_pass": 37,
+      "common_pass": 34,
       "analyze_ms": {
-        "geomean_speedup": 1.2842940528114588,
-        "wins": 22,
-        "n": 37
+        "geomean_speedup": 1.28460432546066,
+        "wins": 20,
+        "n": 34
       },
       "factor_ms": {
-        "geomean_speedup": 25.423157142752554,
-        "wins": 37,
-        "n": 37
+        "geomean_speedup": 27.810190337005025,
+        "wins": 34,
+        "n": 34
       },
       "refactor_ms": {
-        "geomean_speedup": 28.205563328454186,
-        "wins": 37,
-        "n": 37
+        "geomean_speedup": 30.609351478699278,
+        "wins": 34,
+        "n": 34
       },
       "solve_ms": {
-        "geomean_speedup": 3.371512033664909,
-        "wins": 34,
-        "n": 37
+        "geomean_speedup": 3.347144289094983,
+        "wins": 31,
+        "n": 34
       },
       "total_ms": {
-        "geomean_speedup": 7.022637964509216,
-        "wins": 36,
-        "n": 37
+        "geomean_speedup": 7.351733829300303,
+        "wins": 33,
+        "n": 34
       }
     },
     "scipy_superlu": {
-      "common_pass": 36,
+      "common_pass": 33,
       "analyze_ms": {
         "geomean_speedup": null,
         "wins": 0,
         "n": 0
       },
       "factor_ms": {
-        "geomean_speedup": 34.77244445227908,
-        "wins": 36,
-        "n": 36
+        "geomean_speedup": 39.737561261994394,
+        "wins": 33,
+        "n": 33
       },
       "refactor_ms": {
         "geomean_speedup": null,
@@ -695,42 +692,42 @@
         "n": 0
       },
       "solve_ms": {
-        "geomean_speedup": 3.225284002810068,
-        "wins": 34,
-        "n": 36
+        "geomean_speedup": 3.3368374578208275,
+        "wins": 32,
+        "n": 33
       },
       "total_ms": {
-        "geomean_speedup": 7.527881960072153,
-        "wins": 35,
-        "n": 36
+        "geomean_speedup": 8.2323667318553,
+        "wins": 32,
+        "n": 33
       }
     },
     "cudss": {
-      "common_pass": 47,
+      "common_pass": 43,
       "analyze_ms": {
-        "geomean_speedup": 4.555825717805429,
-        "wins": 47,
-        "n": 47
+        "geomean_speedup": 4.814245836333216,
+        "wins": 43,
+        "n": 43
       },
       "factor_ms": {
-        "geomean_speedup": 1.1779631740387666,
-        "wins": 27,
-        "n": 47
+        "geomean_speedup": 1.298715891345211,
+        "wins": 29,
+        "n": 43
       },
       "refactor_ms": {
-        "geomean_speedup": 1.3398004801517904,
-        "wins": 33,
-        "n": 47
+        "geomean_speedup": 1.4442547599910935,
+        "wins": 32,
+        "n": 43
       },
       "solve_ms": {
-        "geomean_speedup": 1.2073345233891086,
+        "geomean_speedup": 1.1986155759177113,
         "wins": 23,
-        "n": 47
+        "n": 43
       },
       "total_ms": {
-        "geomean_speedup": 3.4338406928622827,
-        "wins": 45,
-        "n": 47
+        "geomean_speedup": 3.7798812324049114,
+        "wins": 41,
+        "n": 43
       }
     }
   },
@@ -742,44 +739,44 @@
           "pass": 25,
           "gold": 25,
           "geomean_ms": {
-            "analyze_ms": 29.43555401930132,
-            "factor_ms": 9.140143930918764,
-            "refactor_ms": 6.066499049580302,
-            "solve_ms": 1.250553786338114,
-            "total_ms": 43.576651513635106
+            "analyze_ms": 29.748718150059933,
+            "factor_ms": 9.017997218132066,
+            "refactor_ms": 6.0049733964463545,
+            "solve_ms": 1.2889393545391337,
+            "total_ms": 43.5556223840616
           }
         },
         "native_lu_8t_fp32": {
           "pass": 25,
           "gold": 25,
           "geomean_ms": {
-            "analyze_ms": 28.971020504383826,
-            "factor_ms": 13.146050121581641,
-            "refactor_ms": 4.577902104581665,
-            "solve_ms": 2.5471428371302407,
-            "total_ms": 47.82715050749266
+            "analyze_ms": 29.303618758114663,
+            "factor_ms": 13.889265536261714,
+            "refactor_ms": 4.948561327190436,
+            "solve_ms": 1.6752977566559348,
+            "total_ms": 47.82690056099956
           }
         },
         "native_lu_1t": {
           "pass": 25,
           "gold": 25,
           "geomean_ms": {
-            "analyze_ms": 43.63393555570396,
-            "factor_ms": 22.086349781616335,
-            "refactor_ms": 15.706134833041864,
-            "solve_ms": 1.6808801774673543,
-            "total_ms": 72.98985287919844
+            "analyze_ms": 44.713982501710184,
+            "factor_ms": 22.28180952521927,
+            "refactor_ms": 16.508018275231752,
+            "solve_ms": 1.734265521877908,
+            "total_ms": 74.42138864510193
           }
         },
         "mkl_pardiso_8t": {
           "pass": 22,
           "gold": 22,
           "geomean_ms": {
-            "analyze_ms": 35.435251420948674,
-            "factor_ms": 12.661051092703191,
-            "refactor_ms": 12.069400293984646,
-            "solve_ms": 2.7825797666463132,
-            "total_ms": 56.746712099728434
+            "analyze_ms": 31.904689516523057,
+            "factor_ms": 10.83012700078934,
+            "refactor_ms": 9.131381482631838,
+            "solve_ms": 2.3973866377998063,
+            "total_ms": 50.10383635571559
           }
         },
         "umfpack": {
@@ -840,28 +837,28 @@
       },
       "vs_mkl_8t": {
         "analyze_ms": {
-          "geomean_speedup": 1.2792514283443048,
-          "wins": 14,
+          "geomean_speedup": 1.1795377030471623,
+          "wins": 12,
           "n": 22
         },
         "factor_ms": {
-          "geomean_speedup": 1.322907954657764,
-          "wins": 14,
+          "geomean_speedup": 1.1911438529658742,
+          "wins": 16,
           "n": 22
         },
         "refactor_ms": {
-          "geomean_speedup": 1.8721643971092519,
-          "wins": 19,
+          "geomean_speedup": 1.4667188890717016,
+          "wins": 18,
           "n": 22
         },
         "solve_ms": {
-          "geomean_speedup": 2.1273932897513386,
+          "geomean_speedup": 1.872933609140057,
           "wins": 22,
           "n": 22
         },
         "total_ms": {
-          "geomean_speedup": 1.3492841729380745,
-          "wins": 18,
+          "geomean_speedup": 1.234840524980548,
+          "wins": 17,
           "n": 22
         }
       }
@@ -873,44 +870,44 @@
           "pass": 30,
           "gold": 30,
           "geomean_ms": {
-            "analyze_ms": 32.54533138945174,
-            "factor_ms": 7.7250994518523814,
-            "refactor_ms": 4.209126777326192,
-            "solve_ms": 1.431726883442203,
-            "total_ms": 43.59069666585814
+            "analyze_ms": 30.28323674464211,
+            "factor_ms": 6.951407647479054,
+            "refactor_ms": 4.105080589201801,
+            "solve_ms": 1.2835357381489065,
+            "total_ms": 39.93012084017283
           }
         },
         "native_lu_8t_fp32": {
-          "pass": 29,
-          "gold": 29,
+          "pass": 30,
+          "gold": 30,
           "geomean_ms": {
-            "analyze_ms": 27.79433527189453,
-            "factor_ms": 10.190111184471542,
-            "refactor_ms": 2.809911046557209,
-            "solve_ms": 1.557698994607804,
-            "total_ms": 40.46580652981615
+            "analyze_ms": 29.924431137221305,
+            "factor_ms": 11.906302501414277,
+            "refactor_ms": 3.3760561262359956,
+            "solve_ms": 1.4797480691774334,
+            "total_ms": 45.20118117867819
           }
         },
         "native_lu_1t": {
           "pass": 30,
           "gold": 30,
           "geomean_ms": {
-            "analyze_ms": 40.18600902468337,
-            "factor_ms": 13.018341550634922,
-            "refactor_ms": 8.058894482299912,
-            "solve_ms": 2.44722615229875,
-            "total_ms": 57.55058671379581
+            "analyze_ms": 37.03326290414593,
+            "factor_ms": 12.047201194784426,
+            "refactor_ms": 7.573250094278693,
+            "solve_ms": 1.9212493585416628,
+            "total_ms": 52.6475989255374
           }
         },
         "mkl_pardiso_8t": {
           "pass": 29,
           "gold": 29,
           "geomean_ms": {
-            "analyze_ms": 63.88978295710255,
-            "factor_ms": 13.5539772764074,
-            "refactor_ms": 8.946736952865614,
-            "solve_ms": 4.47300575793513,
-            "total_ms": 88.166258813392
+            "analyze_ms": 45.132274606123325,
+            "factor_ms": 6.552931637415538,
+            "refactor_ms": 5.889728637188329,
+            "solve_ms": 2.5411394678844212,
+            "total_ms": 56.40881798239209
           }
         },
         "umfpack": {
@@ -971,28 +968,28 @@
       },
       "vs_mkl_8t": {
         "analyze_ms": {
-          "geomean_speedup": 1.9158875980683114,
-          "wins": 21,
-          "n": 29
-        },
-        "factor_ms": {
-          "geomean_speedup": 1.6938646855004231,
+          "geomean_speedup": 1.4390259447412155,
           "wins": 22,
           "n": 29
         },
+        "factor_ms": {
+          "geomean_speedup": 0.9015079813128163,
+          "wins": 12,
+          "n": 29
+        },
         "refactor_ms": {
-          "geomean_speedup": 2.0654524206148985,
-          "wins": 24,
+          "geomean_speedup": 1.3664998592969528,
+          "wins": 21,
           "n": 29
         },
         "solve_ms": {
-          "geomean_speedup": 3.009735263746697,
+          "geomean_speedup": 1.8614996843071228,
           "wins": 28,
           "n": 29
         },
         "total_ms": {
-          "geomean_speedup": 1.9666800069469237,
-          "wins": 24,
+          "geomean_speedup": 1.3593619737825182,
+          "wins": 21,
           "n": 29
         }
       }
@@ -1004,44 +1001,44 @@
           "pass": 17,
           "gold": 17,
           "geomean_ms": {
-            "analyze_ms": 70.40276142407987,
-            "factor_ms": 53.7248953046258,
-            "refactor_ms": 42.01082619872513,
-            "solve_ms": 4.227520279441855,
-            "total_ms": 145.18062184891957
+            "analyze_ms": 73.62112782585541,
+            "factor_ms": 48.902477384150764,
+            "refactor_ms": 40.00611137562394,
+            "solve_ms": 4.580439853579309,
+            "total_ms": 139.09135807447714
           }
         },
         "native_lu_8t_fp32": {
           "pass": 17,
           "gold": 17,
           "geomean_ms": {
-            "analyze_ms": 70.20884132834166,
-            "factor_ms": 79.54309467599714,
-            "refactor_ms": 34.48415203845783,
-            "solve_ms": 6.3104146556712655,
-            "total_ms": 170.51559215839328
+            "analyze_ms": 71.65420094583853,
+            "factor_ms": 78.83902069183159,
+            "refactor_ms": 33.10811995227391,
+            "solve_ms": 5.227714316261689,
+            "total_ms": 165.98351161851494
           }
         },
         "native_lu_1t": {
           "pass": 17,
           "gold": 17,
           "geomean_ms": {
-            "analyze_ms": 114.39824055880716,
-            "factor_ms": 145.70471128529735,
-            "refactor_ms": 117.01677173393954,
-            "solve_ms": 7.132209035129667,
-            "total_ms": 294.76412571032967
+            "analyze_ms": 113.89868537159204,
+            "factor_ms": 141.16120319984068,
+            "refactor_ms": 117.10617662733853,
+            "solve_ms": 7.119079466914878,
+            "total_ms": 287.71133511030337
           }
         },
         "mkl_pardiso_8t": {
           "pass": 16,
           "gold": 16,
           "geomean_ms": {
-            "analyze_ms": 94.5477958553954,
-            "factor_ms": 87.8237635507688,
-            "refactor_ms": 56.72192675135176,
-            "solve_ms": 14.973388030118235,
-            "total_ms": 231.767868333082
+            "analyze_ms": 64.80487278576857,
+            "factor_ms": 50.95528815611802,
+            "refactor_ms": 42.399793614933465,
+            "solve_ms": 8.298146158360415,
+            "total_ms": 141.33836292817267
           }
         },
         "umfpack": {
@@ -1102,28 +1099,28 @@
       },
       "vs_mkl_8t": {
         "analyze_ms": {
-          "geomean_speedup": 1.3668649577461578,
-          "wins": 10,
+          "geomean_speedup": 0.8923528227421131,
+          "wins": 5,
           "n": 16
         },
         "factor_ms": {
-          "geomean_speedup": 1.7624397050808722,
-          "wins": 12,
+          "geomean_speedup": 1.114458976429152,
+          "wins": 13,
           "n": 16
         },
         "refactor_ms": {
-          "geomean_speedup": 1.4723580818122823,
-          "wins": 14,
+          "geomean_speedup": 1.1447834523250224,
+          "wins": 11,
           "n": 16
         },
         "solve_ms": {
-          "geomean_speedup": 3.6617701003923937,
-          "wins": 14,
+          "geomean_speedup": 1.8632015982025412,
+          "wins": 13,
           "n": 16
         },
         "total_ms": {
-          "geomean_speedup": 1.6631741992873454,
-          "wins": 15,
+          "geomean_speedup": 1.051997621166482,
+          "wins": 10,
           "n": 16
         }
       }
@@ -1135,44 +1132,44 @@
           "pass": 22,
           "gold": 22,
           "geomean_ms": {
-            "analyze_ms": 25.27826216956803,
-            "factor_ms": 6.112665537129265,
-            "refactor_ms": 3.702173305247938,
-            "solve_ms": 0.7805361918512942,
-            "total_ms": 33.47482123198893
+            "analyze_ms": 25.459509050207256,
+            "factor_ms": 6.047931911723391,
+            "refactor_ms": 3.9385140635664473,
+            "solve_ms": 0.7893124796924269,
+            "total_ms": 33.6335927118752
           }
         },
         "native_lu_8t_fp32": {
           "pass": 22,
           "gold": 22,
           "geomean_ms": {
-            "analyze_ms": 25.64117162769272,
-            "factor_ms": 6.534356418140259,
-            "refactor_ms": 3.4198317014285804,
-            "solve_ms": 1.2976795539810424,
-            "total_ms": 34.300531232545026
+            "analyze_ms": 25.777404108769787,
+            "factor_ms": 8.218893400897866,
+            "refactor_ms": 3.9016902079273046,
+            "solve_ms": 0.8683463144666319,
+            "total_ms": 36.76247363803354
           }
         },
         "native_lu_1t": {
           "pass": 22,
           "gold": 22,
           "geomean_ms": {
-            "analyze_ms": 38.11572300747407,
-            "factor_ms": 11.224048627502762,
-            "refactor_ms": 6.9176770871589435,
-            "solve_ms": 1.1214391431906927,
-            "total_ms": 53.209346117597235
+            "analyze_ms": 36.82898450296476,
+            "factor_ms": 11.26418396868095,
+            "refactor_ms": 7.120244785296758,
+            "solve_ms": 1.1052062711588984,
+            "total_ms": 51.721434862070055
           }
         },
         "mkl_pardiso_8t": {
           "pass": 17,
           "gold": 16,
           "geomean_ms": {
-            "analyze_ms": 33.28014923030895,
-            "factor_ms": 11.086480726827894,
-            "refactor_ms": 6.407352295476004,
-            "solve_ms": 2.001258238769067,
-            "total_ms": 53.692195133922006
+            "analyze_ms": 27.016992379972862,
+            "factor_ms": 5.078937030465278,
+            "refactor_ms": 3.6938739651288346,
+            "solve_ms": 1.0563930822924659,
+            "total_ms": 35.78049580909923
           }
         },
         "umfpack": {
@@ -1233,28 +1230,28 @@
       },
       "vs_mkl_8t": {
         "analyze_ms": {
-          "geomean_speedup": 1.9910019908797258,
-          "wins": 15,
+          "geomean_speedup": 1.572022395105904,
+          "wins": 11,
           "n": 17
         },
         "factor_ms": {
-          "geomean_speedup": 2.39323149035454,
-          "wins": 13,
+          "geomean_speedup": 1.069477355450724,
+          "wins": 8,
           "n": 17
         },
         "refactor_ms": {
-          "geomean_speedup": 2.409170330389238,
-          "wins": 13,
+          "geomean_speedup": 1.2415980349304467,
+          "wins": 12,
           "n": 17
         },
         "solve_ms": {
-          "geomean_speedup": 3.9422507661885,
-          "wins": 17,
+          "geomean_speedup": 2.0024429026919712,
+          "wins": 16,
           "n": 17
         },
         "total_ms": {
-          "geomean_speedup": 2.3519486208843503,
-          "wins": 15,
+          "geomean_speedup": 1.5267325622034191,
+          "wins": 12,
           "n": 17
         }
       }
@@ -1266,44 +1263,44 @@
           "pass": 19,
           "gold": 19,
           "geomean_ms": {
-            "analyze_ms": 48.408433497365124,
-            "factor_ms": 10.176768798009826,
-            "refactor_ms": 6.6258926997418595,
-            "solve_ms": 2.1294793027902124,
-            "total_ms": 62.133955680187036
+            "analyze_ms": 44.07423208585561,
+            "factor_ms": 8.717885505022398,
+            "refactor_ms": 6.063645775915244,
+            "solve_ms": 1.8600432138231322,
+            "total_ms": 55.92136537418136
           }
         },
         "native_lu_8t_fp32": {
           "pass": 19,
           "gold": 19,
           "geomean_ms": {
-            "analyze_ms": 47.90193523537597,
-            "factor_ms": 15.278958018857312,
-            "refactor_ms": 5.487148066246096,
-            "solve_ms": 4.5574179827752355,
-            "total_ms": 73.19086456421881
+            "analyze_ms": 43.9991086390261,
+            "factor_ms": 13.70069300701118,
+            "refactor_ms": 5.301680952331752,
+            "solve_ms": 2.5788538224954363,
+            "total_ms": 63.45469073277683
           }
         },
         "native_lu_1t": {
           "pass": 19,
           "gold": 19,
           "geomean_ms": {
-            "analyze_ms": 79.44978153347225,
-            "factor_ms": 26.17234250365021,
-            "refactor_ms": 18.326153892681457,
-            "solve_ms": 3.2927644129111413,
-            "total_ms": 111.92515415014722
+            "analyze_ms": 73.69673530147692,
+            "factor_ms": 23.89501656852031,
+            "refactor_ms": 16.697480804061723,
+            "solve_ms": 2.9287987977185748,
+            "total_ms": 103.19887638237589
           }
         },
         "mkl_pardiso_8t": {
           "pass": 20,
           "gold": 19,
           "geomean_ms": {
-            "analyze_ms": 78.03758803963679,
-            "factor_ms": 20.566790119779384,
-            "refactor_ms": 15.237180844881843,
-            "solve_ms": 5.256767683678724,
-            "total_ms": 113.99980100601753
+            "analyze_ms": 40.83909199629699,
+            "factor_ms": 9.448751594559191,
+            "refactor_ms": 8.029944827771324,
+            "solve_ms": 3.2592176994187656,
+            "total_ms": 55.87034475108519
           }
         },
         "umfpack": {
@@ -1364,28 +1361,28 @@
       },
       "vs_mkl_8t": {
         "analyze_ms": {
-          "geomean_speedup": 2.1442963463881823,
-          "wins": 15,
+          "geomean_speedup": 1.1812057131339897,
+          "wins": 10,
           "n": 18
         },
         "factor_ms": {
-          "geomean_speedup": 2.8752306170201094,
-          "wins": 15,
+          "geomean_speedup": 1.448379650445923,
+          "wins": 13,
           "n": 18
         },
         "refactor_ms": {
-          "geomean_speedup": 3.254003162498467,
-          "wins": 16,
+          "geomean_speedup": 1.815571732866617,
+          "wins": 14,
           "n": 18
         },
         "solve_ms": {
-          "geomean_speedup": 3.093277846202245,
+          "geomean_speedup": 2.099356674861887,
           "wins": 18,
           "n": 18
         },
         "total_ms": {
-          "geomean_speedup": 2.4847482533841245,
-          "wins": 15,
+          "geomean_speedup": 1.2864969296942468,
+          "wins": 9,
           "n": 18
         }
       }
@@ -1455,7 +1452,7 @@
       "lu_116_intel.csv"
     ],
     "run_tags": [
-      "intel_xeon_8581c_v10_116"
+      "intel_xeon_8581c_v10_2f5ce6b_116"
     ],
     "solvers": {
       "native_lu_8t": {
@@ -1464,46 +1461,46 @@
         "gold": 113,
         "timeout": 1,
         "fail": 3,
-        "median_berr": 1.628e-16,
-        "max_berr": 7.186e-13,
+        "median_berr": 1.736e-16,
+        "max_berr": 7.3e-13,
         "geomean_ms": {
-          "analyze_ms": 46.819788387620235,
-          "factor_ms": 12.900847265848034,
-          "refactor_ms": 10.697205157596208,
-          "solve_ms": 2.6743344225458574,
-          "total_ms": 67.93685223522225
+          "analyze_ms": 49.94399296782817,
+          "factor_ms": 13.131613087793102,
+          "refactor_ms": 11.002860838113449,
+          "solve_ms": 2.663356474803348,
+          "total_ms": 70.82689946213853
         },
         "large_hard_pass": 50,
         "large_hard_geomean_ms": {
-          "analyze_ms": 205.28217612341516,
-          "factor_ms": 72.8239789346958,
-          "refactor_ms": 63.6217842033446,
-          "solve_ms": 11.919444978929182,
-          "total_ms": 330.78103999254404
+          "analyze_ms": 219.03257308547035,
+          "factor_ms": 72.04237469534104,
+          "refactor_ms": 63.80466974677587,
+          "solve_ms": 11.812110561238079,
+          "total_ms": 337.79519333978834
         }
       },
       "native_lu_8t_fp32": {
         "count": 116,
-        "pass": 112,
-        "gold": 112,
+        "pass": 113,
+        "gold": 113,
         "timeout": 1,
-        "fail": 4,
-        "median_berr": 2.6875e-16,
-        "max_berr": 5.9e-13,
+        "fail": 3,
+        "median_berr": 2.394e-16,
+        "max_berr": 8.425e-13,
         "geomean_ms": {
-          "analyze_ms": 45.52421673705416,
-          "factor_ms": 17.854649130066235,
-          "refactor_ms": 8.66365067710369,
-          "solve_ms": 4.016124624972877,
-          "total_ms": 73.39144121940097
+          "analyze_ms": 49.92773892286588,
+          "factor_ms": 20.032495646979477,
+          "refactor_ms": 9.483888362945583,
+          "solve_ms": 3.117274978792997,
+          "total_ms": 78.93584845477696
         },
-        "large_hard_pass": 49,
+        "large_hard_pass": 50,
         "large_hard_geomean_ms": {
-          "analyze_ms": 197.9199657772139,
-          "factor_ms": 107.38859921082582,
-          "refactor_ms": 51.84575541995533,
-          "solve_ms": 19.38704199528023,
-          "total_ms": 366.86113081651143
+          "analyze_ms": 220.0115184275158,
+          "factor_ms": 125.66489091906688,
+          "refactor_ms": 58.209705467680216,
+          "solve_ms": 13.955907879585116,
+          "total_ms": 398.3610081542297
         }
       },
       "native_lu_1t": {
@@ -1512,22 +1509,22 @@
         "gold": 113,
         "timeout": 1,
         "fail": 3,
-        "median_berr": 1.649e-16,
-        "max_berr": 4.652e-13,
+        "median_berr": 1.803e-16,
+        "max_berr": 7.238e-13,
         "geomean_ms": {
-          "analyze_ms": 69.34799192400861,
-          "factor_ms": 30.79731308840473,
-          "refactor_ms": 26.685270689117434,
-          "solve_ms": 4.243412550726898,
-          "total_ms": 116.85354470481742
+          "analyze_ms": 75.86419472346584,
+          "factor_ms": 33.249362461423345,
+          "refactor_ms": 29.044040728914286,
+          "solve_ms": 4.2694023615103704,
+          "total_ms": 125.91768962965031
         },
         "large_hard_pass": 50,
         "large_hard_geomean_ms": {
-          "analyze_ms": 349.94267212269847,
-          "factor_ms": 234.7246787526329,
-          "refactor_ms": 215.7320926045245,
-          "solve_ms": 24.83069977620032,
-          "total_ms": 711.7831698213358
+          "analyze_ms": 383.2347158376614,
+          "factor_ms": 250.00637722082556,
+          "refactor_ms": 228.06761562507774,
+          "solve_ms": 25.025738413896285,
+          "total_ms": 758.4012781261296
         }
       },
       "mkl_pardiso_8t": {
@@ -1536,22 +1533,22 @@
         "gold": 102,
         "timeout": 1,
         "fail": 12,
-        "median_berr": 1.013e-16,
-        "max_berr": 1.085e-11,
+        "median_berr": 8.927999999999999e-17,
+        "max_berr": 5.054e-12,
         "geomean_ms": {
-          "analyze_ms": 55.02421197356953,
-          "factor_ms": 13.913855391825589,
-          "refactor_ms": 11.608277416338996,
-          "solve_ms": 3.2658141368079185,
-          "total_ms": 78.0112397835198
+          "analyze_ms": 54.948648581081144,
+          "factor_ms": 13.020026979486206,
+          "refactor_ms": 11.41831942493206,
+          "solve_ms": 3.150931003834252,
+          "total_ms": 77.13268911458042
         },
         "large_hard_pass": 44,
         "large_hard_geomean_ms": {
-          "analyze_ms": 192.1413169071023,
-          "factor_ms": 82.07468196527277,
-          "refactor_ms": 70.83757315894736,
-          "solve_ms": 15.347113521513485,
-          "total_ms": 322.1601906933742
+          "analyze_ms": 200.9886802681334,
+          "factor_ms": 84.74098206227883,
+          "refactor_ms": 72.84982747465558,
+          "solve_ms": 15.723399707096466,
+          "total_ms": 335.90987599651646
         }
       },
       "mkl_pardiso_8t_ip24_10": {
@@ -1563,246 +1560,246 @@
         "median_berr": 8.73e-17,
         "max_berr": 2.342e-14,
         "geomean_ms": {
-          "analyze_ms": 54.68690890810855,
-          "factor_ms": 11.368396326049043,
-          "refactor_ms": 9.220836320915863,
-          "solve_ms": 4.105598769509084,
-          "total_ms": 79.1130277834764
+          "analyze_ms": 56.22993223760279,
+          "factor_ms": 10.787992433640122,
+          "refactor_ms": 9.248086290536994,
+          "solve_ms": 4.154639727471111,
+          "total_ms": 80.40556426612531
         },
         "large_hard_pass": 41,
         "large_hard_geomean_ms": {
-          "analyze_ms": 176.20119577446962,
-          "factor_ms": 57.983917868899894,
-          "refactor_ms": 49.15787775038963,
-          "solve_ms": 17.392695470185707,
-          "total_ms": 295.971709804285
+          "analyze_ms": 185.01181575076052,
+          "factor_ms": 60.606823251963604,
+          "refactor_ms": 51.46491905072221,
+          "solve_ms": 17.792644703439326,
+          "total_ms": 309.59420032856235
         }
       }
     },
     "head_to_head_vs_native_8t": {
       "native_lu_8t_fp32": {
-        "common_pass": 112,
+        "common_pass": 113,
         "analyze_ms": {
-          "geomean_speedup": 1.0035672655386298,
-          "wins": 68,
-          "n": 112
+          "geomean_speedup": 0.9996745545560849,
+          "wins": 58,
+          "n": 113
         },
         "factor_ms": {
-          "geomean_speedup": 1.4478733176569831,
-          "wins": 83,
-          "n": 112
+          "geomean_speedup": 1.5255167444433242,
+          "wins": 77,
+          "n": 113
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8485195848655124,
-          "wins": 29,
-          "n": 112
+          "geomean_speedup": 0.8619474973357648,
+          "wins": 40,
+          "n": 113
         },
         "solve_ms": {
-          "geomean_speedup": 1.5737286295652995,
-          "wins": 73,
-          "n": 112
+          "geomean_speedup": 1.1704309987355952,
+          "wins": 64,
+          "n": 113
         },
         "total_ms": {
-          "geomean_speedup": 1.1206777618050339,
-          "wins": 88,
-          "n": 112
+          "geomean_speedup": 1.11448967912217,
+          "wins": 87,
+          "n": 113
         }
       },
       "native_lu_1t": {
         "common_pass": 113,
         "analyze_ms": {
-          "geomean_speedup": 1.4811684185728846,
-          "wins": 86,
-          "n": 113
-        },
-        "factor_ms": {
-          "geomean_speedup": 2.3872318192568147,
-          "wins": 97,
-          "n": 113
-        },
-        "refactor_ms": {
-          "geomean_speedup": 2.4946021223279926,
+          "geomean_speedup": 1.518985371720968,
           "wins": 94,
           "n": 113
         },
+        "factor_ms": {
+          "geomean_speedup": 2.5320089953252842,
+          "wins": 92,
+          "n": 113
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.639680820855876,
+          "wins": 100,
+          "n": 113
+        },
         "solve_ms": {
-          "geomean_speedup": 1.5867172463372559,
-          "wins": 90,
+          "geomean_speedup": 1.6030157441938397,
+          "wins": 88,
           "n": 113
         },
         "total_ms": {
-          "geomean_speedup": 1.7200317774545637,
-          "wins": 97,
+          "geomean_speedup": 1.777822982311419,
+          "wins": 98,
           "n": 113
         }
       },
       "mkl_pardiso_8t": {
         "common_pass": 102,
         "analyze_ms": {
-          "geomean_speedup": 1.3081145390208175,
-          "wins": 60,
+          "geomean_speedup": 1.2272996304622015,
+          "wins": 56,
           "n": 102
         },
         "factor_ms": {
-          "geomean_speedup": 1.141075989125267,
+          "geomean_speedup": 1.0533352999611196,
           "wins": 60,
           "n": 102
         },
         "refactor_ms": {
-          "geomean_speedup": 1.158843542478545,
-          "wins": 59,
+          "geomean_speedup": 1.110024670789808,
+          "wins": 56,
           "n": 102
         },
         "solve_ms": {
-          "geomean_speedup": 1.2777363248008793,
-          "wins": 77,
+          "geomean_speedup": 1.2424123389591502,
+          "wins": 74,
           "n": 102
         },
         "total_ms": {
-          "geomean_speedup": 1.2648984720139682,
-          "wins": 61,
+          "geomean_speedup": 1.2035056356776643,
+          "wins": 53,
           "n": 102
         }
       },
       "mkl_pardiso_8t_ip24_10": {
         "common_pass": 91,
         "analyze_ms": {
-          "geomean_speedup": 1.3034653290660771,
-          "wins": 50,
+          "geomean_speedup": 1.2620510630013855,
+          "wins": 49,
           "n": 91
         },
         "factor_ms": {
-          "geomean_speedup": 0.9284956537759029,
-          "wins": 36,
-          "n": 91
-        },
-        "refactor_ms": {
-          "geomean_speedup": 0.908570546650719,
+          "geomean_speedup": 0.8686113188277926,
           "wins": 38,
           "n": 91
         },
+        "refactor_ms": {
+          "geomean_speedup": 0.8903744545429285,
+          "wins": 37,
+          "n": 91
+        },
         "solve_ms": {
-          "geomean_speedup": 1.6124791842520072,
-          "wins": 84,
+          "geomean_speedup": 1.6124068915585577,
+          "wins": 86,
           "n": 91
         },
         "total_ms": {
-          "geomean_speedup": 1.2789493542301948,
-          "wins": 50,
+          "geomean_speedup": 1.2538071373774524,
+          "wins": 53,
           "n": 91
         }
       }
     },
     "head_to_head_large_hard": {
       "native_lu_8t_fp32": {
-        "common_pass": 49,
+        "common_pass": 50,
         "analyze_ms": {
-          "geomean_speedup": 1.0056078735061058,
-          "wins": 32,
-          "n": 49
+          "geomean_speedup": 1.0044694052955458,
+          "wins": 30,
+          "n": 50
         },
         "factor_ms": {
-          "geomean_speedup": 1.5781129638895248,
-          "wins": 39,
-          "n": 49
+          "geomean_speedup": 1.7443191101138662,
+          "wins": 41,
+          "n": 50
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8740725536660326,
-          "wins": 14,
-          "n": 49
+          "geomean_speedup": 0.9123110533868357,
+          "wins": 19,
+          "n": 50
         },
         "solve_ms": {
-          "geomean_speedup": 1.7558908692853812,
-          "wins": 32,
-          "n": 49
+          "geomean_speedup": 1.1814914707437627,
+          "wins": 28,
+          "n": 50
         },
         "total_ms": {
-          "geomean_speedup": 1.1677982544780323,
-          "wins": 43,
-          "n": 49
+          "geomean_speedup": 1.1792974441572897,
+          "wins": 44,
+          "n": 50
         }
       },
       "native_lu_1t": {
         "common_pass": 50,
         "analyze_ms": {
-          "geomean_speedup": 1.7046909708922497,
-          "wins": 43,
-          "n": 50
-        },
-        "factor_ms": {
-          "geomean_speedup": 3.223178439111655,
+          "geomean_speedup": 1.749669971178746,
           "wins": 47,
           "n": 50
         },
+        "factor_ms": {
+          "geomean_speedup": 3.4702684118627993,
+          "wins": 48,
+          "n": 50
+        },
         "refactor_ms": {
-          "geomean_speedup": 3.3908526034889754,
+          "geomean_speedup": 3.5744658898826462,
           "wins": 47,
           "n": 50
         },
         "solve_ms": {
-          "geomean_speedup": 2.0832093960830607,
+          "geomean_speedup": 2.118650878194389,
           "wins": 49,
           "n": 50
         },
         "total_ms": {
-          "geomean_speedup": 2.151825781300461,
-          "wins": 49,
+          "geomean_speedup": 2.245151183555334,
+          "wins": 50,
           "n": 50
         }
       },
       "mkl_pardiso_8t": {
         "common_pass": 44,
         "analyze_ms": {
-          "geomean_speedup": 0.9759054086694855,
-          "wins": 22,
+          "geomean_speedup": 0.9604416545279383,
+          "wins": 20,
           "n": 44
         },
         "factor_ms": {
-          "geomean_speedup": 1.0829129821828187,
-          "wins": 24,
+          "geomean_speedup": 1.135607294712202,
+          "wins": 27,
           "n": 44
         },
         "refactor_ms": {
-          "geomean_speedup": 1.083669357524825,
-          "wins": 22,
+          "geomean_speedup": 1.112078088557148,
+          "wins": 23,
           "n": 44
         },
         "solve_ms": {
-          "geomean_speedup": 1.25827621145372,
-          "wins": 33,
+          "geomean_speedup": 1.3109925656048238,
+          "wins": 34,
           "n": 44
         },
         "total_ms": {
-          "geomean_speedup": 0.9942219775447828,
-          "wins": 21,
+          "geomean_speedup": 1.0220534914821133,
+          "wins": 17,
           "n": 44
         }
       },
       "mkl_pardiso_8t_ip24_10": {
         "common_pass": 41,
         "analyze_ms": {
-          "geomean_speedup": 0.9722987661103624,
+          "geomean_speedup": 0.9614481722323224,
           "wins": 18,
           "n": 41
         },
         "factor_ms": {
-          "geomean_speedup": 0.826252476655379,
-          "wins": 12,
+          "geomean_speedup": 0.8795186981393582,
+          "wins": 19,
           "n": 41
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8096561845563461,
-          "wins": 10,
+          "geomean_speedup": 0.8534357886694511,
+          "wins": 14,
           "n": 41
         },
         "solve_ms": {
-          "geomean_speedup": 1.5694950060037167,
-          "wins": 38,
+          "geomean_speedup": 1.5653303044348956,
+          "wins": 39,
           "n": 41
         },
         "total_ms": {
-          "geomean_speedup": 0.9889088432606961,
-          "wins": 17,
+          "geomean_speedup": 1.020767735276518,
+          "wins": 20,
           "n": 41
         }
       }
@@ -1815,82 +1812,82 @@
             "pass": 25,
             "gold": 25,
             "geomean_ms": {
-              "analyze_ms": 40.86730291968233,
-              "factor_ms": 11.961254191362707,
-              "refactor_ms": 10.024881765067844,
-              "solve_ms": 2.478692444473868,
-              "total_ms": 61.651461215966215
+              "analyze_ms": 42.361351112591315,
+              "factor_ms": 11.822126269439861,
+              "refactor_ms": 10.173475507620468,
+              "solve_ms": 2.4457949121020377,
+              "total_ms": 62.82340374075257
             }
           },
           "native_lu_8t_fp32": {
             "pass": 25,
             "gold": 25,
             "geomean_ms": {
-              "analyze_ms": 40.273950378249715,
-              "factor_ms": 17.322617352174383,
-              "refactor_ms": 7.970723531196128,
-              "solve_ms": 4.741123532135819,
-              "total_ms": 67.19281536963034
+              "analyze_ms": 42.74933531275066,
+              "factor_ms": 17.82747438490597,
+              "refactor_ms": 8.150437684056847,
+              "solve_ms": 3.0198778293551842,
+              "total_ms": 68.42065999694199
             }
           },
           "native_lu_1t": {
             "pass": 25,
             "gold": 25,
             "geomean_ms": {
-              "analyze_ms": 59.306198824623124,
-              "factor_ms": 30.232584326361316,
-              "refactor_ms": 27.357904191828005,
-              "solve_ms": 3.574381356842455,
-              "total_ms": 103.65230885417695
+              "analyze_ms": 64.56184240973745,
+              "factor_ms": 32.71245965341189,
+              "refactor_ms": 29.861909816825886,
+              "solve_ms": 3.628543501698274,
+              "total_ms": 111.89365721287098
             }
           },
           "mkl_pardiso_8t": {
             "pass": 22,
             "gold": 22,
             "geomean_ms": {
-              "analyze_ms": 44.09162794057069,
-              "factor_ms": 13.568447689917662,
-              "refactor_ms": 11.054730601764755,
-              "solve_ms": 2.9646087782063812,
-              "total_ms": 66.87390120140063
+              "analyze_ms": 43.42147634899302,
+              "factor_ms": 12.907104523885774,
+              "refactor_ms": 11.087113217576686,
+              "solve_ms": 2.829568377500782,
+              "total_ms": 65.44079072573624
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 22,
             "gold": 22,
             "geomean_ms": {
-              "analyze_ms": 47.30133950025802,
-              "factor_ms": 16.44030865766633,
-              "refactor_ms": 14.002269697751167,
-              "solve_ms": 4.395198070304531,
-              "total_ms": 77.62523537290528
+              "analyze_ms": 49.36219922454892,
+              "factor_ms": 16.20946578221085,
+              "refactor_ms": 13.93115191023135,
+              "solve_ms": 4.612088753985635,
+              "total_ms": 79.64207536317434
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.1613396985474616,
-            "wins": 11,
+            "geomean_speedup": 1.1080339713498366,
+            "wins": 10,
             "n": 22
           },
           "factor_ms": {
-            "geomean_speedup": 1.063790871348209,
-            "wins": 15,
-            "n": 22
-          },
-          "refactor_ms": {
-            "geomean_speedup": 1.0329872477256148,
+            "geomean_speedup": 1.039209950465378,
             "wins": 13,
             "n": 22
           },
+          "refactor_ms": {
+            "geomean_speedup": 1.0352562959876015,
+            "wins": 12,
+            "n": 22
+          },
           "solve_ms": {
-            "geomean_speedup": 1.1740813203787197,
-            "wins": 16,
+            "geomean_speedup": 1.1396735522699255,
+            "wins": 13,
             "n": 22
           },
           "total_ms": {
-            "geomean_speedup": 1.1300911737622175,
-            "wins": 11,
+            "geomean_speedup": 1.0938406235587605,
+            "wins": 10,
             "n": 22
           }
         }
@@ -1902,82 +1899,82 @@
             "pass": 30,
             "gold": 30,
             "geomean_ms": {
-              "analyze_ms": 39.18249469012912,
-              "factor_ms": 8.596422511281734,
-              "refactor_ms": 6.6824545374882955,
-              "solve_ms": 2.2503081064993475,
-              "total_ms": 52.637054827800746
+              "analyze_ms": 42.02126647579373,
+              "factor_ms": 9.230166860197917,
+              "refactor_ms": 7.21356404628196,
+              "solve_ms": 2.226901663159073,
+              "total_ms": 56.07162575002325
             }
           },
           "native_lu_8t_fp32": {
-            "pass": 29,
-            "gold": 29,
+            "pass": 30,
+            "gold": 30,
             "geomean_ms": {
-              "analyze_ms": 35.157347906331495,
-              "factor_ms": 11.984666255655979,
-              "refactor_ms": 4.802886238410191,
-              "solve_ms": 2.411072038683289,
-              "total_ms": 51.20501819481381
+              "analyze_ms": 42.1792352206057,
+              "factor_ms": 15.640735881952358,
+              "refactor_ms": 6.091696224733072,
+              "solve_ms": 2.5274066232081713,
+              "total_ms": 63.257359952389855
             }
           },
           "native_lu_1t": {
             "pass": 30,
             "gold": 30,
             "geomean_ms": {
-              "analyze_ms": 49.6953120094451,
-              "factor_ms": 16.443326732822577,
-              "refactor_ms": 13.334699200530178,
-              "solve_ms": 3.4135543902976884,
-              "total_ms": 74.20049840574379
+              "analyze_ms": 53.89855179446813,
+              "factor_ms": 17.96041480235088,
+              "refactor_ms": 14.821769244390493,
+              "solve_ms": 3.2829601724622313,
+              "total_ms": 79.97397240628278
             }
           },
           "mkl_pardiso_8t": {
             "pass": 29,
             "gold": 29,
             "geomean_ms": {
-              "analyze_ms": 63.30119738013711,
-              "factor_ms": 10.71832093974471,
-              "refactor_ms": 9.102162237209548,
-              "solve_ms": 3.5902566090087515,
-              "total_ms": 80.09488638933733
+              "analyze_ms": 62.60742691249486,
+              "factor_ms": 10.074291803830093,
+              "refactor_ms": 8.86364503976244,
+              "solve_ms": 3.436636074997615,
+              "total_ms": 78.62941729470441
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 26,
             "gold": 26,
             "geomean_ms": {
-              "analyze_ms": 48.916876280126914,
-              "factor_ms": 3.9807190355424797,
-              "refactor_ms": 3.083392899832597,
-              "solve_ms": 2.797418356312972,
-              "total_ms": 58.55719041619188
+              "analyze_ms": 48.36560106858053,
+              "factor_ms": 3.5862756190195384,
+              "refactor_ms": 3.001632822262452,
+              "solve_ms": 2.74209808418163,
+              "total_ms": 57.581709708996605
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.5585084463602275,
-            "wins": 22,
+            "geomean_speedup": 1.4415836686692545,
+            "wins": 21,
             "n": 29
           },
           "factor_ms": {
-            "geomean_speedup": 1.178728611977711,
-            "wins": 18,
+            "geomean_speedup": 1.0362678372472793,
+            "wins": 17,
             "n": 29
           },
           "refactor_ms": {
-            "geomean_speedup": 1.2918522980260667,
-            "wins": 19,
+            "geomean_speedup": 1.1699693751159572,
+            "wins": 18,
             "n": 29
           },
           "solve_ms": {
-            "geomean_speedup": 1.4910254649333003,
-            "wins": 24,
+            "geomean_speedup": 1.4466875656499723,
+            "wins": 25,
             "n": 29
           },
           "total_ms": {
-            "geomean_speedup": 1.4598473086259718,
-            "wins": 22,
+            "geomean_speedup": 1.3498117007927375,
+            "wins": 20,
             "n": 29
           }
         }
@@ -1989,82 +1986,82 @@
             "pass": 17,
             "gold": 17,
             "geomean_ms": {
-              "analyze_ms": 87.41139237069359,
-              "factor_ms": 65.51310857410532,
-              "refactor_ms": 60.683420055973784,
-              "solve_ms": 6.601174134052128,
-              "total_ms": 178.7251643043912
+              "analyze_ms": 94.60811084988431,
+              "factor_ms": 59.41181806515889,
+              "refactor_ms": 56.13302777137092,
+              "solve_ms": 6.480255625816306,
+              "total_ms": 175.75467776815532
             }
           },
           "native_lu_8t_fp32": {
             "pass": 17,
             "gold": 17,
             "geomean_ms": {
-              "analyze_ms": 87.23255815371135,
-              "factor_ms": 101.59052700764211,
-              "refactor_ms": 47.851050510494716,
-              "solve_ms": 8.941099805551245,
-              "total_ms": 218.77188052902596
+              "analyze_ms": 93.23864579175354,
+              "factor_ms": 94.16212090048303,
+              "refactor_ms": 44.67274034497547,
+              "solve_ms": 7.3111088220785225,
+              "total_ms": 209.76344542009284
             }
           },
           "native_lu_1t": {
             "pass": 17,
             "gold": 17,
             "geomean_ms": {
-              "analyze_ms": 148.6031823289306,
-              "factor_ms": 225.11777212374346,
-              "refactor_ms": 219.44554272219963,
-              "solve_ms": 14.030350240688987,
-              "total_ms": 436.83710509674233
+              "analyze_ms": 163.91129885290124,
+              "factor_ms": 227.02090769179034,
+              "refactor_ms": 221.54490885637054,
+              "solve_ms": 13.914692850164275,
+              "total_ms": 450.67846001349824
             }
           },
           "mkl_pardiso_8t": {
             "pass": 16,
             "gold": 16,
             "geomean_ms": {
-              "analyze_ms": 79.55960465043988,
-              "factor_ms": 54.484430289285825,
-              "refactor_ms": 46.422332982383615,
-              "solve_ms": 6.630816872980696,
-              "total_ms": 155.2111130249814
+              "analyze_ms": 81.9421304556351,
+              "factor_ms": 54.46851870177287,
+              "refactor_ms": 47.08112375847704,
+              "solve_ms": 6.979483389774441,
+              "total_ms": 158.90299036223462
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 15,
             "gold": 15,
             "geomean_ms": {
-              "analyze_ms": 77.65691776505768,
-              "factor_ms": 51.188637303544596,
-              "refactor_ms": 43.14593028586016,
-              "solve_ms": 9.893431059860069,
-              "total_ms": 156.37970098900072
+              "analyze_ms": 79.16528947638146,
+              "factor_ms": 50.45406587728787,
+              "refactor_ms": 44.813925968366235,
+              "solve_ms": 9.582702771697418,
+              "total_ms": 157.73442329384926
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 0.928712425606201,
+            "geomean_speedup": 0.8829142280674899,
             "wins": 6,
             "n": 16
           },
           "factor_ms": {
-            "geomean_speedup": 0.8923123165361126,
-            "wins": 4,
+            "geomean_speedup": 0.9778067346557578,
+            "wins": 7,
             "n": 16
           },
           "refactor_ms": {
-            "geomean_speedup": 0.820920962530043,
-            "wins": 3,
+            "geomean_speedup": 0.8967586964113973,
+            "wins": 5,
             "n": 16
           },
           "solve_ms": {
-            "geomean_speedup": 1.038310233031034,
-            "wins": 9,
+            "geomean_speedup": 1.1139826202938887,
+            "wins": 10,
             "n": 16
           },
           "total_ms": {
-            "geomean_speedup": 0.903040309270958,
-            "wins": 6,
+            "geomean_speedup": 0.9360591745574917,
+            "wins": 5,
             "n": 16
           }
         }
@@ -2076,82 +2073,82 @@
             "pass": 22,
             "gold": 22,
             "geomean_ms": {
-              "analyze_ms": 33.16463833359684,
-              "factor_ms": 7.378151941760121,
-              "refactor_ms": 6.113264327561811,
-              "solve_ms": 1.449227523079147,
-              "total_ms": 43.819130006759366
+              "analyze_ms": 36.22146548610962,
+              "factor_ms": 7.767065337107508,
+              "refactor_ms": 6.472764667183952,
+              "solve_ms": 1.4483512510302488,
+              "total_ms": 47.29676189824173
             }
           },
           "native_lu_8t_fp32": {
             "pass": 22,
             "gold": 22,
             "geomean_ms": {
-              "analyze_ms": 33.649207175286634,
-              "factor_ms": 8.048460276176769,
-              "refactor_ms": 5.405570581568518,
-              "solve_ms": 2.1404277322957213,
-              "total_ms": 45.1251376007085
+              "analyze_ms": 36.33208371260567,
+              "factor_ms": 10.035119581752339,
+              "refactor_ms": 6.321491712744652,
+              "solve_ms": 1.517047580927294,
+              "total_ms": 50.290618100040746
             }
           },
           "native_lu_1t": {
             "pass": 22,
             "gold": 22,
             "geomean_ms": {
-              "analyze_ms": 50.176594992883516,
-              "factor_ms": 14.598949866302938,
-              "refactor_ms": 12.432220270698675,
-              "solve_ms": 2.096929606227591,
-              "total_ms": 72.03175015014969
+              "analyze_ms": 56.2370399515184,
+              "factor_ms": 16.307529620679816,
+              "refactor_ms": 13.737956772495805,
+              "solve_ms": 2.250767599712391,
+              "total_ms": 80.28864663380809
             }
           },
           "mkl_pardiso_8t": {
             "pass": 17,
             "gold": 16,
             "geomean_ms": {
-              "analyze_ms": 39.233814176388606,
-              "factor_ms": 6.336397054468829,
-              "refactor_ms": 5.393798188163074,
-              "solve_ms": 1.205270368885386,
-              "total_ms": 48.69726877801613
+              "analyze_ms": 38.986740856475855,
+              "factor_ms": 5.6085998613866845,
+              "refactor_ms": 5.1745805576418755,
+              "solve_ms": 1.145211394680667,
+              "total_ms": 47.808775554032
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 12,
             "gold": 12,
             "geomean_ms": {
-              "analyze_ms": 36.947385777124325,
-              "factor_ms": 4.384796385872467,
-              "refactor_ms": 3.521619651665438,
-              "solve_ms": 1.355994066421284,
-              "total_ms": 45.667112438069665
+              "analyze_ms": 39.279160145090735,
+              "factor_ms": 3.993893514659052,
+              "refactor_ms": 3.48916926599848,
+              "solve_ms": 1.4556575115833779,
+              "total_ms": 48.08204517171712
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.773115700980868,
+            "geomean_speedup": 1.6222712682304994,
             "wins": 12,
             "n": 17
           },
           "factor_ms": {
-            "geomean_speedup": 1.1428574187917793,
-            "wins": 11,
+            "geomean_speedup": 0.9583174623695861,
+            "wins": 10,
             "n": 17
           },
           "refactor_ms": {
-            "geomean_speedup": 1.1998808942950328,
-            "wins": 12,
+            "geomean_speedup": 1.0908459356330786,
+            "wins": 10,
             "n": 17
           },
           "solve_ms": {
-            "geomean_speedup": 1.1499437929694156,
+            "geomean_speedup": 1.1099432182388183,
             "wins": 11,
             "n": 17
           },
           "total_ms": {
-            "geomean_speedup": 1.6209947829503077,
-            "wins": 12,
+            "geomean_speedup": 1.483175273466595,
+            "wins": 11,
             "n": 17
           }
         }
@@ -2163,82 +2160,82 @@
             "pass": 19,
             "gold": 19,
             "geomean_ms": {
-              "analyze_ms": 63.24772322936899,
-              "factor_ms": 12.071528796925358,
-              "refactor_ms": 9.906259363756375,
-              "solve_ms": 3.5155981324837846,
-              "total_ms": 80.76089378685798
+              "analyze_ms": 66.73123895094716,
+              "factor_ms": 12.520444214647116,
+              "refactor_ms": 10.218325308454794,
+              "solve_ms": 3.6113344271379044,
+              "total_ms": 84.880605010232
             }
           },
           "native_lu_8t_fp32": {
             "pass": 19,
             "gold": 19,
             "geomean_ms": {
-              "analyze_ms": 62.92851681349851,
-              "factor_ms": 18.127611954935688,
-              "refactor_ms": 8.902605141391328,
-              "solve_ms": 7.1230195002907735,
-              "total_ms": 94.37278976691742
+              "analyze_ms": 66.04469903240297,
+              "factor_ms": 19.24422561994921,
+              "refactor_ms": 9.308869406068805,
+              "solve_ms": 4.8604789413410785,
+              "total_ms": 95.00128708017849
             }
           },
           "native_lu_1t": {
             "pass": 19,
             "gold": 19,
             "geomean_ms": {
-              "analyze_ms": 106.0456037369845,
-              "factor_ms": 34.02570407010275,
-              "refactor_ms": 28.387784859273804,
-              "solve_ms": 5.817920295039845,
-              "total_ms": 150.82320950812004
+              "analyze_ms": 114.24086813703533,
+              "factor_ms": 36.74396843029457,
+              "refactor_ms": 31.292507412664875,
+              "solve_ms": 5.838608623115984,
+              "total_ms": 162.04503660123734
             }
           },
           "mkl_pardiso_8t": {
             "pass": 20,
             "gold": 19,
             "geomean_ms": {
-              "analyze_ms": 56.86896719252592,
-              "factor_ms": 13.67338328747544,
-              "refactor_ms": 11.031581533466717,
-              "solve_ms": 4.1926063814811005,
-              "total_ms": 76.57568690382595
+              "analyze_ms": 57.293948743265325,
+              "factor_ms": 12.415559196051106,
+              "refactor_ms": 10.742906506726632,
+              "solve_ms": 3.9127757658412294,
+              "total_ms": 75.70441340613554
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 16,
             "gold": 16,
             "geomean_ms": {
-              "analyze_ms": 77.29628707165892,
-              "factor_ms": 18.778601877366476,
-              "refactor_ms": 14.915006859368622,
-              "solve_ms": 7.0173251528458565,
-              "total_ms": 105.55209588451082
+              "analyze_ms": 81.59303326313041,
+              "factor_ms": 18.306672492212343,
+              "refactor_ms": 15.5056727142404,
+              "solve_ms": 7.09128581774821,
+              "total_ms": 109.58169294520222
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.1607904381671645,
-            "wins": 9,
+            "geomean_speedup": 1.104875867527693,
+            "wins": 7,
             "n": 18
           },
           "factor_ms": {
-            "geomean_speedup": 1.4659438599765737,
-            "wins": 12,
+            "geomean_speedup": 1.284288692179065,
+            "wins": 13,
             "n": 18
           },
           "refactor_ms": {
-            "geomean_speedup": 1.4717660615108146,
-            "wins": 12,
+            "geomean_speedup": 1.3647624286265478,
+            "wins": 11,
             "n": 18
           },
           "solve_ms": {
-            "geomean_speedup": 1.4677698592608013,
-            "wins": 17,
+            "geomean_speedup": 1.3241554417146482,
+            "wins": 15,
             "n": 18
           },
           "total_ms": {
-            "geomean_speedup": 1.230058572778466,
-            "wins": 10,
+            "geomean_speedup": 1.1539952800991542,
+            "wins": 7,
             "n": 18
           }
         }
@@ -2247,7 +2244,7 @@
   },
   "amd_9800x3d_heldout48": {
     "n_matrices": 48,
-    "n_large_hard": 23,
+    "n_large_hard": 22,
     "large_hard_matrices": [
       "3D_51448_3D",
       "ASIC_100ks",
@@ -2255,7 +2252,6 @@
       "TSOPF_RS_b300_c2",
       "TSOPF_RS_b678_c1",
       "barrier2-2",
-      "cage10",
       "dc2",
       "g7jac060",
       "g7jac140",
@@ -2277,7 +2273,8 @@
       "results_heldout_v10.csv"
     ],
     "run_tags": [
-      "v10_heldout_48"
+      "v10_heldout_48",
+      "v10_heldout_48_same_session"
     ],
     "solvers": {
       "native_lu_8t": {
@@ -2286,22 +2283,22 @@
         "gold": 46,
         "timeout": 0,
         "fail": 2,
-        "median_berr": 1.39e-16,
-        "max_berr": 1.756e-13,
+        "median_berr": 1.3994999999999999e-16,
+        "max_berr": 1.413e-13,
         "geomean_ms": {
-          "analyze_ms": 34.40069996606644,
-          "factor_ms": 15.235530918812769,
-          "refactor_ms": 11.14284836917285,
-          "solve_ms": 2.081642154161426,
-          "total_ms": 57.09641643907261
+          "analyze_ms": 29.27784924180074,
+          "factor_ms": 11.57143497704526,
+          "refactor_ms": 8.846605901246726,
+          "solve_ms": 1.5526932734379444,
+          "total_ms": 46.00109448257645
         },
-        "large_hard_pass": 23,
+        "large_hard_pass": 22,
         "large_hard_geomean_ms": {
-          "analyze_ms": 145.7319337871069,
-          "factor_ms": 76.65366544698861,
-          "refactor_ms": 62.85155237798013,
-          "solve_ms": 8.88092151460583,
-          "total_ms": 275.19283718717634
+          "analyze_ms": 141.27084102171574,
+          "factor_ms": 62.629312793745896,
+          "refactor_ms": 52.62614638622871,
+          "solve_ms": 8.444747940645405,
+          "total_ms": 245.14788466254458
         }
       },
       "native_lu_8t_fp32": {
@@ -2310,22 +2307,22 @@
         "gold": 46,
         "timeout": 0,
         "fail": 2,
-        "median_berr": 3.3825e-16,
-        "max_berr": 6.894e-13,
+        "median_berr": 1.6200000000000002e-16,
+        "max_berr": 7.198e-13,
         "geomean_ms": {
-          "analyze_ms": 34.56644050462008,
-          "factor_ms": 19.198300333098626,
-          "refactor_ms": 9.842878307438163,
-          "solve_ms": 3.5713715335847374,
-          "total_ms": 64.54198962222117
+          "analyze_ms": 29.55184893453891,
+          "factor_ms": 17.42623816791072,
+          "refactor_ms": 7.949521410535706,
+          "solve_ms": 1.9087319612915739,
+          "total_ms": 53.835854704383
         },
-        "large_hard_pass": 23,
+        "large_hard_pass": 22,
         "large_hard_geomean_ms": {
-          "analyze_ms": 150.39690352040876,
-          "factor_ms": 110.76029569837468,
-          "refactor_ms": 52.153266299583386,
-          "solve_ms": 20.678760683284498,
-          "total_ms": 338.4075603557766
+          "analyze_ms": 143.92747002464097,
+          "factor_ms": 123.19907053204551,
+          "refactor_ms": 50.54107951979651,
+          "solve_ms": 9.987233536760119,
+          "total_ms": 317.7556415469235
         }
       },
       "native_lu_1t": {
@@ -2334,46 +2331,46 @@
         "gold": 46,
         "timeout": 0,
         "fail": 2,
-        "median_berr": 1.4989999999999998e-16,
-        "max_berr": 8.953e-13,
+        "median_berr": 1.3555e-16,
+        "max_berr": 1.967e-13,
         "geomean_ms": {
-          "analyze_ms": 44.899400978427735,
-          "factor_ms": 28.80956538442452,
-          "refactor_ms": 21.46531693926471,
-          "solve_ms": 2.758423314092424,
-          "total_ms": 85.37406954729936
+          "analyze_ms": 39.87504201669635,
+          "factor_ms": 23.916713538076213,
+          "refactor_ms": 17.636463699958654,
+          "solve_ms": 2.126157915473465,
+          "total_ms": 73.26635215687898
         },
-        "large_hard_pass": 23,
+        "large_hard_pass": 22,
         "large_hard_geomean_ms": {
-          "analyze_ms": 211.3090857115197,
-          "factor_ms": 205.05082224330846,
-          "refactor_ms": 164.24314430302425,
-          "solve_ms": 14.522949493288719,
-          "total_ms": 504.4955961644588
+          "analyze_ms": 207.21277343274713,
+          "factor_ms": 180.70048054125212,
+          "refactor_ms": 147.22007444490262,
+          "solve_ms": 13.802985512431935,
+          "total_ms": 468.76618265149665
         }
       },
       "mkl_pardiso_8t": {
         "count": 48,
         "pass": 44,
-        "gold": 43,
+        "gold": 42,
         "timeout": 0,
         "fail": 4,
         "median_berr": 7.194999999999999e-17,
-        "max_berr": 8.304e-12,
+        "max_berr": 2.86e-12,
         "geomean_ms": {
-          "analyze_ms": 47.644739925712514,
-          "factor_ms": 17.028646239722097,
-          "refactor_ms": 13.787858868593563,
-          "solve_ms": 4.48928825621961,
-          "total_ms": 80.15684690369038
+          "analyze_ms": 41.27930880268849,
+          "factor_ms": 11.721187335041181,
+          "refactor_ms": 9.78992729765191,
+          "solve_ms": 2.7532045019253166,
+          "total_ms": 64.15257594635382
         },
-        "large_hard_pass": 21,
+        "large_hard_pass": 20,
         "large_hard_geomean_ms": {
-          "analyze_ms": 173.26328689493778,
-          "factor_ms": 125.47551012484826,
-          "refactor_ms": 115.59317587271813,
-          "solve_ms": 19.41942003551477,
-          "total_ms": 378.52709723012066
+          "analyze_ms": 194.7246719585214,
+          "factor_ms": 115.23960431312636,
+          "refactor_ms": 98.21263379942172,
+          "solve_ms": 16.486062837719132,
+          "total_ms": 388.9359216095343
         }
       },
       "umfpack": {
@@ -2391,13 +2388,13 @@
           "solve_ms": 7.751478872061244,
           "total_ms": 133.97799917021356
         },
-        "large_hard_pass": 21,
+        "large_hard_pass": 20,
         "large_hard_geomean_ms": {
-          "analyze_ms": 204.83890928817098,
-          "factor_ms": 626.5618839662958,
-          "refactor_ms": 617.9095949863951,
-          "solve_ms": 51.009098332758754,
-          "total_ms": 1308.5974173451807
+          "analyze_ms": 229.25178668867414,
+          "factor_ms": 629.6853072756334,
+          "refactor_ms": 620.5430788616276,
+          "solve_ms": 52.46148789477266,
+          "total_ms": 1358.629089125581
         }
       },
       "klu": {
@@ -2415,13 +2412,13 @@
           "solve_ms": 1.5335803071553822,
           "total_ms": 60.457226969560836
         },
-        "large_hard_pass": 15,
+        "large_hard_pass": 14,
         "large_hard_geomean_ms": {
-          "analyze_ms": 27.60144999386165,
-          "factor_ms": 459.5607885841057,
-          "refactor_ms": 469.8776894446567,
-          "solve_ms": 9.045487840275392,
-          "total_ms": 594.1972402812331
+          "analyze_ms": 29.564000631850938,
+          "factor_ms": 370.8906873065204,
+          "refactor_ms": 379.0401714600039,
+          "solve_ms": 8.84345579599798,
+          "total_ms": 488.3454611148841
         }
       },
       "faer_8t": {
@@ -2439,13 +2436,13 @@
           "solve_ms": 1.9916975298272968,
           "total_ms": 134.1948266974544
         },
-        "large_hard_pass": 18,
+        "large_hard_pass": 17,
         "large_hard_geomean_ms": {
-          "analyze_ms": 190.94691388756692,
-          "factor_ms": 1120.7358329987205,
-          "refactor_ms": 1016.5572371681701,
-          "solve_ms": 22.006585430713596,
-          "total_ms": 1543.6865731237237
+          "analyze_ms": 205.15412026590928,
+          "factor_ms": 1184.8609874300125,
+          "refactor_ms": 1056.8249023202568,
+          "solve_ms": 23.105556435633165,
+          "total_ms": 1649.2894895504187
         }
       },
       "scipy_superlu": {
@@ -2463,13 +2460,13 @@
           "solve_ms": 2.410948224236253,
           "total_ms": 142.77160656523884
         },
-        "large_hard_pass": 16,
+        "large_hard_pass": 15,
         "large_hard_geomean_ms": {
           "analyze_ms": null,
-          "factor_ms": 2271.4376830967294,
+          "factor_ms": 2203.115911871265,
           "refactor_ms": null,
-          "solve_ms": 16.412577230089486,
-          "total_ms": 2295.893190058859
+          "solve_ms": 16.94480927971556,
+          "total_ms": 2228.006181192145
         }
       },
       "mkl_pardiso_8t_ip24_10": {
@@ -2481,19 +2478,19 @@
         "median_berr": 7.1345e-17,
         "max_berr": 9.015e-16,
         "geomean_ms": {
-          "analyze_ms": 53.65499080816194,
-          "factor_ms": 18.280778845558363,
-          "refactor_ms": 13.189535374746894,
-          "solve_ms": 5.077334807532836,
-          "total_ms": 93.83548675078843
+          "analyze_ms": 47.359485389223885,
+          "factor_ms": 11.654911168619872,
+          "refactor_ms": 9.09055173758424,
+          "solve_ms": 3.703933672565874,
+          "total_ms": 76.18914815139807
         },
-        "large_hard_pass": 21,
+        "large_hard_pass": 20,
         "large_hard_geomean_ms": {
-          "analyze_ms": 162.36639225662236,
-          "factor_ms": 93.78798791490296,
-          "refactor_ms": 84.7495474608089,
-          "solve_ms": 21.08117128878625,
-          "total_ms": 346.67377216583856
+          "analyze_ms": 186.78092795219206,
+          "factor_ms": 90.84912982994572,
+          "refactor_ms": 76.59157072837763,
+          "solve_ms": 22.768998528918555,
+          "total_ms": 376.0020915704498
         }
       }
     },
@@ -2501,55 +2498,55 @@
       "native_lu_8t_fp32": {
         "common_pass": 46,
         "analyze_ms": {
-          "geomean_speedup": 1.004817940876702,
-          "wins": 20,
+          "geomean_speedup": 1.009358600438006,
+          "wins": 22,
           "n": 46
         },
         "factor_ms": {
-          "geomean_speedup": 1.260100513425013,
-          "wins": 27,
+          "geomean_speedup": 1.5059703660332426,
+          "wins": 37,
           "n": 46
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8833359282415522,
-          "wins": 15,
+          "geomean_speedup": 0.8985956308300569,
+          "wins": 18,
           "n": 46
         },
         "solve_ms": {
-          "geomean_speedup": 1.7156510433098133,
-          "wins": 35,
+          "geomean_speedup": 1.2293039417020821,
+          "wins": 28,
           "n": 46
         },
         "total_ms": {
-          "geomean_speedup": 1.1304035112447672,
-          "wins": 32,
+          "geomean_speedup": 1.1703168220220075,
+          "wins": 35,
           "n": 46
         }
       },
       "native_lu_1t": {
         "common_pass": 46,
         "analyze_ms": {
-          "geomean_speedup": 1.3051885869391446,
-          "wins": 33,
+          "geomean_speedup": 1.3619525699232624,
+          "wins": 34,
           "n": 46
         },
         "factor_ms": {
-          "geomean_speedup": 1.8909459432654607,
-          "wins": 37,
+          "geomean_speedup": 2.0668753344352515,
+          "wins": 39,
           "n": 46
         },
         "refactor_ms": {
-          "geomean_speedup": 1.9263761139072302,
-          "wins": 38,
+          "geomean_speedup": 1.9935853249067195,
+          "wins": 34,
           "n": 46
         },
         "solve_ms": {
-          "geomean_speedup": 1.3251188772181814,
+          "geomean_speedup": 1.369335432725722,
           "wins": 34,
           "n": 46
         },
         "total_ms": {
-          "geomean_speedup": 1.495261434461508,
+          "geomean_speedup": 1.5927088905380193,
           "wins": 37,
           "n": 46
         }
@@ -2557,112 +2554,112 @@
       "mkl_pardiso_8t": {
         "common_pass": 42,
         "analyze_ms": {
-          "geomean_speedup": 1.5650206743129358,
-          "wins": 32,
+          "geomean_speedup": 1.5830036793730495,
+          "wins": 35,
           "n": 42
         },
         "factor_ms": {
-          "geomean_speedup": 1.282808007365113,
-          "wins": 27,
+          "geomean_speedup": 1.1520437575821343,
+          "wins": 26,
           "n": 42
         },
         "refactor_ms": {
-          "geomean_speedup": 1.4319089749166134,
-          "wins": 31,
+          "geomean_speedup": 1.261002261247024,
+          "wins": 27,
           "n": 42
         },
         "solve_ms": {
-          "geomean_speedup": 2.3940164950323664,
-          "wins": 41,
+          "geomean_speedup": 1.9363299214864709,
+          "wins": 39,
           "n": 42
         },
         "total_ms": {
-          "geomean_speedup": 1.5781718676710594,
-          "wins": 34,
+          "geomean_speedup": 1.5570714679046695,
+          "wins": 35,
           "n": 42
         }
       },
       "umfpack": {
         "common_pass": 44,
         "analyze_ms": {
-          "geomean_speedup": 0.7292461273802797,
-          "wins": 10,
+          "geomean_speedup": 0.8630415488084748,
+          "wins": 12,
           "n": 44
         },
         "factor_ms": {
-          "geomean_speedup": 5.7544013305586486,
+          "geomean_speedup": 7.5780328357268685,
           "wins": 44,
           "n": 44
         },
         "refactor_ms": {
-          "geomean_speedup": 7.78828202564161,
+          "geomean_speedup": 9.768742022822556,
           "wins": 44,
           "n": 44
         },
         "solve_ms": {
-          "geomean_speedup": 4.053703996229195,
-          "wins": 43,
+          "geomean_speedup": 5.489740080098283,
+          "wins": 44,
           "n": 44
         },
         "total_ms": {
-          "geomean_speedup": 2.595713038806741,
-          "wins": 36,
+          "geomean_speedup": 3.2356643175858344,
+          "wins": 37,
           "n": 44
         }
       },
       "klu": {
         "common_pass": 37,
         "analyze_ms": {
-          "geomean_speedup": 0.2646968302942648,
+          "geomean_speedup": 0.3155895863121338,
           "wins": 1,
           "n": 37
         },
         "factor_ms": {
-          "geomean_speedup": 5.76355348231624,
-          "wins": 27,
+          "geomean_speedup": 7.518461266584293,
+          "wins": 30,
           "n": 37
         },
         "refactor_ms": {
-          "geomean_speedup": 8.166680103592324,
-          "wins": 32,
+          "geomean_speedup": 10.044694988395358,
+          "wins": 35,
           "n": 37
         },
         "solve_ms": {
-          "geomean_speedup": 1.2633637405096199,
-          "wins": 21,
+          "geomean_speedup": 1.763736214511938,
+          "wins": 31,
           "n": 37
         },
         "total_ms": {
-          "geomean_speedup": 1.9751124695541793,
-          "wins": 19,
+          "geomean_speedup": 2.4460515514772725,
+          "wins": 20,
           "n": 37
         }
       },
       "faer_8t": {
         "common_pass": 41,
         "analyze_ms": {
-          "geomean_speedup": 0.8737234294770478,
-          "wins": 22,
+          "geomean_speedup": 1.0417498163124503,
+          "wins": 24,
           "n": 41
         },
         "factor_ms": {
-          "geomean_speedup": 6.663277562923194,
-          "wins": 38,
+          "geomean_speedup": 8.949662512985554,
+          "wins": 40,
           "n": 41
         },
         "refactor_ms": {
-          "geomean_speedup": 7.093843662561517,
+          "geomean_speedup": 9.035481319655368,
           "wins": 38,
           "n": 41
         },
         "solve_ms": {
-          "geomean_speedup": 1.0809681836636034,
-          "wins": 23,
+          "geomean_speedup": 1.4861015828646373,
+          "wins": 24,
           "n": 41
         },
         "total_ms": {
-          "geomean_speedup": 2.772837305454724,
-          "wins": 32,
+          "geomean_speedup": 3.495569116829108,
+          "wins": 33,
           "n": 41
         }
       },
@@ -2674,7 +2671,7 @@
           "n": 0
         },
         "factor_ms": {
-          "geomean_speedup": 16.2711805768777,
+          "geomean_speedup": 21.696399160301798,
           "wins": 39,
           "n": 39
         },
@@ -2684,225 +2681,225 @@
           "n": 0
         },
         "solve_ms": {
-          "geomean_speedup": 1.745016713695509,
-          "wins": 28,
+          "geomean_speedup": 2.475022519354996,
+          "wins": 37,
           "n": 39
         },
         "total_ms": {
-          "geomean_speedup": 4.14764531566234,
-          "wins": 29,
+          "geomean_speedup": 5.186103335385993,
+          "wins": 30,
           "n": 39
         }
       },
       "mkl_pardiso_8t_ip24_10": {
         "common_pass": 38,
         "analyze_ms": {
-          "geomean_speedup": 1.5632008685384242,
-          "wins": 30,
+          "geomean_speedup": 1.610124361300688,
+          "wins": 31,
           "n": 38
         },
         "factor_ms": {
-          "geomean_speedup": 1.0656673403323036,
-          "wins": 20,
+          "geomean_speedup": 0.8891423138984952,
+          "wins": 19,
           "n": 38
         },
         "refactor_ms": {
-          "geomean_speedup": 1.0534965423923948,
-          "wins": 21,
+          "geomean_speedup": 0.9000414390296418,
+          "wins": 20,
           "n": 38
         },
         "solve_ms": {
-          "geomean_speedup": 2.300864488040473,
-          "wins": 37,
+          "geomean_speedup": 2.186072768004174,
+          "wins": 38,
           "n": 38
         },
         "total_ms": {
-          "geomean_speedup": 1.5644913157030718,
-          "wins": 32,
+          "geomean_speedup": 1.5747241324326195,
+          "wins": 34,
           "n": 38
         }
       }
     },
     "head_to_head_large_hard": {
       "native_lu_8t_fp32": {
-        "common_pass": 23,
+        "common_pass": 22,
         "analyze_ms": {
-          "geomean_speedup": 1.0320106212281284,
-          "wins": 11,
-          "n": 23
+          "geomean_speedup": 1.0188052182864606,
+          "wins": 10,
+          "n": 22
         },
         "factor_ms": {
-          "geomean_speedup": 1.4449445444324274,
-          "wins": 17,
-          "n": 23
+          "geomean_speedup": 1.967115158005503,
+          "wins": 20,
+          "n": 22
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8297848553674733,
-          "wins": 6,
-          "n": 23
+          "geomean_speedup": 0.9603796399772531,
+          "wins": 11,
+          "n": 22
         },
         "solve_ms": {
-          "geomean_speedup": 2.3284476334213267,
-          "wins": 20,
-          "n": 23
+          "geomean_speedup": 1.1826562032349806,
+          "wins": 16,
+          "n": 22
         },
         "total_ms": {
-          "geomean_speedup": 1.2297106415077375,
-          "wins": 19,
-          "n": 23
+          "geomean_speedup": 1.296179414251631,
+          "wins": 20,
+          "n": 22
         }
       },
       "native_lu_1t": {
-        "common_pass": 23,
+        "common_pass": 22,
         "analyze_ms": {
-          "geomean_speedup": 1.4499847783548343,
-          "wins": 20,
-          "n": 23
+          "geomean_speedup": 1.4667766676698348,
+          "wins": 18,
+          "n": 22
         },
         "factor_ms": {
-          "geomean_speedup": 2.675029576832376,
-          "wins": 23,
-          "n": 23
+          "geomean_speedup": 2.88523811743463,
+          "wins": 22,
+          "n": 22
         },
         "refactor_ms": {
-          "geomean_speedup": 2.613191529706216,
-          "wins": 23,
-          "n": 23
+          "geomean_speedup": 2.797470165579662,
+          "wins": 22,
+          "n": 22
         },
         "solve_ms": {
-          "geomean_speedup": 1.635297583635194,
-          "wins": 22,
-          "n": 23
+          "geomean_speedup": 1.6345053291640366,
+          "wins": 20,
+          "n": 22
         },
         "total_ms": {
-          "geomean_speedup": 1.8332439220477212,
-          "wins": 23,
-          "n": 23
+          "geomean_speedup": 1.912177146854727,
+          "wins": 22,
+          "n": 22
         }
       },
       "mkl_pardiso_8t": {
-        "common_pass": 21,
+        "common_pass": 20,
         "analyze_ms": {
-          "geomean_speedup": 1.2237032698788604,
-          "wins": 13,
-          "n": 21
+          "geomean_speedup": 1.3999198242423982,
+          "wins": 15,
+          "n": 20
         },
         "factor_ms": {
-          "geomean_speedup": 1.5480199543090212,
-          "wins": 13,
-          "n": 21
+          "geomean_speedup": 1.714228615437058,
+          "wins": 16,
+          "n": 20
         },
         "refactor_ms": {
-          "geomean_speedup": 1.7269500208369475,
+          "geomean_speedup": 1.7267921285596566,
           "wins": 16,
-          "n": 21
+          "n": 20
         },
         "solve_ms": {
-          "geomean_speedup": 2.165096104223324,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 1.898627138404032,
+          "wins": 17,
+          "n": 20
         },
         "total_ms": {
-          "geomean_speedup": 1.3619827886417513,
-          "wins": 15,
-          "n": 21
+          "geomean_speedup": 1.556451377334934,
+          "wins": 17,
+          "n": 20
         }
       },
       "umfpack": {
-        "common_pass": 21,
+        "common_pass": 20,
         "analyze_ms": {
-          "geomean_speedup": 1.474854711265999,
+          "geomean_speedup": 1.7117034077346032,
           "wins": 10,
-          "n": 21
+          "n": 20
         },
         "factor_ms": {
-          "geomean_speedup": 8.893768538943174,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 10.910660346414195,
+          "wins": 20,
+          "n": 20
         },
         "refactor_ms": {
-          "geomean_speedup": 10.769122802516952,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 12.78792775979473,
+          "wins": 20,
+          "n": 20
         },
         "solve_ms": {
-          "geomean_speedup": 5.976453032881557,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 6.463387007964525,
+          "wins": 20,
+          "n": 20
         },
         "total_ms": {
-          "geomean_speedup": 5.05774798795119,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 5.909390107263972,
+          "wins": 20,
+          "n": 20
         }
       },
       "klu": {
-        "common_pass": 15,
+        "common_pass": 14,
         "analyze_ms": {
-          "geomean_speedup": 0.2933646298623834,
+          "geomean_speedup": 0.3241451049777831,
           "wins": 1,
-          "n": 15
+          "n": 14
         },
         "factor_ms": {
-          "geomean_speedup": 15.881491264696002,
-          "wins": 14,
-          "n": 15
+          "geomean_speedup": 15.85307706550628,
+          "wins": 13,
+          "n": 14
         },
         "refactor_ms": {
-          "geomean_speedup": 20.83048689300054,
-          "wins": 15,
-          "n": 15
+          "geomean_speedup": 20.147444845892984,
+          "wins": 14,
+          "n": 14
         },
         "solve_ms": {
-          "geomean_speedup": 1.705502312029473,
-          "wins": 13,
-          "n": 15
+          "geomean_speedup": 1.8180351924305311,
+          "wins": 12,
+          "n": 14
         },
         "total_ms": {
-          "geomean_speedup": 4.232921393687507,
-          "wins": 10,
-          "n": 15
+          "geomean_speedup": 3.866045706186403,
+          "wins": 9,
+          "n": 14
         }
       },
       "faer_8t": {
-        "common_pass": 18,
+        "common_pass": 17,
         "analyze_ms": {
-          "geomean_speedup": 1.261575265999057,
-          "wins": 12,
-          "n": 18
+          "geomean_speedup": 1.3910169288097334,
+          "wins": 11,
+          "n": 17
         },
         "factor_ms": {
-          "geomean_speedup": 12.117249764019018,
-          "wins": 18,
-          "n": 18
+          "geomean_speedup": 15.924116906746105,
+          "wins": 17,
+          "n": 17
         },
         "refactor_ms": {
-          "geomean_speedup": 12.829813385341428,
-          "wins": 18,
-          "n": 18
+          "geomean_speedup": 15.892432509667847,
+          "wins": 17,
+          "n": 17
         },
         "solve_ms": {
-          "geomean_speedup": 2.186716081837173,
-          "wins": 16,
-          "n": 18
+          "geomean_speedup": 2.371066220555807,
+          "wins": 15,
+          "n": 17
         },
         "total_ms": {
-          "geomean_speedup": 5.281175465641749,
-          "wins": 18,
-          "n": 18
+          "geomean_speedup": 6.361946612755982,
+          "wins": 17,
+          "n": 17
         }
       },
       "scipy_superlu": {
-        "common_pass": 16,
+        "common_pass": 15,
         "analyze_ms": {
           "geomean_speedup": null,
           "wins": 0,
           "n": 0
         },
         "factor_ms": {
-          "geomean_speedup": 60.04103482791776,
-          "wins": 16,
-          "n": 16
+          "geomean_speedup": 74.62430962086574,
+          "wins": 15,
+          "n": 15
         },
         "refactor_ms": {
           "geomean_speedup": null,
@@ -2910,42 +2907,42 @@
           "n": 0
         },
         "solve_ms": {
-          "geomean_speedup": 2.660659876337067,
-          "wins": 14,
-          "n": 16
+          "geomean_speedup": 3.0595407011008753,
+          "wins": 13,
+          "n": 15
         },
         "total_ms": {
-          "geomean_speedup": 14.393807312140364,
-          "wins": 16,
-          "n": 16
+          "geomean_speedup": 15.81596543392891,
+          "wins": 15,
+          "n": 15
         }
       },
       "mkl_pardiso_8t_ip24_10": {
-        "common_pass": 21,
+        "common_pass": 20,
         "analyze_ms": {
-          "geomean_speedup": 1.1467419825836591,
-          "wins": 14,
-          "n": 21
+          "geomean_speedup": 1.3428104471854645,
+          "wins": 15,
+          "n": 20
         },
         "factor_ms": {
-          "geomean_speedup": 1.157083773736429,
-          "wins": 13,
-          "n": 21
+          "geomean_speedup": 1.3514119470497887,
+          "wins": 14,
+          "n": 20
         },
         "refactor_ms": {
-          "geomean_speedup": 1.2661494214375042,
-          "wins": 13,
-          "n": 21
+          "geomean_speedup": 1.3466467228431198,
+          "wins": 14,
+          "n": 20
         },
         "solve_ms": {
-          "geomean_speedup": 2.3503668877001975,
-          "wins": 21,
-          "n": 21
+          "geomean_speedup": 2.6222051284663896,
+          "wins": 20,
+          "n": 20
         },
         "total_ms": {
-          "geomean_speedup": 1.2473709660905423,
-          "wins": 15,
-          "n": 21
+          "geomean_speedup": 1.5046925233436608,
+          "wins": 18,
+          "n": 20
         }
       }
     },
@@ -2957,44 +2954,44 @@
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 28.187350998228116,
-              "factor_ms": 16.97596558190389,
-              "refactor_ms": 11.691196904696943,
-              "solve_ms": 2.4625919025682603,
-              "total_ms": 51.3351009465312
+              "analyze_ms": 23.927990305315546,
+              "factor_ms": 12.43177596754956,
+              "refactor_ms": 9.585006642986821,
+              "solve_ms": 1.73389983079696,
+              "total_ms": 40.285853945339575
             }
           },
           "native_lu_8t_fp32": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 27.970821617518734,
-              "factor_ms": 21.53328565240633,
-              "refactor_ms": 9.095249134554553,
-              "solve_ms": 4.344145805276525,
-              "total_ms": 55.263520576566904
+              "analyze_ms": 24.378126925585736,
+              "factor_ms": 17.968582485908506,
+              "refactor_ms": 8.153808135536062,
+              "solve_ms": 2.342895261218595,
+              "total_ms": 45.56365934718584
             }
           },
           "native_lu_1t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 42.36414719729612,
-              "factor_ms": 39.68121892577619,
-              "refactor_ms": 28.99915691771684,
-              "solve_ms": 3.300362071800922,
-              "total_ms": 88.96854305202851
+              "analyze_ms": 36.4574064606082,
+              "factor_ms": 31.741173612007678,
+              "refactor_ms": 23.214443939248365,
+              "solve_ms": 2.1969565078914264,
+              "total_ms": 73.48687937952462
             }
           },
           "mkl_pardiso_8t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 42.97606681652105,
-              "factor_ms": 22.871407140232268,
-              "refactor_ms": 20.72745096024009,
-              "solve_ms": 5.2575381941354795,
-              "total_ms": 79.79513943874724
+              "analyze_ms": 39.138950539987825,
+              "factor_ms": 16.940756580086994,
+              "refactor_ms": 14.234361441499868,
+              "solve_ms": 3.149093304212092,
+              "total_ms": 66.98444128866319
             }
           },
           "umfpack": {
@@ -3045,38 +3042,38 @@
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 48.46603471572366,
-              "factor_ms": 21.17629177939849,
-              "refactor_ms": 24.03486404594976,
-              "solve_ms": 5.444621469789264,
-              "total_ms": 86.06037467659553
+              "analyze_ms": 40.61402631391391,
+              "factor_ms": 15.778948671194245,
+              "refactor_ms": 13.319273004875397,
+              "solve_ms": 3.964706465271889,
+              "total_ms": 70.45489107467723
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.524657880026491,
-            "wins": 5,
+            "geomean_speedup": 1.635697358640821,
+            "wins": 7,
             "n": 8
           },
           "factor_ms": {
-            "geomean_speedup": 1.3472816630008264,
-            "wins": 6,
+            "geomean_speedup": 1.3626980267587785,
+            "wins": 7,
             "n": 8
           },
           "refactor_ms": {
-            "geomean_speedup": 1.7729109456631278,
+            "geomean_speedup": 1.4850653704987145,
             "wins": 7,
             "n": 8
           },
           "solve_ms": {
-            "geomean_speedup": 2.1349612124738755,
+            "geomean_speedup": 1.8161910211183654,
             "wins": 8,
             "n": 8
           },
           "total_ms": {
-            "geomean_speedup": 1.5543972441363068,
-            "wins": 7,
+            "geomean_speedup": 1.6627285940009775,
+            "wins": 8,
             "n": 8
           }
         }
@@ -3088,44 +3085,44 @@
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 27.068241625809605,
-              "factor_ms": 6.108090740880394,
-              "refactor_ms": 3.75450034994947,
-              "solve_ms": 1.2177470109198552,
-              "total_ms": 35.15853966957658
+              "analyze_ms": 23.448457799998398,
+              "factor_ms": 5.188976628950393,
+              "refactor_ms": 3.149904471780745,
+              "solve_ms": 0.9629410322285039,
+              "total_ms": 30.094830298825705
             }
           },
           "native_lu_8t_fp32": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 28.92574422492811,
-              "factor_ms": 11.8529949376365,
-              "refactor_ms": 3.329469237363913,
-              "solve_ms": 2.412759025227936,
-              "total_ms": 44.74861809722718
+              "analyze_ms": 24.428535592030364,
+              "factor_ms": 10.235901934650835,
+              "refactor_ms": 2.829063297428777,
+              "solve_ms": 1.6129924871411092,
+              "total_ms": 36.91936809481985
             }
           },
           "native_lu_1t": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 30.14379851335115,
-              "factor_ms": 9.421316789151117,
-              "refactor_ms": 6.5515475758854835,
-              "solve_ms": 2.238603617749373,
-              "total_ms": 42.54265051710532
+              "analyze_ms": 27.131590770629284,
+              "factor_ms": 8.141446176011947,
+              "refactor_ms": 5.4087643219911845,
+              "solve_ms": 1.7860163848139374,
+              "total_ms": 37.923887039613966
             }
           },
           "mkl_pardiso_8t": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 44.21694889630417,
-              "factor_ms": 5.764181416294362,
-              "refactor_ms": 4.494638277483982,
-              "solve_ms": 2.281691273880352,
-              "total_ms": 52.82095070206087
+              "analyze_ms": 40.25568678321226,
+              "factor_ms": 4.750893977623019,
+              "refactor_ms": 3.9446843330854784,
+              "solve_ms": 2.0041481677711426,
+              "total_ms": 47.51527708076616
             }
           },
           "umfpack": {
@@ -3176,37 +3173,37 @@
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 40.647567823455944,
-              "factor_ms": 3.426635898259121,
-              "refactor_ms": 2.304954918729549,
-              "solve_ms": 3.059765610874427,
-              "total_ms": 48.61024344650999
+              "analyze_ms": 40.155489226178624,
+              "factor_ms": 2.4413550728123936,
+              "refactor_ms": 1.5809351721967275,
+              "solve_ms": 2.239088438785877,
+              "total_ms": 45.50227390609138
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.6335360644240466,
+            "geomean_speedup": 1.7167733215791712,
             "wins": 8,
             "n": 10
           },
           "factor_ms": {
-            "geomean_speedup": 0.9436961009298199,
+            "geomean_speedup": 0.9155743641466372,
             "wins": 5,
             "n": 10
           },
           "refactor_ms": {
-            "geomean_speedup": 1.1971335353702854,
-            "wins": 7,
+            "geomean_speedup": 1.2523187190040144,
+            "wins": 6,
             "n": 10
           },
           "solve_ms": {
-            "geomean_speedup": 1.873698932060462,
-            "wins": 9,
+            "geomean_speedup": 2.0812781891046908,
+            "wins": 10,
             "n": 10
           },
           "total_ms": {
-            "geomean_speedup": 1.5023647511664988,
+            "geomean_speedup": 1.5788518030826102,
             "wins": 8,
             "n": 10
           }
@@ -3219,44 +3216,44 @@
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 107.87735589349572,
-              "factor_ms": 220.3278999219504,
-              "refactor_ms": 196.0345509585611,
-              "solve_ms": 10.266620414689003,
-              "total_ms": 362.2751289488795
+              "analyze_ms": 101.75826976424447,
+              "factor_ms": 165.5969624948254,
+              "refactor_ms": 145.6445201921747,
+              "solve_ms": 9.12380689089569,
+              "total_ms": 291.7092336777164
             }
           },
           "native_lu_8t_fp32": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 104.76573359055615,
-              "factor_ms": 270.31674810388864,
-              "refactor_ms": 157.46492818451813,
-              "solve_ms": 20.079554858215985,
-              "total_ms": 476.77867910508013
+              "analyze_ms": 96.97302847331059,
+              "factor_ms": 239.05486925034626,
+              "refactor_ms": 118.06747246664814,
+              "solve_ms": 10.186069322444306,
+              "total_ms": 383.6630608646159
             }
           },
           "native_lu_1t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 156.2771889695764,
-              "factor_ms": 521.4288676221593,
-              "refactor_ms": 442.5923173124942,
-              "solve_ms": 14.187789880248975,
-              "total_ms": 756.9565328498064
+              "analyze_ms": 148.18991107107715,
+              "factor_ms": 431.62781425364903,
+              "refactor_ms": 385.5318183828799,
+              "solve_ms": 12.191561863142114,
+              "total_ms": 645.383248199554
             }
           },
           "mkl_pardiso_8t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 105.60129995919421,
-              "factor_ms": 223.49528045662515,
-              "refactor_ms": 190.84649101459328,
-              "solve_ms": 22.226583135809783,
-              "total_ms": 371.4077437664839
+              "analyze_ms": 109.86106982873488,
+              "factor_ms": 156.54955790574724,
+              "refactor_ms": 144.16188337323518,
+              "solve_ms": 15.569263028051338,
+              "total_ms": 321.76109236973383
             }
           },
           "umfpack": {
@@ -3307,38 +3304,38 @@
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 115.11024115040325,
-              "factor_ms": 295.82024945667297,
-              "refactor_ms": 170.04934862066057,
-              "solve_ms": 26.065534777136495,
-              "total_ms": 452.9916749781857
+              "analyze_ms": 110.23896124835534,
+              "factor_ms": 151.91877333321548,
+              "refactor_ms": 144.24882916759955,
+              "solve_ms": 20.95932632639557,
+              "total_ms": 333.67043111296255
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 0.9789014486362771,
-            "wins": 2,
+            "geomean_speedup": 1.079627926882631,
+            "wins": 4,
             "n": 7
           },
           "factor_ms": {
-            "geomean_speedup": 1.014375757840004,
-            "wins": 2,
+            "geomean_speedup": 0.9453649121772932,
+            "wins": 3,
             "n": 7
           },
           "refactor_ms": {
-            "geomean_speedup": 0.9735349716741294,
+            "geomean_speedup": 0.9898201675079622,
             "wins": 4,
             "n": 7
           },
           "solve_ms": {
-            "geomean_speedup": 2.164936681988264,
+            "geomean_speedup": 1.706443726202418,
             "wins": 7,
             "n": 7
           },
           "total_ms": {
-            "geomean_speedup": 1.0252090582207565,
-            "wins": 3,
+            "geomean_speedup": 1.103019908945422,
+            "wins": 5,
             "n": 7
           }
         }
@@ -3350,44 +3347,44 @@
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 9.312892793213138,
-              "factor_ms": 3.0071945783929777,
-              "refactor_ms": 2.2037004694269666,
-              "solve_ms": 0.39143545507937094,
-              "total_ms": 12.838524515461426
+              "analyze_ms": 7.41714194002712,
+              "factor_ms": 2.199629518373586,
+              "refactor_ms": 1.7525283119483779,
+              "solve_ms": 0.2510475072795526,
+              "total_ms": 9.985060621275132
             }
           },
           "native_lu_8t_fp32": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 8.974108091367164,
-              "factor_ms": 3.0138245475147563,
-              "refactor_ms": 2.1207737643837903,
-              "solve_ms": 0.4006813083238181,
-              "total_ms": 12.535241710949483
+              "analyze_ms": 7.265991278300941,
+              "factor_ms": 2.2232410311642905,
+              "refactor_ms": 1.6315934754196737,
+              "solve_ms": 0.24590877508598327,
+              "total_ms": 9.841326948976148
             }
           },
           "native_lu_1t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 10.068112966383021,
-              "factor_ms": 3.914879079940801,
-              "refactor_ms": 2.959654900965998,
-              "solve_ms": 0.40411212740432817,
-              "total_ms": 14.578948461279094
+              "analyze_ms": 8.631727159136112,
+              "factor_ms": 3.0550356852357163,
+              "refactor_ms": 2.1945575967383766,
+              "solve_ms": 0.2933614833048056,
+              "total_ms": 12.142673247314281
             }
           },
           "mkl_pardiso_8t": {
             "pass": 6,
             "gold": 5,
             "geomean_ms": {
-              "analyze_ms": 15.797239896823738,
-              "factor_ms": 2.4751852843420856,
-              "refactor_ms": 1.8132150935087332,
-              "solve_ms": 1.1458601126362964,
-              "total_ms": 19.701492570592173
+              "analyze_ms": 12.616455764405375,
+              "factor_ms": 1.6393845054079808,
+              "refactor_ms": 1.2810573225764985,
+              "solve_ms": 0.659247151470455,
+              "total_ms": 15.0306217555742
             }
           },
           "umfpack": {
@@ -3438,37 +3435,37 @@
             "pass": 4,
             "gold": 4,
             "geomean_ms": {
-              "analyze_ms": 11.32183709347742,
-              "factor_ms": 0.9084071250223623,
-              "refactor_ms": 0.3911392879916531,
-              "solve_ms": 0.3787935400678333,
-              "total_ms": 12.799004361059204
+              "analyze_ms": 8.818532572990131,
+              "factor_ms": 0.421687139590321,
+              "refactor_ms": 0.28547919509194075,
+              "solve_ms": 0.24772965719430307,
+              "total_ms": 9.536986829406311
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.8860783424441065,
+            "geomean_speedup": 1.8864777388942495,
             "wins": 6,
             "n": 6
           },
           "factor_ms": {
-            "geomean_speedup": 0.9290007706113784,
-            "wins": 4,
+            "geomean_speedup": 0.8354500461709832,
+            "wins": 3,
             "n": 6
           },
           "refactor_ms": {
-            "geomean_speedup": 0.9217983519459992,
-            "wins": 4,
+            "geomean_speedup": 0.8338630406792408,
+            "wins": 3,
             "n": 6
           },
           "solve_ms": {
-            "geomean_speedup": 3.2134867254163595,
+            "geomean_speedup": 2.81873923256945,
             "wins": 6,
             "n": 6
           },
           "total_ms": {
-            "geomean_speedup": 1.709067344555128,
+            "geomean_speedup": 1.6689930925390153,
             "wins": 5,
             "n": 6
           }
@@ -3481,44 +3478,44 @@
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 21.705108033534316,
-              "factor_ms": 5.704939467721699,
-              "refactor_ms": 4.092254008779483,
-              "solve_ms": 1.3973441212100175,
-              "total_ms": 29.464766377196444
+              "analyze_ms": 17.359656146811478,
+              "factor_ms": 4.131269197982294,
+              "refactor_ms": 3.122303438887692,
+              "solve_ms": 0.9952162455297129,
+              "total_ms": 22.935224306922745
             }
           },
           "native_lu_8t_fp32": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 21.73052721287514,
-              "factor_ms": 6.712536073529106,
-              "refactor_ms": 4.346703146123176,
-              "solve_ms": 1.8526902616120258,
-              "total_ms": 32.60142272916878
+              "analyze_ms": 17.347818016726258,
+              "factor_ms": 5.19359050808204,
+              "refactor_ms": 2.7015718159875215,
+              "solve_ms": 1.1281241426400095,
+              "total_ms": 24.950517180362695
             }
           },
           "native_lu_1t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 25.89523533127862,
-              "factor_ms": 9.825851831855662,
-              "refactor_ms": 6.441022162658899,
-              "solve_ms": 1.3683609989690415,
-              "total_ms": 38.022345105500236
+              "analyze_ms": 22.25841307036762,
+              "factor_ms": 8.313689407060297,
+              "refactor_ms": 5.448685233436588,
+              "solve_ms": 1.0132425447705362,
+              "total_ms": 32.34472335016643
             }
           },
           "mkl_pardiso_8t": {
             "pass": 10,
-            "gold": 10,
+            "gold": 9,
             "geomean_ms": {
-              "analyze_ms": 39.41009713410347,
-              "factor_ms": 9.563507828230717,
-              "refactor_ms": 7.3212341734849575,
-              "solve_ms": 3.795337902655109,
-              "total_ms": 57.192808524888406
+              "analyze_ms": 28.18443930073496,
+              "factor_ms": 5.110472930978643,
+              "refactor_ms": 4.256385150819863,
+              "solve_ms": 1.7243506172060623,
+              "total_ms": 37.7857948722862
             }
           },
           "umfpack": {
@@ -3569,38 +3566,38 @@
             "pass": 6,
             "gold": 6,
             "geomean_ms": {
-              "analyze_ms": 58.19934464660828,
-              "factor_ms": 21.705386627385696,
-              "refactor_ms": 15.797299642830623,
-              "solve_ms": 4.663855863711117,
-              "total_ms": 89.99276336627382
+              "analyze_ms": 40.8472643155702,
+              "factor_ms": 12.324340045781007,
+              "refactor_ms": 10.468746953684354,
+              "solve_ms": 3.3997721544192547,
+              "total_ms": 61.217161470829986
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 2.1788393312148857,
-            "wins": 8,
-            "n": 8
-          },
-          "factor_ms": {
-            "geomean_speedup": 2.630943360527669,
+            "geomean_speedup": 1.8100956716888994,
             "wins": 7,
             "n": 8
           },
+          "factor_ms": {
+            "geomean_speedup": 1.7849994680134753,
+            "wins": 5,
+            "n": 8
+          },
           "refactor_ms": {
-            "geomean_speedup": 2.8150839685848235,
-            "wins": 6,
+            "geomean_speedup": 1.9313756549855625,
+            "wins": 5,
             "n": 8
           },
           "solve_ms": {
-            "geomean_speedup": 3.6759413917027834,
+            "geomean_speedup": 2.107401148239919,
             "wins": 8,
             "n": 8
           },
           "total_ms": {
-            "geomean_speedup": 2.472214390555951,
-            "wins": 8,
+            "geomean_speedup": 1.9243507031238172,
+            "wins": 6,
             "n": 8
           }
         }
@@ -3637,7 +3634,7 @@
       "lu_heldout48_intel.csv"
     ],
     "run_tags": [
-      "intel_xeon_8581c_v10_heldout48"
+      "intel_xeon_8581c_v10_2f5ce6b_heldout48"
     ],
     "solvers": {
       "native_lu_8t": {
@@ -3646,22 +3643,22 @@
         "gold": 46,
         "timeout": 0,
         "fail": 2,
-        "median_berr": 1.4645e-16,
-        "max_berr": 3.091e-13,
+        "median_berr": 1.5879999999999999e-16,
+        "max_berr": 8.613e-13,
         "geomean_ms": {
-          "analyze_ms": 40.159219166545675,
-          "factor_ms": 16.689519136695274,
-          "refactor_ms": 14.413201329771868,
-          "solve_ms": 2.862846075079646,
-          "total_ms": 65.51268193292874
+          "analyze_ms": 42.17340438815489,
+          "factor_ms": 16.133757333310033,
+          "refactor_ms": 14.167097466614985,
+          "solve_ms": 2.7078826998291015,
+          "total_ms": 66.29308753340239
         },
         "large_hard_pass": 21,
         "large_hard_geomean_ms": {
-          "analyze_ms": 198.7473387724431,
-          "factor_ms": 104.3458378797824,
-          "refactor_ms": 91.52876177088459,
-          "solve_ms": 14.43738092698363,
-          "total_ms": 374.7037192905319
+          "analyze_ms": 211.3729987308268,
+          "factor_ms": 97.33764087737138,
+          "refactor_ms": 86.54983372056512,
+          "solve_ms": 13.52556978392333,
+          "total_ms": 373.99660038970455
         }
       },
       "native_lu_8t_fp32": {
@@ -3670,22 +3667,22 @@
         "gold": 46,
         "timeout": 0,
         "fail": 2,
-        "median_berr": 2.504e-16,
-        "max_berr": 6.894e-13,
+        "median_berr": 1.4689999999999998e-16,
+        "max_berr": 6.975e-13,
         "geomean_ms": {
-          "analyze_ms": 40.66156861924144,
-          "factor_ms": 21.15589102841714,
-          "refactor_ms": 12.227679057163218,
-          "solve_ms": 4.7993780858703055,
-          "total_ms": 75.40972564837652
+          "analyze_ms": 42.13688681910918,
+          "factor_ms": 23.1378151616008,
+          "refactor_ms": 12.535833389505756,
+          "solve_ms": 3.138094651507972,
+          "total_ms": 76.03324217444693
         },
         "large_hard_pass": 21,
         "large_hard_geomean_ms": {
-          "analyze_ms": 200.18978702242117,
-          "factor_ms": 155.20137138366775,
-          "refactor_ms": 80.180890707037,
-          "solve_ms": 30.297381663918102,
-          "total_ms": 472.4509902603822
+          "analyze_ms": 212.22005885265676,
+          "factor_ms": 178.5854549530245,
+          "refactor_ms": 82.8915353796924,
+          "solve_ms": 15.52505522207103,
+          "total_ms": 475.3308798139613
         }
       },
       "native_lu_1t": {
@@ -3695,21 +3692,21 @@
         "timeout": 0,
         "fail": 2,
         "median_berr": 1.556e-16,
-        "max_berr": 1.865e-13,
+        "max_berr": 9.597e-14,
         "geomean_ms": {
-          "analyze_ms": 55.24632438044552,
-          "factor_ms": 36.65029560357002,
-          "refactor_ms": 33.08706994268561,
-          "solve_ms": 4.459597797905906,
-          "total_ms": 109.6881495684665
+          "analyze_ms": 59.17535968757291,
+          "factor_ms": 38.015474673503704,
+          "refactor_ms": 34.42638914062998,
+          "solve_ms": 4.147700911401054,
+          "total_ms": 114.5935698102726
         },
         "large_hard_pass": 21,
         "large_hard_geomean_ms": {
-          "analyze_ms": 297.27266020465174,
-          "factor_ms": 341.46456177880833,
-          "refactor_ms": 320.45664315245756,
-          "solve_ms": 30.19607183763641,
-          "total_ms": 799.5742449757973
+          "analyze_ms": 320.12137031524503,
+          "factor_ms": 351.39920811226943,
+          "refactor_ms": 325.18164402993546,
+          "solve_ms": 28.00653698985865,
+          "total_ms": 827.8649465650942
         }
       },
       "mkl_pardiso_8t": {
@@ -3718,22 +3715,22 @@
         "gold": 42,
         "timeout": 0,
         "fail": 3,
-        "median_berr": 8.73e-17,
+        "median_berr": 7.039e-17,
         "max_berr": 1.872e-11,
         "geomean_ms": {
-          "analyze_ms": 49.47651708300297,
-          "factor_ms": 15.040465908462052,
-          "refactor_ms": 12.815172037157296,
-          "solve_ms": 3.0917617303180585,
-          "total_ms": 75.55270370576888
+          "analyze_ms": 48.68172117647874,
+          "factor_ms": 13.546235213939184,
+          "refactor_ms": 12.018166693350746,
+          "solve_ms": 2.8647880327125077,
+          "total_ms": 73.21261218588171
         },
         "large_hard_pass": 19,
         "large_hard_geomean_ms": {
-          "analyze_ms": 207.8519077571866,
-          "factor_ms": 136.23044536563663,
-          "refactor_ms": 118.96761355799683,
-          "solve_ms": 19.08360600466095,
-          "total_ms": 415.43002734887705
+          "analyze_ms": 216.64022239924037,
+          "factor_ms": 138.5046203510189,
+          "refactor_ms": 122.02476530403325,
+          "solve_ms": 18.494216983037465,
+          "total_ms": 427.0166398924167
         }
       },
       "mkl_pardiso_8t_ip24_10": {
@@ -3745,19 +3742,19 @@
         "median_berr": 6.9115e-17,
         "max_berr": 2.434e-15,
         "geomean_ms": {
-          "analyze_ms": 57.71123538074124,
-          "factor_ms": 14.433234947977777,
-          "refactor_ms": 12.082309763932084,
-          "solve_ms": 4.815694687801057,
-          "total_ms": 90.83260716345661
+          "analyze_ms": 56.89056820601153,
+          "factor_ms": 13.500771179876175,
+          "refactor_ms": 11.555381041095362,
+          "solve_ms": 4.534232945614852,
+          "total_ms": 88.63419959591654
         },
         "large_hard_pass": 19,
         "large_hard_geomean_ms": {
-          "analyze_ms": 208.8743092715776,
-          "factor_ms": 103.55418317537034,
-          "refactor_ms": 91.67053764412337,
-          "solve_ms": 26.037391765174245,
-          "total_ms": 414.03484548114164
+          "analyze_ms": 215.8593765228831,
+          "factor_ms": 106.33418877138546,
+          "refactor_ms": 93.688393503254,
+          "solve_ms": 24.99699873182896,
+          "total_ms": 424.2525777433587
         }
       }
     },
@@ -3765,55 +3762,55 @@
       "native_lu_8t_fp32": {
         "common_pass": 46,
         "analyze_ms": {
-          "geomean_speedup": 1.0125089447235625,
-          "wins": 31,
+          "geomean_speedup": 0.9991341090534311,
+          "wins": 28,
           "n": 46
         },
         "factor_ms": {
-          "geomean_speedup": 1.2676153731656434,
-          "wins": 29,
+          "geomean_speedup": 1.4341244065838306,
+          "wins": 37,
           "n": 46
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8483666312150764,
-          "wins": 8,
+          "geomean_speedup": 0.8848554489758159,
+          "wins": 18,
           "n": 46
         },
         "solve_ms": {
-          "geomean_speedup": 1.6764359521972503,
-          "wins": 30,
+          "geomean_speedup": 1.1588739245263546,
+          "wins": 25,
           "n": 46
         },
         "total_ms": {
-          "geomean_speedup": 1.1510706541609816,
-          "wins": 34,
+          "geomean_speedup": 1.1469256449420442,
+          "wins": 35,
           "n": 46
         }
       },
       "native_lu_1t": {
         "common_pass": 46,
         "analyze_ms": {
-          "geomean_speedup": 1.375682235038772,
+          "geomean_speedup": 1.4031440085542,
           "wins": 33,
           "n": 46
         },
         "factor_ms": {
-          "geomean_speedup": 2.196006685596289,
-          "wins": 37,
+          "geomean_speedup": 2.3562691497172983,
+          "wins": 39,
           "n": 46
         },
         "refactor_ms": {
-          "geomean_speedup": 2.2956086705276952,
-          "wins": 37,
+          "geomean_speedup": 2.4300241613891878,
+          "wins": 39,
           "n": 46
         },
         "solve_ms": {
-          "geomean_speedup": 1.5577497640287343,
-          "wins": 32,
+          "geomean_speedup": 1.5317136564529992,
+          "wins": 33,
           "n": 46
         },
         "total_ms": {
-          "geomean_speedup": 1.6743040634600206,
+          "geomean_speedup": 1.7285900246014856,
           "wins": 40,
           "n": 46
         }
@@ -3821,56 +3818,56 @@
       "mkl_pardiso_8t": {
         "common_pass": 43,
         "analyze_ms": {
-          "geomean_speedup": 1.4180255324297932,
-          "wins": 26,
+          "geomean_speedup": 1.330808775769499,
+          "wins": 24,
           "n": 43
         },
         "factor_ms": {
-          "geomean_speedup": 1.0309874699514379,
-          "wins": 17,
+          "geomean_speedup": 0.972827767244198,
+          "wins": 20,
           "n": 43
         },
         "refactor_ms": {
-          "geomean_speedup": 1.0300050030001109,
-          "wins": 15,
+          "geomean_speedup": 0.9838199992772516,
+          "wins": 19,
           "n": 43
         },
         "solve_ms": {
-          "geomean_speedup": 1.1918312007247294,
-          "wins": 31,
+          "geomean_speedup": 1.1624726890852086,
+          "wins": 27,
           "n": 43
         },
         "total_ms": {
-          "geomean_speedup": 1.3188413895306852,
-          "wins": 25,
+          "geomean_speedup": 1.2676280342892146,
+          "wins": 23,
           "n": 43
         }
       },
       "mkl_pardiso_8t_ip24_10": {
         "common_pass": 38,
         "analyze_ms": {
-          "geomean_speedup": 1.4358934844864284,
-          "wins": 23,
+          "geomean_speedup": 1.3454184795991981,
+          "wins": 22,
           "n": 38
         },
         "factor_ms": {
-          "geomean_speedup": 0.759682167308242,
-          "wins": 11,
+          "geomean_speedup": 0.7395356366155158,
+          "wins": 14,
           "n": 38
         },
         "refactor_ms": {
-          "geomean_speedup": 0.7427740861705039,
+          "geomean_speedup": 0.720440622919946,
           "wins": 9,
           "n": 38
         },
         "solve_ms": {
-          "geomean_speedup": 1.5338241337896865,
-          "wins": 33,
+          "geomean_speedup": 1.5214226788954743,
+          "wins": 31,
           "n": 38
         },
         "total_ms": {
-          "geomean_speedup": 1.3164321661603045,
-          "wins": 23,
+          "geomean_speedup": 1.2736124455090818,
+          "wins": 21,
           "n": 38
         }
       }
@@ -3879,55 +3876,55 @@
       "native_lu_8t_fp32": {
         "common_pass": 21,
         "analyze_ms": {
-          "geomean_speedup": 1.0072576984370571,
+          "geomean_speedup": 1.0040074187664279,
           "wins": 15,
           "n": 21
         },
         "factor_ms": {
-          "geomean_speedup": 1.4873748156824054,
-          "wins": 15,
+          "geomean_speedup": 1.8347008756664962,
+          "wins": 20,
           "n": 21
         },
         "refactor_ms": {
-          "geomean_speedup": 0.8760185230927349,
-          "wins": 3,
+          "geomean_speedup": 0.9577318848158172,
+          "wins": 10,
           "n": 21
         },
         "solve_ms": {
-          "geomean_speedup": 2.0985372497370327,
-          "wins": 14,
+          "geomean_speedup": 1.147830033787139,
+          "wins": 13,
           "n": 21
         },
         "total_ms": {
-          "geomean_speedup": 1.2608654943562496,
-          "wins": 16,
+          "geomean_speedup": 1.2709497340849267,
+          "wins": 20,
           "n": 21
         }
       },
       "native_lu_1t": {
         "common_pass": 21,
         "analyze_ms": {
-          "geomean_speedup": 1.4957315254671948,
+          "geomean_speedup": 1.514485635522939,
           "wins": 17,
           "n": 21
         },
         "factor_ms": {
-          "geomean_speedup": 3.272431068809971,
+          "geomean_speedup": 3.6101060693978777,
           "wins": 21,
           "n": 21
         },
         "refactor_ms": {
-          "geomean_speedup": 3.501157854124881,
+          "geomean_speedup": 3.757160817660457,
           "wins": 21,
           "n": 21
         },
         "solve_ms": {
-          "geomean_speedup": 2.091520061038191,
-          "wins": 19,
+          "geomean_speedup": 2.070636389983923,
+          "wins": 20,
           "n": 21
         },
         "total_ms": {
-          "geomean_speedup": 2.133883929654397,
+          "geomean_speedup": 2.21356275886588,
           "wins": 21,
           "n": 21
         }
@@ -3935,56 +3932,56 @@
       "mkl_pardiso_8t": {
         "common_pass": 19,
         "analyze_ms": {
-          "geomean_speedup": 1.0593293252489604,
-          "wins": 10,
-          "n": 19
-        },
-        "factor_ms": {
-          "geomean_speedup": 1.1984506616400028,
+          "geomean_speedup": 1.0390364668498147,
           "wins": 9,
           "n": 19
         },
+        "factor_ms": {
+          "geomean_speedup": 1.3159151485577483,
+          "wins": 11,
+          "n": 19
+        },
         "refactor_ms": {
-          "geomean_speedup": 1.2048581103775906,
-          "wins": 7,
+          "geomean_speedup": 1.311529717232436,
+          "wins": 11,
           "n": 19
         },
         "solve_ms": {
-          "geomean_speedup": 1.2392285214904557,
+          "geomean_speedup": 1.2834479503962306,
           "wins": 16,
           "n": 19
         },
         "total_ms": {
-          "geomean_speedup": 1.0747521382260283,
-          "wins": 9,
+          "geomean_speedup": 1.1134714708899964,
+          "wins": 8,
           "n": 19
         }
       },
       "mkl_pardiso_8t_ip24_10": {
         "common_pass": 19,
         "analyze_ms": {
-          "geomean_speedup": 1.064540053974329,
+          "geomean_speedup": 1.035291422039856,
           "wins": 10,
           "n": 19
         },
         "factor_ms": {
-          "geomean_speedup": 0.9109900434445569,
-          "wins": 7,
+          "geomean_speedup": 1.0102678846326008,
+          "wins": 8,
           "n": 19
         },
         "refactor_ms": {
-          "geomean_speedup": 0.9284038526111293,
-          "wins": 6,
+          "geomean_speedup": 1.006968642251693,
+          "wins": 7,
           "n": 19
         },
         "solve_ms": {
-          "geomean_speedup": 1.6907851950382953,
+          "geomean_speedup": 1.7347231741602451,
           "wins": 17,
           "n": 19
         },
         "total_ms": {
-          "geomean_speedup": 1.0711426863403979,
-          "wins": 10,
+          "geomean_speedup": 1.1062640132426351,
+          "wins": 9,
           "n": 19
         }
       }
@@ -3997,82 +3994,82 @@
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 32.569069888097154,
-              "factor_ms": 17.084687689522468,
-              "refactor_ms": 14.840294751071049,
-              "solve_ms": 3.3078470332354177,
-              "total_ms": 57.668607493414584
+              "analyze_ms": 34.096373751813886,
+              "factor_ms": 16.379406351447503,
+              "refactor_ms": 14.807366272797408,
+              "solve_ms": 3.266011352009298,
+              "total_ms": 58.3193352884635
             }
           },
           "native_lu_8t_fp32": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 33.18826193832306,
-              "factor_ms": 23.176607651365003,
-              "refactor_ms": 12.11174481590233,
-              "solve_ms": 6.131708115322781,
-              "total_ms": 65.34541724275367
+              "analyze_ms": 33.65133652013619,
+              "factor_ms": 23.683508481601496,
+              "refactor_ms": 12.550163299538077,
+              "solve_ms": 3.8511444311735974,
+              "total_ms": 64.23432822787571
             }
           },
           "native_lu_1t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 48.898147652510374,
-              "factor_ms": 47.67370466654419,
-              "refactor_ms": 44.83451550587304,
-              "solve_ms": 5.183880559051592,
-              "total_ms": 107.59402038694125
+              "analyze_ms": 52.40790728443958,
+              "factor_ms": 49.21873098968192,
+              "refactor_ms": 46.778224634549346,
+              "solve_ms": 4.810222295311885,
+              "total_ms": 112.08115038811692
             }
           },
           "mkl_pardiso_8t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 45.04940523532032,
-              "factor_ms": 19.02474181548137,
-              "refactor_ms": 15.695910792433601,
-              "solve_ms": 3.886735157427255,
-              "total_ms": 75.44323572569161
+              "analyze_ms": 43.58977514706684,
+              "factor_ms": 17.643092253573855,
+              "refactor_ms": 15.049235387199351,
+              "solve_ms": 3.4084559450341327,
+              "total_ms": 71.89792914786625
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 45.67705796495759,
-              "factor_ms": 18.424404022530883,
-              "refactor_ms": 15.141209170049795,
-              "solve_ms": 4.748468981885468,
-              "total_ms": 77.79897648669892
+              "analyze_ms": 45.4243117366541,
+              "factor_ms": 17.294812657428903,
+              "refactor_ms": 14.676720795704414,
+              "solve_ms": 4.317263984942324,
+              "total_ms": 76.40029066286505
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.3831959398933982,
-            "wins": 4,
+            "geomean_speedup": 1.2784284764225964,
+            "wins": 3,
             "n": 8
           },
           "factor_ms": {
-            "geomean_speedup": 1.1135551413766067,
+            "geomean_speedup": 1.0771508975973774,
             "wins": 6,
             "n": 8
           },
           "refactor_ms": {
-            "geomean_speedup": 1.0576549223391134,
-            "wins": 3,
+            "geomean_speedup": 1.0163343777648213,
+            "wins": 7,
             "n": 8
           },
           "solve_ms": {
-            "geomean_speedup": 1.1750045024378362,
-            "wins": 6,
+            "geomean_speedup": 1.043614236961302,
+            "wins": 3,
             "n": 8
           },
           "total_ms": {
-            "geomean_speedup": 1.3082201739361707,
-            "wins": 5,
+            "geomean_speedup": 1.2328317665528807,
+            "wins": 4,
             "n": 8
           }
         }
@@ -4084,82 +4081,82 @@
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 31.022225996182982,
-              "factor_ms": 8.230289812383264,
-              "refactor_ms": 6.6058895828837825,
-              "solve_ms": 2.042507952734857,
-              "total_ms": 42.29251590665719
+              "analyze_ms": 32.95012775597094,
+              "factor_ms": 8.302443550238651,
+              "refactor_ms": 6.580678664153861,
+              "solve_ms": 1.8953360173923737,
+              "total_ms": 44.26084993140756
             }
           },
           "native_lu_8t_fp32": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 31.603412232820506,
-              "factor_ms": 13.546318081034498,
-              "refactor_ms": 5.53827847137283,
-              "solve_ms": 3.0138817088393752,
-              "total_ms": 49.46484601736851
+              "analyze_ms": 33.049402111670325,
+              "factor_ms": 14.113587723277599,
+              "refactor_ms": 5.5712975308751975,
+              "solve_ms": 2.595369407448022,
+              "total_ms": 50.75157504342736
             }
           },
           "native_lu_1t": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 37.54719264619056,
-              "factor_ms": 14.043682189084937,
-              "refactor_ms": 11.753857438002841,
-              "solve_ms": 3.270468964331172,
-              "total_ms": 56.13400876411851
+              "analyze_ms": 39.94647618839512,
+              "factor_ms": 14.57013032651648,
+              "refactor_ms": 12.299403900409422,
+              "solve_ms": 2.9330142490261215,
+              "total_ms": 58.75793564182417
             }
           },
           "mkl_pardiso_8t": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 49.81071446367411,
-              "factor_ms": 8.372942318211598,
-              "refactor_ms": 6.98330638332813,
-              "solve_ms": 2.9867746335151284,
-              "total_ms": 62.016891371846555
+              "analyze_ms": 48.75052275606546,
+              "factor_ms": 7.622664530019479,
+              "refactor_ms": 6.4298882646514,
+              "solve_ms": 2.8847038731129917,
+              "total_ms": 60.19576426054615
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 10,
             "gold": 10,
             "geomean_ms": {
-              "analyze_ms": 49.60422197233511,
-              "factor_ms": 3.590491177869929,
-              "refactor_ms": 2.870439717533616,
-              "solve_ms": 3.4662329465028288,
-              "total_ms": 58.732513550524494
+              "analyze_ms": 48.017391707930116,
+              "factor_ms": 3.368309679715343,
+              "refactor_ms": 2.709305182894681,
+              "solve_ms": 3.355078298490174,
+              "total_ms": 56.651897714374016
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.6056460445424794,
+            "geomean_speedup": 1.4795245443997187,
             "wins": 8,
             "n": 10
           },
           "factor_ms": {
-            "geomean_speedup": 1.0173326224325299,
-            "wins": 5,
+            "geomean_speedup": 0.9181230181083696,
+            "wins": 4,
             "n": 10
           },
           "refactor_ms": {
-            "geomean_speedup": 1.0571333801010319,
-            "wins": 5,
+            "geomean_speedup": 0.9770858892831457,
+            "wins": 4,
             "n": 10
           },
           "solve_ms": {
-            "geomean_speedup": 1.4623074683826458,
+            "geomean_speedup": 1.522001295095844,
             "wins": 9,
             "n": 10
           },
           "total_ms": {
-            "geomean_speedup": 1.4663798083973667,
-            "wins": 7,
+            "geomean_speedup": 1.3600227820711415,
+            "wins": 6,
             "n": 10
           }
         }
@@ -4171,81 +4168,81 @@
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 124.7539466372044,
-              "factor_ms": 234.82478603059116,
-              "refactor_ms": 220.78455942329413,
-              "solve_ms": 12.57281316534223,
-              "total_ms": 394.8476185006924
+              "analyze_ms": 134.2717922273501,
+              "factor_ms": 208.20217554543177,
+              "refactor_ms": 199.31389708306813,
+              "solve_ms": 12.283914589981688,
+              "total_ms": 373.6672978113682
             }
           },
           "native_lu_8t_fp32": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 126.77268196285084,
-              "factor_ms": 324.3695048390234,
-              "refactor_ms": 165.8449971251599,
-              "solve_ms": 26.04145766217884,
-              "total_ms": 597.467594364986
+              "analyze_ms": 134.55229581644429,
+              "factor_ms": 313.17081937483283,
+              "refactor_ms": 153.37745178305926,
+              "solve_ms": 13.974428213875296,
+              "total_ms": 527.0614163351937
             }
           },
           "native_lu_1t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 195.78833398959975,
-              "factor_ms": 736.5322916833059,
-              "refactor_ms": 726.0190539885443,
-              "solve_ms": 27.226167838424512,
-              "total_ms": 1062.2976408438647
+              "analyze_ms": 212.68106240733607,
+              "factor_ms": 739.2703938170058,
+              "refactor_ms": 741.5366145424905,
+              "solve_ms": 26.942840674505096,
+              "total_ms": 1080.8712485337971
             }
           },
           "mkl_pardiso_8t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 124.19533633617725,
-              "factor_ms": 166.5085058976746,
-              "refactor_ms": 150.96781870739147,
-              "solve_ms": 15.576402831922172,
-              "total_ms": 340.36616543448287
+              "analyze_ms": 129.76041109955125,
+              "factor_ms": 163.99556207824145,
+              "refactor_ms": 151.3450774391496,
+              "solve_ms": 15.263317360509623,
+              "total_ms": 348.24411947894765
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 126.91524016368818,
-              "factor_ms": 159.38022181837252,
-              "refactor_ms": 147.92608679941415,
-              "solve_ms": 25.205547438498925,
-              "total_ms": 359.34302908235816
+              "analyze_ms": 131.93877004280358,
+              "factor_ms": 160.07970141278395,
+              "refactor_ms": 148.57164401110356,
+              "solve_ms": 24.280658366764484,
+              "total_ms": 365.97560805594446
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 0.9955223035736762,
+            "geomean_speedup": 0.9664011252627039,
             "wins": 2,
             "n": 7
           },
           "factor_ms": {
-            "geomean_speedup": 0.709075514183512,
-            "wins": 0,
+            "geomean_speedup": 0.7876745843246771,
+            "wins": 1,
             "n": 7
           },
           "refactor_ms": {
-            "geomean_speedup": 0.6837788797447196,
-            "wins": 0,
+            "geomean_speedup": 0.7593302807986013,
+            "wins": 1,
             "n": 7
           },
           "solve_ms": {
-            "geomean_speedup": 1.2388955937768584,
+            "geomean_speedup": 1.2425450574980246,
             "wins": 6,
             "n": 7
           },
           "total_ms": {
-            "geomean_speedup": 0.8620190409832383,
+            "geomean_speedup": 0.9319630631812621,
             "wins": 1,
             "n": 7
           }
@@ -4258,81 +4255,81 @@
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 10.2460078870074,
-              "factor_ms": 2.900224288009369,
-              "refactor_ms": 2.5599697734741484,
-              "solve_ms": 0.541060080548021,
-              "total_ms": 13.899675516137082
+              "analyze_ms": 10.4577089706692,
+              "factor_ms": 2.888635692976919,
+              "refactor_ms": 2.538798046751962,
+              "solve_ms": 0.5178249469773714,
+              "total_ms": 14.092969885056442
             }
           },
           "native_lu_8t_fp32": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 10.35688420348875,
-              "factor_ms": 2.886577487697083,
-              "refactor_ms": 2.5658526877996692,
-              "solve_ms": 0.5342969863276017,
-              "total_ms": 13.987708346357909
+              "analyze_ms": 10.410851632801533,
+              "factor_ms": 2.868997913043633,
+              "refactor_ms": 2.5745418539148175,
+              "solve_ms": 0.49765154810205425,
+              "total_ms": 13.993792520303515
             }
           },
           "native_lu_1t": {
             "pass": 7,
             "gold": 7,
             "geomean_ms": {
-              "analyze_ms": 12.104019491484495,
-              "factor_ms": 3.740124678864656,
-              "refactor_ms": 3.4134368204661127,
-              "solve_ms": 0.5800043008123216,
-              "total_ms": 16.65816112839088
+              "analyze_ms": 12.807843037802561,
+              "factor_ms": 3.896350058678732,
+              "refactor_ms": 3.535495314096331,
+              "solve_ms": 0.5220758096678488,
+              "total_ms": 17.458488678733413
             }
           },
           "mkl_pardiso_8t": {
             "pass": 7,
             "gold": 5,
             "geomean_ms": {
-              "analyze_ms": 19.5869815268295,
-              "factor_ms": 2.2824061270620914,
-              "refactor_ms": 2.0234602520494818,
-              "solve_ms": 0.6145394824351681,
-              "total_ms": 22.602759256096036
+              "analyze_ms": 18.83901009624968,
+              "factor_ms": 1.9973521976424482,
+              "refactor_ms": 1.8218336769348207,
+              "solve_ms": 0.559624398659303,
+              "total_ms": 21.5123928040276
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 4,
             "gold": 4,
             "geomean_ms": {
-              "analyze_ms": 11.414522825743509,
-              "factor_ms": 0.6664771990035627,
-              "refactor_ms": 0.4954480637820761,
-              "solve_ms": 0.3638529523037392,
-              "total_ms": 12.464303386472785
+              "analyze_ms": 10.01679573589194,
+              "factor_ms": 0.5039136801130412,
+              "refactor_ms": 0.435841075088033,
+              "solve_ms": 0.3386745182221518,
+              "total_ms": 10.872143567976376
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.9116695734410918,
+            "geomean_speedup": 1.8014471572203412,
             "wins": 6,
             "n": 7
           },
           "factor_ms": {
-            "geomean_speedup": 0.7869757302903875,
+            "geomean_speedup": 0.6914517474455397,
             "wins": 2,
             "n": 7
           },
           "refactor_ms": {
-            "geomean_speedup": 0.7904234936740808,
+            "geomean_speedup": 0.7175969271228968,
             "wins": 3,
             "n": 7
           },
           "solve_ms": {
-            "geomean_speedup": 1.1358063633390256,
+            "geomean_speedup": 1.0807212011045855,
             "wins": 3,
             "n": 7
           },
           "total_ms": {
-            "geomean_speedup": 1.6261357489860067,
+            "geomean_speedup": 1.5264626959033225,
             "wins": 6,
             "n": 7
           }
@@ -4345,81 +4342,81 @@
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 27.286771882033207,
-              "factor_ms": 6.142131014050499,
-              "refactor_ms": 4.977140599260971,
-              "solve_ms": 1.955726924128359,
-              "total_ms": 36.053478629341065
+              "analyze_ms": 28.171042731761208,
+              "factor_ms": 5.954507350360839,
+              "refactor_ms": 5.0934330655688065,
+              "solve_ms": 1.7979224100768318,
+              "total_ms": 36.54755762088381
             }
           },
           "native_lu_8t_fp32": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 27.340750619219243,
-              "factor_ms": 7.646909214551339,
-              "refactor_ms": 4.571303490210206,
-              "solve_ms": 2.8894591984311777,
-              "total_ms": 39.68764134183102
+              "analyze_ms": 28.362046513296757,
+              "factor_ms": 7.447262002189638,
+              "refactor_ms": 4.463543154598881,
+              "solve_ms": 2.1897169508180108,
+              "total_ms": 39.617951907201956
             }
           },
           "native_lu_1t": {
             "pass": 8,
             "gold": 8,
             "geomean_ms": {
-              "analyze_ms": 33.35590546268922,
-              "factor_ms": 11.226095603617077,
-              "refactor_ms": 9.466361460215278,
-              "solve_ms": 2.179242700541415,
-              "total_ms": 48.767382475084965
+              "analyze_ms": 35.22574707349678,
+              "factor_ms": 11.876897468412887,
+              "refactor_ms": 9.90649905730385,
+              "solve_ms": 2.08125023825252,
+              "total_ms": 51.111731433044724
             }
           },
           "mkl_pardiso_8t": {
             "pass": 10,
             "gold": 9,
             "geomean_ms": {
-              "analyze_ms": 33.952947105516,
-              "factor_ms": 7.717160734299594,
-              "refactor_ms": 6.294138594283978,
-              "solve_ms": 2.1104684426554097,
-              "total_ms": 45.84869561529595
+              "analyze_ms": 32.71118243520893,
+              "factor_ms": 6.2303796873691555,
+              "refactor_ms": 5.649128228107456,
+              "solve_ms": 1.8993608249914928,
+              "total_ms": 43.17631988839945
             }
           },
           "mkl_pardiso_8t_ip24_10": {
             "pass": 6,
             "gold": 6,
             "geomean_ms": {
-              "analyze_ms": 61.217337279762454,
-              "factor_ms": 16.11070844754554,
-              "refactor_ms": 13.41845973345404,
-              "solve_ms": 4.595520942099565,
-              "total_ms": 86.36979711329934
+              "analyze_ms": 60.7590747710978,
+              "factor_ms": 14.904269698976005,
+              "refactor_ms": 12.506648565715171,
+              "solve_ms": 4.2161730411581955,
+              "total_ms": 84.49835432181858
             }
           }
         },
         "vs_mkl_8t": {
           "analyze_ms": {
-            "geomean_speedup": 1.4665583526213901,
+            "geomean_speedup": 1.3662915286308155,
             "wins": 4,
             "n": 8
           },
           "factor_ms": {
-            "geomean_speedup": 1.6917989831948017,
-            "wins": 3,
+            "geomean_speedup": 1.4668376856758347,
+            "wins": 4,
             "n": 8
           },
           "refactor_ms": {
-            "geomean_speedup": 1.7613056848041464,
+            "geomean_speedup": 1.5593887470535817,
             "wins": 3,
             "n": 8
           },
           "solve_ms": {
-            "geomean_speedup": 1.3367210195546397,
-            "wins": 7,
+            "geomean_speedup": 1.2916623431756988,
+            "wins": 6,
             "n": 8
           },
           "total_ms": {
-            "geomean_speedup": 1.548696085766962,
+            "geomean_speedup": 1.440566650918932,
             "wins": 4,
             "n": 8
           }

@@ -2,7 +2,7 @@
 
 \begin{table}[htbp]
 \centering
-\caption{Solver reliability, externally verified backward error, and 5-phase geometric mean timings across 116 real unsymmetric SuiteSparse matrices (AMD Ryzen 7 9800X3D sealed, quiet\_verified=true, pinned 8C). Default FP64 and opt-in FP32-IR are listed separately. Intel MKL PARDISO 8T executes AVX2 kernels on AMD Zen~5 whereas \nluver{} executes native AVX-512.}
+\caption{Solver reliability, externally verified backward error, and 5-phase geometric mean timings across 116 real unsymmetric SuiteSparse matrices (116 core + 48 validation SuiteSparse matrices, same-session sealed on AMD 9800X3D and Intel Xeon 8581C). Default FP64 and opt-in FP32-IR are listed separately. Intel MKL PARDISO 8T executes AVX2 kernels on AMD Zen~5 whereas \nluver{} executes native AVX-512.}
 \label{tab:overall_perf}
 \scriptsize
 \setlength{\tabcolsep}{3.4pt}
@@ -11,10 +11,10 @@
 \toprule
 Solver (Mode) & PASS & GOLD & TO/Fail & Med $\eta$ & Ana (ms) & Fac (ms) & Ref (ms) & Slv (ms) & Tot (ms) \\
 \midrule
-native-lu 8T (FP64) & 113/116 & 113/116 & 1/3 & \code{1.68e-16} & 36.38 & 10.74 & 6.79 & 1.55 & 52.67 \\
-native-lu 8T (FP32-IR, opt-in) & 112/116 & 112/116 & 2/4 & \code{2.18e-16} & 34.86 & 14.46 & 5.34 & 2.49 & 55.93 \\
-native-lu 1T (FP64) & 113/116 & 113/116 & 1/3 & \code{1.78e-16} & 53.17 & 22.99 & 15.57 & 2.39 & 85.42 \\
-MKL PARDISO 8T (AVX2 on AMD) & 104/116 & 102/116 & 1/12 & \code{9.15e-17} & 55.96 & 18.67 & 13.28 & 4.41 & 90.29 \\
+native-lu 8T (FP64) & 113/116 & 113/116 & 1/3 & \code{1.80e-16} & 35.50 & 9.98 & 6.66 & 1.51 & 50.27 \\
+native-lu 8T (FP32-IR, opt-in) & 113/116 & 113/116 & 1/3 & \code{2.36e-16} & 35.20 & 15.60 & 5.75 & 1.82 & 56.61 \\
+native-lu 1T (FP64) & 113/116 & 113/116 & 1/3 & \code{1.63e-16} & 51.27 & 22.14 & 15.33 & 2.20 & 81.89 \\
+MKL PARDISO 8T (AVX2 on AMD) & 104/116 & 102/116 & 1/12 & \code{9.20e-17} & 40.00 & 10.28 & 8.61 & 2.74 & 58.71 \\
 UMFPACK 1T & 105/116 & 105/116 & 9/11 & \code{8.97e-17} & 21.27 & 78.40 & 75.97 & 8.99 & 123.2 \\
 KLU 1T & 81/116 & 70/116 & 24/35 & \code{6.56e-16} & 6.86 & 36.48 & 33.44 & 1.81 & 55.07 \\
 faer 0.24.4 8T & 97/116 & 97/116 & 14/19 & \code{1.03e-16} & 28.61 & 115.4 & 90.14 & 2.41 & 166.1 \\
@@ -27,7 +27,7 @@ cuDSS (RTX 3070) & 105/116 & 105/116 & 0/11 & \code{8.73e-17} & 191.1 & 16.94 & 
 
 \begin{table}[htbp]
 \centering
-\caption{Paired head-to-head geometric mean speedups of default FP64 \code{native-lu 8T} ($>1.0\times$ means \code{native-lu 8T} is faster) across all 5 phases on both the full corpus (116 matrices) and the Large/Hard subset (54 matrices with $n \ge 50{,}000$ or $\text{MKL factor} \ge 50\text{ ms}$). Intel MKL PARDISO 8T comparisons reflect Zen~5 AVX-512 versus MKL's AMD AVX2 dispatch.}
+\caption{Paired head-to-head geometric mean speedups of default FP64 \code{native-lu 8T} ($>1.0\times$ means \code{native-lu 8T} is faster) across all 5 phases on both the full corpus (116 matrices) and the Large/Hard subset (51 matrices with $n \ge 50{,}000$ or $\text{MKL factor} \ge 50\text{ ms}$). Intel MKL PARDISO 8T comparisons reflect Zen~5 AVX-512 versus MKL's AMD AVX2 dispatch.}
 \label{tab:h2h_speedups}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
@@ -36,23 +36,23 @@ cuDSS (RTX 3070) & 105/116 & 105/116 & 0/11 & \code{8.73e-17} & 191.1 & 16.94 & 
 \toprule
 Subset & Baseline & Pairs & Analyze & Factor & Refactor & Solve & Total (Wins) \\
 \midrule
-Overall & native-lu 8T (FP32-IR, opt-in) & 112 & 0.99x & 1.42x & 0.83x & 1.70x & 1.11x (77/112) \\
- & native-lu 1T (FP64) & 113 & 1.46x & 2.14x & 2.29x & 1.54x & 1.62x (100/113) \\
- & MKL PARDISO 8T (AVX2 on AMD) & 102 & 1.71x & 1.88x & 2.13x & 3.03x & 1.90x (87/102) \\
- & UMFPACK 1T & 105 & 0.69x & 9.07x & 14.07x & 7.12x & 2.86x (95/105) \\
- & KLU 1T & 81 & 0.35x & 7.91x & 12.72x & 2.20x & 2.14x (51/81) \\
- & faer 0.24.4 8T & 97 & 1.09x & 16.54x & 21.06x & 2.26x & 4.61x (88/97) \\
- & SciPy/SuperLU 1T & 96 & - & 20.62x & - & 2.72x & 4.10x (85/96) \\
- & cuDSS (RTX 3070) & 102 & 5.57x & 1.55x & 1.85x & 2.44x & 4.47x (100/102) \\
+Overall & native-lu 8T (FP32-IR, opt-in) & 113 & 0.99x & 1.56x & 0.86x & 1.21x & 1.13x (79/113) \\
+ & native-lu 1T (FP64) & 113 & 1.44x & 2.22x & 2.30x & 1.46x & 1.63x (101/113) \\
+ & MKL PARDISO 8T (AVX2 on AMD) & 102 & 1.25x & 1.11x & 1.40x & 1.93x & 1.29x (69/102) \\
+ & UMFPACK 1T & 105 & 0.70x & 9.43x & 13.93x & 7.03x & 2.91x (95/105) \\
+ & KLU 1T & 81 & 0.36x & 8.21x & 12.38x & 2.22x & 2.19x (52/81) \\
+ & faer 0.24.4 8T & 97 & 1.10x & 17.01x & 20.69x & 2.24x & 4.67x (87/97) \\
+ & SciPy/SuperLU 1T & 96 & - & 21.21x & - & 2.71x & 4.16x (85/96) \\
+ & cuDSS (RTX 3070) & 102 & 5.76x & 1.68x & 1.89x & 2.53x & 4.73x (100/102) \\
 \midrule
-Large/Hard (n=54) & native-lu 8T (FP32-IR, opt-in) & 52 & 1.00x & 1.48x & 0.84x & 1.80x & 1.14x (38/52) \\
- & native-lu 1T (FP64) & 53 & 1.65x & 2.60x & 2.68x & 1.86x & 1.88x (53/53) \\
- & MKL PARDISO 8T (AVX2 on AMD) & 47 & 1.54x & 2.19x & 2.15x & 3.02x & 1.81x (42/47) \\
- & UMFPACK 1T & 45 & 1.05x & 12.33x & 16.44x & 8.72x & 4.72x (44/45) \\
- & KLU 1T & 27 & 0.43x & 13.72x & 19.60x & 2.89x & 3.05x (21/27) \\
- & faer 0.24.4 8T & 37 & 1.28x & 25.42x & 28.21x & 3.37x & 7.02x (36/37) \\
- & SciPy/SuperLU 1T & 36 & - & 34.77x & - & 3.23x & 7.53x (35/36) \\
- & cuDSS (RTX 3070) & 47 & 4.56x & 1.18x & 1.34x & 1.21x & 3.43x (45/47) \\
+Large/Hard (n=51) & native-lu 8T (FP32-IR, opt-in) & 50 & 0.99x & 1.79x & 0.88x & 1.18x & 1.18x (39/50) \\
+ & native-lu 1T (FP64) & 50 & 1.63x & 2.81x & 2.82x & 1.72x & 1.93x (48/50) \\
+ & MKL PARDISO 8T (AVX2 on AMD) & 43 & 1.01x & 1.19x & 1.38x & 1.90x & 1.13x (27/43) \\
+ & UMFPACK 1T & 42 & 1.11x & 13.92x & 18.22x & 8.57x & 5.13x (41/42) \\
+ & KLU 1T & 25 & 0.45x & 13.60x & 18.90x & 2.77x & 3.09x (19/25) \\
+ & faer 0.24.4 8T & 34 & 1.28x & 27.81x & 30.61x & 3.35x & 7.35x (33/34) \\
+ & SciPy/SuperLU 1T & 33 & - & 39.74x & - & 3.34x & 8.23x (32/33) \\
+ & cuDSS (RTX 3070) & 43 & 4.81x & 1.30x & 1.44x & 1.20x & 3.78x (41/43) \\
 \bottomrule
 \end{tabular}%
 }
@@ -69,11 +69,11 @@ Large/Hard (n=54) & native-lu 8T (FP32-IR, opt-in) & 52 & 1.00x & 1.48x & 0.84x 
 \toprule
 Domain & Mats & \code{native-lu} FP64 (ms) & FP32-IR (ms) & vs MKL Ana & vs MKL Fac & vs MKL Ref & vs MKL Slv & vs MKL Tot (Wins) \\
 \midrule
-CFD & 26 & 43.58 & 47.83 & 1.28x & 1.32x & 1.87x & 2.13x & 1.35x (18/22) \\
-Circuits (SPICE) & 30 & 43.59 & 40.47 & 1.92x & 1.69x & 2.07x & 3.01x & 1.97x (24/29) \\
-Semiconductor TCAD & 17 & 145.2 & 170.5 & 1.37x & 1.76x & 1.47x & 3.66x & 1.66x (15/16) \\
-Chemical Process & 22 & 33.47 & 34.30 & 1.99x & 2.39x & 2.41x & 3.94x & 2.35x (15/17) \\
-Power / EM / Struct & 21 & 62.13 & 73.19 & 2.14x & 2.88x & 3.25x & 3.09x & 2.48x (15/18) \\
+CFD & 26 & 43.56 & 47.83 & 1.18x & 1.19x & 1.47x & 1.87x & 1.23x (17/22) \\
+Circuits (SPICE) & 30 & 39.93 & 45.20 & 1.44x & 0.90x & 1.37x & 1.86x & 1.36x (21/29) \\
+Semiconductor TCAD & 17 & 139.1 & 166.0 & 0.89x & 1.11x & 1.14x & 1.86x & 1.05x (10/16) \\
+Chemical Process & 22 & 33.63 & 36.76 & 1.57x & 1.07x & 1.24x & 2.00x & 1.53x (12/17) \\
+Power / EM / Struct & 21 & 55.92 & 63.45 & 1.18x & 1.45x & 1.82x & 2.10x & 1.29x (9/18) \\
 \bottomrule
 \end{tabular}%
 }
@@ -81,7 +81,7 @@ Power / EM / Struct & 21 & 62.13 & 73.19 & 2.14x & 2.88x & 3.25x & 3.09x & 2.48x
 
 \begin{table}[htbp]
 \centering
-\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T (\code{iparm[23]=0}) on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 525.2 to 544.6~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, with AVX-512 DGEMM dispatch verified via \code{MKL\_VERBOSE=1} at 644.5 to 669.4~GF/s median / 726.8~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}
+\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T (\code{iparm[23]=0}) on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 525.2 to 544.6~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, where \code{MKL\_VERBOSE} confirms unthrottled Intel AVX-512 FP64 dispatch at 644.5 to 669.4~GF/s median / 726.8~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}
 \label{tab:intel_xeon_compare}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
@@ -90,15 +90,15 @@ Power / EM / Struct & 21 & 62.13 & 73.19 & 2.14x & 2.88x & 3.25x & 3.09x & 2.48x
 \toprule
 Platform & Subset & \code{native-lu} GOLD & MKL PASS & Pairs & Analyze & Factor & Refactor & Solve & Total \\
 \midrule
-AMD Ryzen 7 9800X3D & Core 116 (sealed) & 113/116 & 104/116 & 102 & 1.71x & 1.88x & 2.13x & 3.03x & 1.90x \\
-(MKL AVX2 on AMD) & Core Large/Hard (n=54) & 53/54 & 47/54 & 47 & 1.54x & 2.19x & 2.15x & 3.02x & 1.81x \\
-AMD Ryzen 7 9800X3D & Held-Out 48 (3v3, 60 s) & 46/48 & 44/48 & 42 & 1.57x & 1.28x & 1.43x & 2.39x & 1.58x \\
-(MKL AVX2 on AMD) & Held-Out Large/Hard (n=23) & 23/23 & 21/23 & 21 & 1.22x & 1.55x & 1.73x & 2.17x & 1.36x \\
+AMD Ryzen 7 9800X3D & Core 116 (sealed) & 113/116 & 104/116 & 102 & 1.25x & 1.11x & 1.40x & 1.93x & 1.29x \\
+(MKL AVX2 on AMD) & Core Large/Hard (n=51) & 50/51 & 43/51 & 43 & 1.01x & 1.19x & 1.38x & 1.90x & 1.13x \\
+AMD Ryzen 7 9800X3D & Held-Out 48 (3v3, 60 s) & 46/48 & 44/48 & 42 & 1.58x & 1.15x & 1.26x & 1.94x & 1.56x \\
+(MKL AVX2 on AMD) & Held-Out Large/Hard (n=22) & 22/22 & 20/22 & 20 & 1.40x & 1.71x & 1.73x & 1.90x & 1.56x \\
 \midrule
-Intel Xeon 8581C & Core 116 (3v3, 60 s) & 113/116 & 104/116 & 102 & 1.31x & 1.14x & 1.16x & 1.28x & 1.26x \\
-(MKL AVX-512) & Core Large/Hard (n=51) & 50/51 & 44/51 & 44 & 0.98x & 1.08x & 1.08x & 1.26x & 0.99x \\
-Intel Xeon 8581C & Held-Out 48 (3v3, 60 s) & 46/48 & 45/48 & 43 & 1.42x & 1.03x & 1.03x & 1.19x & 1.32x \\
-(MKL AVX-512) & Held-Out Large/Hard (n=21) & 21/21 & 19/21 & 19 & 1.06x & 1.20x & 1.20x & 1.24x & 1.07x \\
+Intel Xeon 8581C & Core 116 (3v3, 60 s) & 113/116 & 104/116 & 102 & 1.23x & 1.05x & 1.11x & 1.24x & 1.20x \\
+(MKL AVX-512) & Core Large/Hard (n=51) & 50/51 & 44/51 & 44 & 0.96x & 1.14x & 1.11x & 1.31x & 1.02x \\
+Intel Xeon 8581C & Held-Out 48 (3v3, 60 s) & 46/48 & 45/48 & 43 & 1.33x & 0.97x & 0.98x & 1.16x & 1.27x \\
+(MKL AVX-512) & Held-Out Large/Hard (n=21) & 21/21 & 19/21 & 19 & 1.04x & 1.32x & 1.31x & 1.28x & 1.11x \\
 \bottomrule
 \end{tabular}%
 }
