@@ -267,6 +267,7 @@ pub struct LuStats {
     pub flops_factor: f64,
     pub backward_err: f64,
     pub ir_iters: usize,
+    pub gmres_inner_iters: usize,
     pub ordering_used: OrderingStrategy,
     pub precision_used: ActualPrecision,
 }

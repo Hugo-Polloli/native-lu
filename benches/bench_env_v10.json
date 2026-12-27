@@ -1,10 +1,12 @@
 {
   "owner": "lab-native-lu",
-  "timestamp": "2026-12-27T17:32:26",
+  "timestamp": "2026-12-27T19:06:21",
   "command": [
     "uv",
     "run",
     "--no-project",
+    "--with",
+    "mkl",
     "--with",
     "numpy",
     "--with",
@@ -15,10 +17,11 @@
     "benches/manifest_unsym_100.json",
     "--tier",
     "all",
-    "--only-native",
     "--include-fp32",
     "--native-threads",
     "1,8",
+    "--baselines",
+    "mkl_pardiso_8t",
     "--repeats",
     "3",
     "--large-repeats",
@@ -27,36 +30,61 @@
     "1",
     "--native-refactor-iters",
     "3",
+    "--baseline-refactor-iters",
+    "3",
     "--large-refactor-iters",
     "3",
     "--timeout",
     "60",
     "--merge-csv",
-    "benches/results_116_v10.csv (sealed baseline rows from 71250a9)",
+    "benches/results_116_v10_cpu_baselines.csv",
+    "--merge-csv",
+    "benches/results_116_v10_cudss.csv",
     "--run-tag",
-    "v10_post_crush",
+    "v10_sealed_same_session",
     "--csv-out",
     "benches/results_116_v10.csv",
     "--report-out",
     "benches/report_116_v10.md"
   ],
   "exit_code": 0,
-  "wall_s": 578.4853,
+  "wall_s": 799.6712,
   "quiet_verified": true,
   "pinned_physical_8c": true,
   "high_priority": false,
   "env_before": {
-    "rustc_count": 0,
+    "ram_free_gb": 34.2,
+    "cpu_pct": 6.3,
     "ram_total_gb": 63.4,
-    "cpu_pct": 7.0,
-    "ram_free_gb": 36.0,
+    "rustc_count": 0,
     "cargo_count": 0
   },
   "env_after": {
-    "ram_total_gb": 63.4,
+    "cpu_pct": 8.0,
     "cargo_count": 0,
-    "rustc_count": 0,
-    "ram_free_gb": 36.0,
-    "cpu_pct": 3.2
+    "ram_total_gb": 63.4,
+    "ram_free_gb": 34.8,
+    "rustc_count": 0
+  },
+  "same_session_solvers": [
+    "native_lu_1t",
+    "native_lu_8t",
+    "native_lu_8t_fp32",
+    "mkl_pardiso_8t"
+  ],
+  "baseline_merge_provenance": {
+    "merged_files": [
+      "benches/results_116_v10_cpu_baselines.csv",
+      "benches/results_116_v10_cudss.csv"
+    ],
+    "merged_solvers": [
+      "klu",
+      "umfpack",
+      "faer_8t",
+      "scipy_superlu",
+      "cudss"
+    ],
+    "merged_run_tag": "v1.0.0_sealed",
+    "source_commit_base": "14f37c3"
   }
 }

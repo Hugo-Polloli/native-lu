@@ -3491,6 +3491,11 @@ pub struct GmresIrOptions {
     pub use_equilibrated_gmres: bool,
     /// Enable automatic GMRES-IR fallback when classical IR stalls (default: `true`).
     pub use_gmres_fallback: bool,
+    /// Optional stagnation exit factor for full `gmres_restart`-iteration cycles (`0.0` = disabled).
+    /// When `> 1.0` (used by FP32-IR), if a full `gmres_restart` cycle still leaves `berr > ir_tol`
+    /// with less than this factor of improvement (e.g. `10.0`), bail immediately so the caller can
+    /// upgrade to FP64 instead of burning remaining outer cycles.
+    pub min_full_cycle_improvement: f64,
 }
 
 impl Default for GmresIrOptions {
@@ -3506,6 +3511,7 @@ impl Default for GmresIrOptions {
             use_dd_residual: true,
             use_equilibrated_gmres: true,
             use_gmres_fallback: true,
+            min_full_cycle_improvement: 0.0,
         }
     }
 }
@@ -4034,6 +4040,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     let mut stale_cycles = 0usize;
 
     for _ in 0..opts.max_gmres_outer_steps {
+        let prev_cycle_berr = best_berr_work;
         let inner_rel_tol = if best_berr_work > opts.target_berr {
             (opts.target_berr / cur_berr.max(1e-300) * 0.2).clamp(1e-12, 0.05)
         } else {
@@ -4121,6 +4128,14 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
         if berr_improved_best {
             x_best[..n].copy_from_slice(&x_trial[..n]);
             best_berr_work = trial_berr;
+        }
+
+        if opts.min_full_cycle_improvement > 1.0
+            && inner_iters >= gmres_m
+            && best_berr_work > opts.ir_tol
+            && !(best_berr_work * opts.min_full_cycle_improvement <= prev_cycle_berr)
+        {
+            break;
         }
 
         if berr_improved_best || eq_improved {
@@ -4297,11 +4312,27 @@ pub fn solve_with_ir_par_ws<F: LinearFactor + ?Sized>(
     cached_a_inf: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64), LuError> {
-    let gmres_opts = GmresIrOptions::from_lu_options(opts);
     let (steps, berr, _) =
+        solve_with_ir_par_ws_report(a, factors, b, x, opts, pool, cached_a_inf, ws)?;
+    Ok((steps, berr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_with_ir_par_ws_report<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &LuOptions,
+    pool: Option<&DagPool>,
+    cached_a_inf: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(usize, f64, GmresIrReport), LuError> {
+    let gmres_opts = GmresIrOptions::from_lu_options(opts);
+    let (steps, berr, report) =
         solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, false, true, pool, cached_a_inf, ws)?;
     check_ir_converged(berr, opts)?;
-    Ok((steps, berr))
+    Ok((steps, berr, report))
 }
 
 /// Parallel-aware transpose IR + GMRES-IR solver with optional cached `||A^T||_inf`.
@@ -4316,11 +4347,27 @@ pub fn solve_transpose_with_ir_par_ws<F: LinearFactor + ?Sized>(
     cached_a_one: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64), LuError> {
-    let gmres_opts = GmresIrOptions::from_lu_options(opts);
     let (steps, berr, _) =
+        solve_transpose_with_ir_par_ws_report(a, factors, b, x, opts, pool, cached_a_one, ws)?;
+    Ok((steps, berr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_transpose_with_ir_par_ws_report<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &LuOptions,
+    pool: Option<&DagPool>,
+    cached_a_one: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(usize, f64, GmresIrReport), LuError> {
+    let gmres_opts = GmresIrOptions::from_lu_options(opts);
+    let (steps, berr, report) =
         solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, true, true, pool, cached_a_one, ws)?;
     check_ir_converged(berr, opts)?;
-    Ok((steps, berr))
+    Ok((steps, berr, report))
 }
 
 /// Solve `A x = b` with iterative refinement (and automatic GMRES-IR fallback when

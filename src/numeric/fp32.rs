@@ -47,9 +47,6 @@ use crate::symbolic::etree::NO_PARENT;
 use crate::symbolic::supernode::SymbolicLu;
 use crate::types::{ActualPrecision, LuError, LuOptions, LuStats, MatchingResult, PrecisionMode};
 
-/// Minimum pivot threshold enforced during FP32 factorization (`|L_ij| <= 10`).
-pub const DEFAULT_FP32_PIVOT_TOL: f64 = 0.1;
-
 /// Default backward-error target required for accepting an FP32 mixed-precision solve.
 pub const FP32_IR_TARGET_TOL: f64 = 1e-12;
 
@@ -619,20 +616,20 @@ impl Fp32ScatterMap {
 /// Complete opt-in FP32 multifrontal LU factorization with FP64 row/column equilibration scaling.
 #[derive(Clone, Debug)]
 pub struct Fp32LuFactors {
-    pub n: usize,
-    pub fronts: Vec<FrontLuDataF32>,
-    pub perm_r: Vec<usize>,
-    pub perm_c: Vec<usize>,
-    pub row_scale: Vec<f64>,
-    pub col_scale: Vec<f64>,
-    pub max_front_m: usize,
-    pub max_front_n: usize,
-    pub scatter_map: Fp32ScatterMap,
+    pub(crate) n: usize,
+    pub(crate) fronts: Vec<FrontLuDataF32>,
+    pub(crate) perm_r: Vec<usize>,
+    pub(crate) perm_c: Vec<usize>,
+    pub(crate) row_scale: Vec<f64>,
+    pub(crate) col_scale: Vec<f64>,
+    pub(crate) max_front_m: usize,
+    pub(crate) max_front_n: usize,
+    pub(crate) scatter_map: Fp32ScatterMap,
     pub stats: LuStats,
     pub min_abs_pivot: f64,
     pub max_abs_pivot: f64,
     /// Optional precomputed two-level parallel solve schedule (built when `nnz_lu >= 300_000`).
-    pub solve_sched: Option<Arc<SolveSchedule>>,
+    pub(crate) solve_sched: Option<Arc<SolveSchedule>>,
 }
 
 impl Fp32LuFactors {
@@ -897,7 +894,7 @@ pub fn factor_multifrontal_fp32_with_ws(
         solve_sched: None,
     };
 
-    run_fp32_multifrontal_dag(&a.values, sym, &mut factors, opts, pool, ws)?;
+    run_fp32_multifrontal_dag(&a.values, Some(a), sym, &mut factors, opts, pool, ws)?;
     factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok(factors)
 }
@@ -923,14 +920,14 @@ pub fn refactor_multifrontal_fp32(
             factors.stats.nnz_a
         )));
     }
-    run_fp32_multifrontal_dag(a_values, sym, factors, opts, pool, ws)?;
+    run_fp32_multifrontal_dag(a_values, None, sym, factors, opts, pool, ws)?;
     factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok(())
 }
 
 /// Dynamic delayed-pivot anti-bloat & memory-pressure pivot threshold for FP32 fronts,
 /// porting FP64's adaptive relaxation: keeps stable `1e-2`..`1e-3` when delays are absent
-/// (preventing `f32` element-growth overflow on `barrier2-2`) and relaxes down to `1e-5`
+/// (preventing `f32` element-growth overflow on ill-conditioned fronts) and relaxes down to `1e-5`
 /// once child delays accumulate (`>= 64`) or front memory pressure rises.
 #[inline]
 fn effective_pivot_tol_f32(
@@ -961,6 +958,7 @@ fn effective_pivot_tol_f32(
 
 fn run_fp32_multifrontal_dag(
     a_values: &[f64],
+    a_mat: Option<&CscMatrix>,
     sym: &SymbolicLu,
     factors: &mut Fp32LuFactors,
     opts: &LuOptions,
@@ -1635,22 +1633,108 @@ fn run_fp32_multifrontal_dag(
         );
     }
 
-    // On small/medium matrices (`n <= 4096`) under strict singularity detection
-    // (`small_pivot_tol == 0.0`), FP32 cancellation noise (`O(f32::EPSILON)`) on exact
-    // rank-deficient matrices triggers an immediate upgrade to strict FP64 to confirm exact
-    // singularity. On large matrices (`n > 4096`, e.g. TCAD `para-4/5`, `barrier2-1/2`,
-    // `matrix-new_3`), never discard completed finite FP32 factors on a global pivot-ratio
-    // heuristic: accept or fall back based on measured FP64 GMRES-IR convergence instead.
+    // Under strict singularity detection (`small_pivot_tol == 0.0`), FP32 cancellation noise
+    // (`O(f32::EPSILON)`) on exact rank-deficient matrices can leave a tiny nonzero `f32` pivot.
+    // For `n <= 4096`, immediately escalate to strict FP64 confirmation. For `n > 4096`, run a
+    // single cheap FP32 probe solve: reject back to strict FP64 whenever the probe residual does
+    // not drop cleanly or the solution norm ratio `||A|| * ||x|| / ||b||` is implausible, while
+    // keeping well-conditioned large FP32 factorizations intact.
     let f32_sing_floor =
         ((factors.n as f64).sqrt() * 8.0 * (f32::EPSILON as f64)).clamp(1.0e-5, 1.0e-4);
     if opts.small_pivot_tol == 0.0
-        && factors.n <= 4096
         && max_abs_pivot > 0.0
         && min_abs_pivot <= f32_sing_floor * max_abs_pivot.max(1.0)
     {
-        return Err(LuError::NumericalBreakdown(format!(
-            "FP32 pivot at f32 cancellation noise floor (min={min_abs_pivot:e}, max={max_abs_pivot:e}, floor={f32_sing_floor:e}); exact FP64 check required"
-        )));
+        if factors.n <= 4096 {
+            return Err(LuError::NumericalBreakdown(format!(
+                "FP32 pivot at f32 cancellation noise floor (min={min_abs_pivot:e}, max={max_abs_pivot:e}, floor={f32_sing_floor:e}); exact FP64 check required"
+            )));
+        }
+
+        let n = factors.n;
+        let b_probe: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.5 * ((i as f64) * 0.7 + 1.0).sin())
+            .collect();
+        let mut x_probe = vec![0.0_f64; n];
+        let mut probe_ws = SolveWorkspace::new();
+        if let Some(a) = a_mat {
+            solve_fp32_once_par_ws(factors, &b_probe, &mut x_probe, true, pool, &mut probe_ws)
+                .map_err(|_| {
+                    LuError::NumericalBreakdown(format!(
+                        "FP32 singularity probe solve failed (min={min_abs_pivot:e}, max={max_abs_pivot:e}); exact FP64 check required"
+                    ))
+                })?;
+            let mut x_inf = 0.0_f64;
+            for &v in &x_probe {
+                if !v.is_finite() {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "FP32 singularity probe produced non-finite solution (min={min_abs_pivot:e}, max={max_abs_pivot:e}); exact FP64 check required"
+                    )));
+                }
+                let av = v.abs();
+                if av > x_inf {
+                    x_inf = av;
+                }
+            }
+            let mut ax = vec![0.0_f64; n];
+            a.spmv(&x_probe, &mut ax);
+            let mut res_inf = 0.0_f64;
+            let mut b_inf = 0.0_f64;
+            for i in 0..n {
+                let r = (ax[i] - b_probe[i]).abs();
+                if !r.is_finite() {
+                    res_inf = f64::INFINITY;
+                    break;
+                }
+                if r > res_inf {
+                    res_inf = r;
+                }
+                let bv = b_probe[i].abs();
+                if bv > b_inf {
+                    b_inf = bv;
+                }
+            }
+            let a_inf = a.inf_norm();
+            let rel_res = if b_inf > 0.0 { res_inf / b_inf } else { res_inf };
+            let sol_ratio = if b_inf > 0.0 {
+                (a_inf * x_inf) / b_inf
+            } else {
+                f64::INFINITY
+            };
+            if !rel_res.is_finite()
+                || !sol_ratio.is_finite()
+                || rel_res > 1.0e-2
+                || sol_ratio > 1.0e13
+            {
+                return Err(LuError::NumericalBreakdown(format!(
+                    "FP32 singularity probe failed (min={min_abs_pivot:e}, max={max_abs_pivot:e}, rel_res={rel_res:e}, sol_ratio={sol_ratio:e}); exact FP64 check required"
+                )));
+            }
+        } else {
+            solve_fp32_once_par_ws(factors, &b_probe, &mut x_probe, false, pool, &mut probe_ws)
+                .map_err(|_| {
+                    LuError::NumericalBreakdown(format!(
+                        "FP32 refactor singularity probe failed (min={min_abs_pivot:e}, max={max_abs_pivot:e}); exact FP64 check required"
+                    ))
+                })?;
+            let mut z_inf = 0.0_f64;
+            for &v in &probe_ws.z_f32[..n] {
+                let fv = v as f64;
+                if !fv.is_finite() {
+                    z_inf = f64::INFINITY;
+                    break;
+                }
+                let av = fv.abs();
+                if av > z_inf {
+                    z_inf = av;
+                }
+            }
+            if !z_inf.is_finite() || z_inf > 1.0e6 {
+                return Err(LuError::NumericalBreakdown(format!(
+                    "FP32 refactor singularity probe blew up (min={min_abs_pivot:e}, max={max_abs_pivot:e}, z_inf={z_inf:e}); exact FP64 check required"
+                )));
+            }
+        }
     }
 
     Ok(())
@@ -3149,6 +3233,7 @@ pub fn solve_fp32_with_gmres_ir_par(
         use_dd_residual: true,
         use_equilibrated_gmres: true,
         use_gmres_fallback: true,
+        min_full_cycle_improvement: 10.0,
     };
 
     let (iters, berr, report) = solve_with_gmres_ir_par_ws(
@@ -3207,6 +3292,7 @@ pub fn solve_fp32_transpose_with_gmres_ir_par(
         use_dd_residual: true,
         use_equilibrated_gmres: true,
         use_gmres_fallback: true,
+        min_full_cycle_improvement: 10.0,
     };
 
     let (iters, berr, report) = solve_with_gmres_ir_par_ws(
@@ -3437,5 +3523,89 @@ mod tests {
                 Err(LuError::InvalidMatrix(_))
             ));
         }
+    }
+
+    #[test]
+    fn test_fp32_singular_regression_4096_4097_and_grid() {
+        use crate::LuSolver;
+
+        // Proportional-row singular matrix at both n = 4096 and n = 4097 (crossing the 4096 boundary)
+        for n in [4096usize, 4097usize] {
+            let mut trip = TripletMatrix::with_capacity(n, n, 3 * n);
+            for i in 0..n {
+                if i == 1 {
+                    // Exact rank deficiency: row 1 = 3.7 * row 0 (non-power-of-two factor)
+                    trip.push(1, 0, 3.7 * 4.0);
+                    trip.push(1, 1, 3.7 * (-1.0));
+                } else {
+                    trip.push(i, i, 4.0);
+                    if i + 1 < n {
+                        trip.push(i, i + 1, -1.0);
+                    }
+                    if i > 0 {
+                        trip.push(i, i - 1, -1.0);
+                    }
+                }
+            }
+            let a = trip.to_csc().unwrap();
+            let opts = LuOptions {
+                precision: PrecisionMode::Fp32Ir,
+                small_pivot_tol: 0.0,
+                num_threads: 2,
+                ..LuOptions::default()
+            };
+            let mut solver = LuSolver::new(opts);
+            solver.analyze(&a).unwrap();
+            let res = solver.factor(&a);
+            assert!(
+                matches!(res, Err(LuError::Singular(_))),
+                "expected LuError::Singular for proportional-row singular matrix n={n}, got {res:?}"
+            );
+        }
+
+        // 65x65 (n = 4225 > 4096) 2D grid with proportional row (rank-deficient) -> must return Singular
+        let nx = 65usize;
+        let ny = 65usize;
+        let n = nx * ny;
+        let mut trip = TripletMatrix::with_capacity(n, n, 5 * n);
+        for y in 0..ny {
+            for x in 0..nx {
+                let id = y * nx + x;
+                if id == 1 {
+                    // Exact rank deficiency: row 1 = 3.7 * row 0
+                    trip.push(1, 0, 3.7 * 4.0);
+                    trip.push(1, 1, 3.7 * (-1.0));
+                    trip.push(1, nx, 3.7 * (-1.0));
+                } else {
+                    trip.push(id, id, 4.0);
+                    if x > 0 {
+                        trip.push(id, id - 1, -1.0);
+                    }
+                    if x + 1 < nx {
+                        trip.push(id, id + 1, -1.0);
+                    }
+                    if y > 0 {
+                        trip.push(id, id - nx, -1.0);
+                    }
+                    if y + 1 < ny {
+                        trip.push(id, id + nx, -1.0);
+                    }
+                }
+            }
+        }
+        let a_grid = trip.to_csc().unwrap();
+        let opts = LuOptions {
+            precision: PrecisionMode::Fp32Ir,
+            small_pivot_tol: 0.0,
+            num_threads: 2,
+            ..LuOptions::default()
+        };
+        let mut solver = LuSolver::new(opts);
+        solver.analyze(&a_grid).unwrap();
+        let res = solver.factor(&a_grid);
+        assert!(
+            matches!(res, Err(LuError::Singular(_))),
+            "expected LuError::Singular for 65x65 rank-deficient grid n={n}, got {res:?}"
+        );
     }
 }

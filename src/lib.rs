@@ -29,8 +29,8 @@ use crate::numeric::multifrontal::{
     hybrid_refactor_values,
 };
 use crate::numeric::solve::{
-    ScaledGpFactors, SolveWorkspace, solve_multi_rhs_with_ir_ws, solve_transpose_with_ir_par_ws,
-    solve_with_ir_par_ws,
+    ScaledGpFactors, SolveWorkspace, solve_multi_rhs_with_ir_ws,
+    solve_transpose_with_ir_par_ws_report, solve_with_ir_par_ws_report,
 };
 use crate::parallel::DagPool;
 
@@ -338,7 +338,7 @@ impl LuSolver {
                 };
                 return Ok(());
             }
-            SolverFactors::Fp32 { factors, workspace } => {
+            SolverFactors::Fp32 { factors, workspace } if !self.fp32_failed => {
                 if let HybridPlan::Multifrontal {
                     symbolic,
                     ordering_used,
@@ -374,6 +374,10 @@ impl LuSolver {
                         }
                     }
                 }
+            }
+            SolverFactors::Fp32 { .. } => {
+                // Sticky upgrade: `fp32_failed` was marked by a previous slow or failed FP32 solve;
+                // fall through to FP64 factorization below.
             }
         }
 
@@ -444,18 +448,20 @@ impl LuSolver {
 
         let t0 = Instant::now();
         let mut fallback_needed = false;
+        let mut sticky_fp32_upgrade = false;
         if self.options.ir_max_iters > 0 && self.cached_a_inf.is_none() {
             let mat = self.matrix.as_ref().expect("matrix present");
             self.cached_a_inf = Some(mat.inf_norm());
         }
         let cached_a_inf = self.cached_a_inf;
+        let fp32_already_failed = self.fp32_failed;
         let result = {
             let mat = self.matrix.as_ref().expect("matrix present");
             let factors = self.factors.as_ref().expect("factors present");
             let pool = self.pool.as_ref();
             match factors {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_with_ir_par_ws(
+                    solve_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -465,9 +471,10 @@ impl LuSolver {
                         cached_a_inf,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_with_ir_par_ws(
+                    solve_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -477,6 +484,7 @@ impl LuSolver {
                         cached_a_inf,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -489,7 +497,7 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_with_ir_par_ws(
+                    solve_with_ir_par_ws_report(
                         mat,
                         &scaled,
                         rhs,
@@ -499,39 +507,50 @@ impl LuSolver {
                         cached_a_inf,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp32 { factors, .. } => {
-                    match solve_fp32_with_gmres_ir_par(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    ) {
-                        Ok((iters, berr, _)) => Ok((iters, berr)),
-                        Err(LuError::NumericalBreakdown(msg)) => {
-                            if crate::symbolic::profile_enabled() {
-                                eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                    if fp32_already_failed {
+                        fallback_needed = true;
+                        Ok((0, f64::INFINITY, 0))
+                    } else {
+                        match solve_fp32_with_gmres_ir_par(
+                            mat,
+                            factors,
+                            rhs,
+                            x,
+                            &self.options,
+                            pool,
+                            cached_a_inf,
+                            &mut self.solve_ws,
+                        ) {
+                            Ok((iters, berr, rep)) => {
+                                if rep.gmres_total_inner_iters >= 40 {
+                                    sticky_fp32_upgrade = true;
+                                }
+                                Ok((iters, berr, rep.gmres_total_inner_iters))
                             }
-                            fallback_needed = true;
-                            Ok((0, f64::INFINITY))
+                            Err(LuError::NumericalBreakdown(msg)) => {
+                                if crate::symbolic::profile_enabled() {
+                                    eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                                }
+                                fallback_needed = true;
+                                Ok((0, f64::INFINITY, 0))
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 }
             }
         };
 
-        let (ir_iters, berr) = if fallback_needed {
+        let (ir_iters, berr, gmres_inner_iters) = if fallback_needed {
             self.fallback_fp32_to_fp64()?;
             let mat = self.matrix.as_ref().expect("matrix present");
             let pool = self.pool.as_ref();
             match self.factors.as_ref().expect("fp64 factors") {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_with_ir_par_ws(
+                    let (it, be, rep) = solve_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -540,10 +559,11 @@ impl LuSolver {
                         pool,
                         cached_a_inf,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_with_ir_par_ws(
+                    let (it, be, rep) = solve_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -552,7 +572,8 @@ impl LuSolver {
                         pool,
                         cached_a_inf,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -565,7 +586,7 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_with_ir_par_ws(
+                    let (it, be, rep) = solve_with_ir_par_ws_report(
                         mat,
                         &scaled,
                         rhs,
@@ -574,16 +595,21 @@ impl LuSolver {
                         pool,
                         cached_a_inf,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp32 { .. } => unreachable!(),
             }
         } else {
+            if sticky_fp32_upgrade {
+                self.fp32_failed = true;
+            }
             result?
         };
 
         self.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.stats.ir_iters = ir_iters;
+        self.stats.gmres_inner_iters = gmres_inner_iters;
         self.stats.backward_err = berr;
         Ok(())
     }
@@ -623,18 +649,20 @@ impl LuSolver {
 
         let t0 = Instant::now();
         let mut fallback_needed = false;
+        let mut sticky_fp32_upgrade = false;
         if self.options.ir_max_iters > 0 && self.cached_a_one.is_none() {
             let mat = self.matrix.as_ref().expect("matrix present");
             self.cached_a_one = Some(mat.one_norm());
         }
         let cached_a_one = self.cached_a_one;
+        let fp32_already_failed = self.fp32_failed;
         let result = {
             let mat = self.matrix.as_ref().expect("matrix present");
             let factors = self.factors.as_ref().expect("factors present");
             let pool = self.pool.as_ref();
             match factors {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws(
+                    solve_transpose_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -644,9 +672,10 @@ impl LuSolver {
                         cached_a_one,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws(
+                    solve_transpose_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -656,6 +685,7 @@ impl LuSolver {
                         cached_a_one,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -668,7 +698,7 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_transpose_with_ir_par_ws(
+                    solve_transpose_with_ir_par_ws_report(
                         mat,
                         &scaled,
                         rhs,
@@ -678,39 +708,50 @@ impl LuSolver {
                         cached_a_one,
                         &mut self.solve_ws,
                     )
+                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
                 }
                 SolverFactors::Fp32 { factors, .. } => {
-                    match solve_fp32_transpose_with_gmres_ir_par(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    ) {
-                        Ok((iters, berr, _)) => Ok((iters, berr)),
-                        Err(LuError::NumericalBreakdown(msg)) => {
-                            if crate::symbolic::profile_enabled() {
-                                eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                    if fp32_already_failed {
+                        fallback_needed = true;
+                        Ok((0, f64::INFINITY, 0))
+                    } else {
+                        match solve_fp32_transpose_with_gmres_ir_par(
+                            mat,
+                            factors,
+                            rhs,
+                            x,
+                            &self.options,
+                            pool,
+                            cached_a_one,
+                            &mut self.solve_ws,
+                        ) {
+                            Ok((iters, berr, rep)) => {
+                                if rep.gmres_total_inner_iters >= 40 {
+                                    sticky_fp32_upgrade = true;
+                                }
+                                Ok((iters, berr, rep.gmres_total_inner_iters))
                             }
-                            fallback_needed = true;
-                            Ok((0, f64::INFINITY))
+                            Err(LuError::NumericalBreakdown(msg)) => {
+                                if crate::symbolic::profile_enabled() {
+                                    eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
+                                }
+                                fallback_needed = true;
+                                Ok((0, f64::INFINITY, 0))
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 }
             }
         };
 
-        let (ir_iters, berr) = if fallback_needed {
+        let (ir_iters, berr, gmres_inner_iters) = if fallback_needed {
             self.fallback_fp32_to_fp64()?;
             let mat = self.matrix.as_ref().expect("matrix present");
             let pool = self.pool.as_ref();
             match self.factors.as_ref().expect("fp64 factors") {
                 SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws(
+                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -719,10 +760,11 @@ impl LuSolver {
                         pool,
                         cached_a_one,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws(
+                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
                         mat,
                         factors,
                         rhs,
@@ -731,7 +773,8 @@ impl LuSolver {
                         pool,
                         cached_a_one,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp64(HybridFactors::SparseGp {
                     factors,
@@ -744,7 +787,7 @@ impl LuSolver {
                         row_scale,
                         col_scale,
                     };
-                    solve_transpose_with_ir_par_ws(
+                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
                         mat,
                         &scaled,
                         rhs,
@@ -753,16 +796,21 @@ impl LuSolver {
                         pool,
                         cached_a_one,
                         &mut self.solve_ws,
-                    )?
+                    )?;
+                    (it, be, rep.gmres_total_inner_iters)
                 }
                 SolverFactors::Fp32 { .. } => unreachable!(),
             }
         } else {
+            if sticky_fp32_upgrade {
+                self.fp32_failed = true;
+            }
             result?
         };
 
         self.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.stats.ir_iters = ir_iters;
+        self.stats.gmres_inner_iters = gmres_inner_iters;
         self.stats.backward_err = berr;
         Ok(())
     }

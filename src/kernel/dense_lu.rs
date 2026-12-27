@@ -7,8 +7,6 @@
 //! - Panel LU:
 //!   - [`factor_panel_stop_on_delay`] / [`factor_panel_stop_on_delay_f32`]
 //!   - [`factor_front_panel_threshold`] / [`factor_front_panel_threshold_f32`]
-//!   - [`factor_front_panel_threshold_par_with`] / [`factor_front_panel_threshold_f32_par_with`]
-//!   - [`apply_row_swaps`] / [`apply_row_swaps_f32`]
 //! - Blocked TRSM:
 //!   - [`dtrsm_left_lower_unit`], [`dtrsm_right_upper`], [`dtrsm_left_upper`],
 //!     [`dtrsm_left_lower_unit_t`], [`dtrsm_left_upper_t`]
@@ -2571,20 +2569,8 @@ pub fn dtrsm_left_upper_t(
 }
 
 // ============================================================================
-// Public FP64 Row Swaps & Panel LU with Threshold Pivoting + Delayed Pivots
+// FP64 Row Swaps & Panel LU with Threshold Pivoting + Delayed Pivots
 // ============================================================================
-
-/// Applies row swaps `pivs[i]` (`i` <-> `pivs[i]` for `i = 0..pivs.len()`) across all
-/// `n_cols` columns of a column-major matrix `mat` with leading dimension `ld`.
-pub fn apply_row_swaps(mat: &mut [f64], ld: usize, n_cols: usize, pivs: &[usize]) {
-    if n_cols == 0 || pivs.is_empty() {
-        return;
-    }
-    let ptr = mat.as_mut_ptr();
-    unsafe {
-        apply_row_swaps_raw_f64(ptr, ld, n_cols, pivs);
-    }
-}
 
 #[inline]
 unsafe fn apply_row_swaps_raw_f64(ptr: *mut f64, ld: usize, n_cols: usize, pivs: &[usize]) {
@@ -2673,15 +2659,16 @@ pub fn factor_panel_stop_on_delay(
             }
             if j > 0 {
                 unsafe {
-                    dtrsv_lower_unit_raw(level, j, ptr, ld, col.as_mut_ptr());
+                    let col_p = col.as_mut_ptr();
+                    dtrsv_lower_unit_raw(level, j, ptr, ld, col_p);
                     dgemv_n_sub_raw(
                         level,
                         m_rem - j,
                         j,
                         ptr.add(j),
                         ld,
-                        col.as_ptr(),
-                        col.as_mut_ptr().add(j),
+                        col_p,
+                        col_p.add(j),
                     );
                 }
             }
@@ -2810,15 +2797,16 @@ unsafe fn factor_panel_delay_swap_raw_f64(
             }
             if j > 0 {
                 unsafe {
-                    dtrsv_lower_unit_raw(level, j, panel_ptr, ld, col.as_mut_ptr());
+                    let col_p = col.as_mut_ptr();
+                    dtrsv_lower_unit_raw(level, j, panel_ptr, ld, col_p);
                     dgemv_n_sub_raw(
                         level,
                         m_rem - j,
                         j,
                         panel_ptr.add(j),
                         ld,
-                        col.as_ptr(),
-                        col.as_mut_ptr().add(j),
+                        col_p,
+                        col_p.add(j),
                     );
                 }
             }
@@ -3016,7 +3004,7 @@ pub fn factor_front_panel_threshold_par(
 
 /// Parallel-capable blocked partial LU of an `m_f x n_f` frontal matrix using `dgemm_sub_par_with`
 /// on large trailing Schur updates.
-pub fn factor_front_panel_threshold_par_with<P>(
+pub(crate) fn factor_front_panel_threshold_par_with<P>(
     front: &mut [f64],
     ld: usize,
     m_f: usize,
@@ -3040,7 +3028,11 @@ where
     }
     assert!(ld >= m_f);
     assert!(k_f <= m_f && k_f <= n_f);
-    assert!(front.len() >= (n_f - 1) * ld + m_f);
+    let needed = (n_f - 1)
+        .checked_mul(ld)
+        .and_then(|base| base.checked_add(m_f))
+        .expect("factor_front_panel_threshold_par_with stride overflow");
+    assert!(front.len() >= needed);
     assert!(row_perm.len() >= m_f);
     assert!(col_perm.len() >= n_f);
 
@@ -4238,16 +4230,6 @@ pub fn strsm_left_upper_t(
     }
 }
 
-/// Applies row swaps `pivs` across `n_cols` columns of an `f32` column-major matrix.
-pub fn apply_row_swaps_f32(mat: &mut [f32], ld: usize, n_cols: usize, pivs: &[usize]) {
-    if n_cols == 0 || pivs.is_empty() {
-        return;
-    }
-    unsafe {
-        apply_row_swaps_raw_f32(mat.as_mut_ptr(), ld, n_cols, pivs);
-    }
-}
-
 #[inline]
 unsafe fn apply_row_swaps_raw_f32(ptr: *mut f32, ld: usize, n_cols: usize, pivs: &[usize]) {
     let mut j = 0usize;
@@ -4322,15 +4304,16 @@ pub fn factor_panel_stop_on_delay_f32(
             }
             if j > 0 {
                 unsafe {
-                    strsv_lower_unit_raw(level, j, ptr, ld, col.as_mut_ptr());
+                    let col_p = col.as_mut_ptr();
+                    strsv_lower_unit_raw(level, j, ptr, ld, col_p);
                     sgemv_n_sub_raw(
                         level,
                         m_rem - j,
                         j,
                         ptr.add(j),
                         ld,
-                        col.as_ptr(),
-                        col.as_mut_ptr().add(j),
+                        col_p,
+                        col_p.add(j),
                     );
                 }
             }
@@ -4448,15 +4431,16 @@ unsafe fn factor_panel_delay_swap_raw_f32(
             }
             if j > 0 {
                 unsafe {
-                    strsv_lower_unit_raw(level, j, panel_ptr, ld, col.as_mut_ptr());
+                    let col_p = col.as_mut_ptr();
+                    strsv_lower_unit_raw(level, j, panel_ptr, ld, col_p);
                     sgemv_n_sub_raw(
                         level,
                         m_rem - j,
                         j,
                         panel_ptr.add(j),
                         ld,
-                        col.as_ptr(),
-                        col.as_mut_ptr().add(j),
+                        col_p,
+                        col_p.add(j),
                     );
                 }
             }
@@ -4612,7 +4596,7 @@ pub fn factor_front_panel_threshold_f32_par(
 }
 
 /// Parallel-capable FP32 equivalent of [`factor_front_panel_threshold_par_with`].
-pub fn factor_front_panel_threshold_f32_par_with<P>(
+pub(crate) fn factor_front_panel_threshold_f32_par_with<P>(
     front: &mut [f32],
     ld: usize,
     m_f: usize,
@@ -4635,7 +4619,11 @@ where
         return 0;
     }
     assert!(ld >= m_f && k_f <= m_f && k_f <= n_f);
-    assert!(front.len() >= (n_f - 1) * ld + m_f);
+    let needed = (n_f - 1)
+        .checked_mul(ld)
+        .and_then(|base| base.checked_add(m_f))
+        .expect("factor_front_panel_threshold_f32_par_with stride overflow");
+    assert!(front.len() >= needed);
     assert!(row_perm.len() >= m_f && col_perm.len() >= n_f);
 
     let level = active_simd_level();
@@ -5416,6 +5404,137 @@ mod tests {
             }
         }
         assert!(max_err / max_val.max(1.0) < 1e-4, "f32 front LU rel_err={}", max_err / max_val.max(1.0));
+    }
+
+    #[test]
+    fn test_macro_panel_front_lu_f64_with_delays() {
+        let pool = DagPool::new(4);
+        // Exercises MACRO_NB_F64 = 192 (`m >= 220`, `k_f > MACRO_NB_F64`) with forced delayed pivots.
+        let (mf, nf, kf) = (232usize, 226usize, 208usize);
+        let ld = mf + 8;
+        let mut f0 = rand_f64(ld * nf, 0x5151);
+        for i in 0..kf.min(nf) {
+            f0[i * ld + i] += 6.0;
+        }
+        // Force delayed pivots across both the first macro-panel and second micro-panel.
+        for &bad_col in &[7usize, 73, 155, 195] {
+            for i in 0..kf {
+                f0[bad_col * ld + i] *= 1e-5;
+            }
+            for i in kf..mf {
+                f0[bad_col * ld + i] *= 80.0;
+            }
+        }
+
+        for use_par in [false, true] {
+            let mut f = f0.clone();
+            let mut rp: Vec<usize> = (0..mf).collect();
+            let mut cp: Vec<usize> = (0..nf).collect();
+            let mut delayed = Vec::new();
+            let mut tiny = 0usize;
+            let k_elim = if use_par {
+                factor_front_panel_threshold_par(
+                    &mut f, ld, mf, nf, kf, 0.1, 1e-13, &mut rp, &mut cp, &mut delayed, &mut tiny,
+                    &pool,
+                )
+            } else {
+                factor_front_panel_threshold(
+                    &mut f, ld, mf, nf, kf, 0.1, 1e-13, &mut rp, &mut cp, &mut delayed,
+                )
+            };
+            assert!(
+                k_elim < kf && delayed.len() == kf - k_elim,
+                "expected delayed pivots in f64 macro-panel (use_par={use_par}, k_elim={k_elim}, kf={kf})"
+            );
+            let mut max_err = 0.0f64;
+            let mut max_val = 0.0f64;
+            for j in 0..nf {
+                for i in 0..mf {
+                    let orig = f0[cp[j] * ld + rp[i]];
+                    max_val = max_val.max(orig.abs());
+                    let mut rec = 0.0f64;
+                    let k_lim = k_elim.min(i + 1).min(j + 1);
+                    for p in 0..k_lim {
+                        let l_ip = if i == p { 1.0 } else { f[p * ld + i] };
+                        rec += l_ip * f[j * ld + p];
+                    }
+                    if i >= k_elim && j >= k_elim {
+                        rec += f[j * ld + i];
+                    }
+                    max_err = max_err.max((rec - orig).abs());
+                }
+            }
+            let rel = max_err / max_val.max(1.0);
+            assert!(
+                rel < 1e-11,
+                "f64 macro-panel LU reconstruction failed (use_par={use_par}): rel_err={rel:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_macro_panel_front_lu_f32_with_delays() {
+        let pool = DagPool::new(4);
+        // Exercises MACRO_NB_F32 = 240 (`m >= 260`, `k_f > MACRO_NB_F32`) with forced delayed pivots.
+        let (mf, nf, kf) = (272usize, 266usize, 252usize);
+        let ld = mf + 8;
+        let mut f0: Vec<f32> = rand_f64(ld * nf, 0x6262).into_iter().map(|v| v as f32).collect();
+        for i in 0..kf.min(nf) {
+            f0[i * ld + i] += 8.0;
+        }
+        for &bad_col in &[11usize, 97, 203, 243] {
+            for i in 0..kf {
+                f0[bad_col * ld + i] *= 1e-4;
+            }
+            for i in kf..mf {
+                f0[bad_col * ld + i] *= 60.0;
+            }
+        }
+
+        for use_par in [false, true] {
+            let mut f = f0.clone();
+            let mut rp: Vec<usize> = (0..mf).collect();
+            let mut cp: Vec<usize> = (0..nf).collect();
+            let mut delayed = Vec::new();
+            let mut tiny = 0usize;
+            let k_elim = if use_par {
+                factor_front_panel_threshold_f32_par(
+                    &mut f, ld, mf, nf, kf, 0.1, 1e-6, &mut rp, &mut cp, &mut delayed, &mut tiny,
+                    &pool,
+                )
+            } else {
+                factor_front_panel_threshold_f32(
+                    &mut f, ld, mf, nf, kf, 0.1, 1e-6, &mut rp, &mut cp, &mut delayed,
+                )
+            };
+            assert!(
+                k_elim < kf && delayed.len() == kf - k_elim,
+                "expected delayed pivots in f32 macro-panel (use_par={use_par}, k_elim={k_elim}, kf={kf})"
+            );
+            let mut max_err = 0.0f64;
+            let mut max_val = 0.0f64;
+            for j in 0..nf {
+                for i in 0..mf {
+                    let orig = f0[cp[j] * ld + rp[i]] as f64;
+                    max_val = max_val.max(orig.abs());
+                    let mut rec = 0.0f64;
+                    let k_lim = k_elim.min(i + 1).min(j + 1);
+                    for p in 0..k_lim {
+                        let l_ip = if i == p { 1.0 } else { f[p * ld + i] as f64 };
+                        rec += l_ip * (f[j * ld + p] as f64);
+                    }
+                    if i >= k_elim && j >= k_elim {
+                        rec += f[j * ld + i] as f64;
+                    }
+                    max_err = max_err.max((rec - orig).abs());
+                }
+            }
+            let rel = max_err / max_val.max(1.0);
+            assert!(
+                rel < 1e-3,
+                "f32 macro-panel LU reconstruction failed (use_par={use_par}): rel_err={rel:.3e}"
+            );
+        }
     }
 
     #[test]

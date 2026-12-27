@@ -542,6 +542,9 @@ fn main() {
         solve_times.push(t_slv.elapsed().as_secs_f64() * 1e3);
     }
 
+    // Capture initial timed solve stats BEFORE any optional post-refactor solve mutates them.
+    let stats = solver.stats().clone();
+
     // Optional timed refactor_values iterations (keep initial x_final distinct from post-refactor x_refactor)
     let (refactor_ms, refactor_backward_error) = if cli.refactor_iters > 0 {
         let mut ref_times = Vec::with_capacity(cli.refactor_iters);
@@ -591,7 +594,6 @@ fn main() {
         fail_and_exit(&cli, n, nnz_a, effective_threads, &e);
     }
 
-    let stats = solver.stats().clone();
     let backward_error = mat.backward_error_with_norm(&x_final, &b, a_inf);
     if !backward_error.is_finite() || x_final.iter().any(|v| !v.is_finite()) {
         fail_and_exit(
@@ -677,6 +679,7 @@ fn main() {
              \"total_ms\":{},\
              \"flops_factor\":{},\
              \"ir_iters\":{},\
+             \"gmres_inner_iters\":{},\
              \"backward_error\":{},\
              \"rel_err\":{},\
              \"status\":\"ok\"\
@@ -710,6 +713,7 @@ fn main() {
             json_ms(total_ms),
             json_f64(stats.flops_factor),
             stats.ir_iters,
+            stats.gmres_inner_iters,
             json_f64(backward_error),
             json_f64(rel_err),
         );
@@ -743,8 +747,8 @@ fn main() {
             );
         }
         println!(
-            "Pivots & IR:     delayed={}  tiny={}  ir_iters={}",
-            stats.delayed_pivots, stats.tiny_pivots, stats.ir_iters
+            "Pivots & IR:     delayed={}  tiny={}  ir_iters={}  gmres_inner={}",
+            stats.delayed_pivots, stats.tiny_pivots, stats.ir_iters, stats.gmres_inner_iters
         );
         println!("Backward error:  {:.3e}", backward_error);
         if rel_err.is_finite() {

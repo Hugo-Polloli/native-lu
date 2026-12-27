@@ -678,7 +678,7 @@ pub fn dgemm_sub_tn_par(
 
 /// Generic parallel FP64 `C <- C - op(A) * op(B)` using shared once-only parallel packing
 /// and dynamic 2D macro-tiles dispatched through caller-supplied `par_for(count, f)`.
-pub fn dgemm_sub_par_with<P>(
+pub(crate) fn dgemm_sub_par_with<P>(
     layout: GemmLayout,
     m: usize,
     n: usize,
@@ -712,7 +712,7 @@ pub fn dgemm_sub_par_with<P>(
 }
 
 /// Level-explicit [`dgemm_sub_par_with`].
-pub fn dgemm_sub_par_with_level<P>(
+pub(crate) fn dgemm_sub_par_with_level<P>(
     level: SimdLevel,
     layout: GemmLayout,
     m: usize,
@@ -1157,7 +1157,7 @@ pub fn sgemm_sub_tn_par(
 }
 
 /// Generic parallel FP32 `C <- C - op(A) * op(B)` using shared once-only parallel packing.
-pub fn sgemm_sub_par_with<P>(
+pub(crate) fn sgemm_sub_par_with<P>(
     layout: GemmLayout,
     m: usize,
     n: usize,

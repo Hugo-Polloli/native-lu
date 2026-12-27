@@ -2294,7 +2294,7 @@ fn factor_supernode(
     //    and AVX-512 2D parallel Schur complement update (`F22 -= L21 * U12`).
     let eff_tol = effective_pivot_tol(
         base_pivot_tol,
-        front_ld,
+        ld,
         n_f,
         num_child_delayed,
         opts.ir_max_iters > 0,
