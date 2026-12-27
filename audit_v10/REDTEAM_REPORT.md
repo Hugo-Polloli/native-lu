@@ -3,7 +3,7 @@
 - **Target crate:** `native-lu` v1.0.0 (`<repo>`)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` (`x86_64-pc-windows-msvc`, Rust edition 2024)
 - **Host hardware:** AMD Ryzen 7 9800X3D (8C/16T Zen 5, AVX-512F/DQ/BW/VL/FMA), 64 GB RAM, Windows 11
-- **Audit date:** 2026-12-27 (frozen v1.0.0 code after Gen-2c and all Gen-3 red-team fixes)
+- **Audit date:** 2026-12-27 (frozen v1.0.0 code after Gen-2c and all Gen-3 red-team fixes; the `119`-unit / `145`-test run below was the pre-closure baseline, now `148` release tests / `122` unit tests)
 - **Owned artifacts:** `tests/redteam_adversarial.rs`, `audit_v10/`
 
 ---

@@ -3,7 +3,7 @@
 ## 1. Test Environment
 
 - **Commit / Version**: `native-lu 1.0.0` at frozen commit `2f5ce6b` (`benches/intel_xeon_8581c/bench_env_intel.json`)
-- **Host / OS**: GCP `c4-standard-16` (`us-central1-a`, image family `dl-labs-bench`), Ubuntu 24.04 LTS (`Linux 7.0.0-1022-gcp`)
+- **Host / OS**: GCP `c4-standard-16` (`us-central1-a`), Ubuntu 24.04 LTS (`Linux 7.0.0-1022-gcp`)
 - **CPU**: `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz` (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, 60 GB RAM)
 - **AVX-512 ISA Flags (FP64-relevant)**: `avx512f avx512dq avx512bw avx512vl avx512cd avx512ifma avx512vbmi avx512vbmi2 avx512_vnni avx512_bitalg avx512_vpopcntdq`
 - **Compilers / Runtime**: `rustc 1.101.0 (4fe83d837 2026-12-22)` (`RUSTFLAGS="-C target-cpu=native" cargo build --release --offline`), Intel oneMKL `2026.3-Product Build 20261215` (`libmkl_rt.so.3`)
@@ -84,7 +84,7 @@ On the `40` true-`fp32` matrices of Core 116, `native_lu_8t_fp32` achieves **1.5
 
 ## 4. File-Disjoint 48-Matrix Validation Corpus (`lu_heldout48_intel.csv`, equal 60 s timeout, strict 3v3 refactors)
 
-On the 48-matrix file-disjoint SuiteSparse validation corpus (`benches/manifest_heldout_unsym.json`; excluding the 6 matrices with identical `(n, nnz)` shape to a core matrix leaves Cold `G = 1.23x`, `W = 1.04x`, `min(G,W) = 1.04x` and `T10` `G = 1.08x`, `W = 1.04x`), `native_lu_8t` (FP64), `native_lu_1t` (FP64), and `native_lu_8t_fp32` (`14` `fp32` + `32` `fp64_fallback`) all achieve **46/46 (100%) GOLD** on all 46 nonsingular matrices (`med berr = 1.59e-16` FP64, `1.47e-16` FP32-IR; 0 timeouts), cleanly rejecting the 2 genuinely singular Brazilian power matrices (`bips07_1998` [numerically singular] and `bips07_2476` [structurally singular]). Default MKL `iparm[23]=0` gets 45/48 PASS (42/48 GOLD, 3 backward-error FAILs on `mark3jac040`, `mark3jac100`, `mark3jac140`, plus perturbs the 2 singular matrices); MKL `iparm[23]=10` gets 38/48 PASS (10 `pardiso_error_-15` failures).
+On the 48-matrix file-disjoint SuiteSparse validation corpus (`benches/manifest_heldout_unsym.json`; excluding the 8 pattern-shared matrices leaves Cold `G = 1.26x`, `W = 1.05x`, `min(G,W) = 1.05x` and `T10` `G = 1.08x`, `W = 1.05x`), `native_lu_8t` (FP64), `native_lu_1t` (FP64), and `native_lu_8t_fp32` (`14` `fp32` + `32` `fp64_fallback`) all achieve **46/46 (100%) GOLD** on all 46 nonsingular matrices (`med berr = 1.59e-16` FP64, `1.47e-16` FP32-IR; 0 timeouts), cleanly rejecting the 2 genuinely singular Brazilian power matrices (`bips07_1998` [numerically singular] and `bips07_2476` [structurally singular]). Default MKL `iparm[23]=0` gets 45/48 PASS (42/48 GOLD, 3 backward-error FAILs on `mark3jac040`, `mark3jac100`, `mark3jac140`, plus perturbs the 2 singular matrices); MKL `iparm[23]=10` gets 38/48 PASS (10 `pardiso_error_-15` failures).
 
 Across the 43 common PASS matrices vs `mkl_pardiso_8t`, `native_lu_8t` beats AVX-512 MKL on BOTH `G` and `W` for Cold and Reuse `T10`:
 - **Cold `A+F+S`**: **`G = 1.27x`**, **`W = 1.03x`** (`14.97s vs 15.45s`), **`min(G,W) = 1.03x`**, median `1.06x`, `23/43` wins (`1.33x` Analyze, `0.97x` Factor, `0.98x` Refactor, **`1.16x` Solve**, summed Solve **`1.42x`** at `0.46s vs 0.65s`).

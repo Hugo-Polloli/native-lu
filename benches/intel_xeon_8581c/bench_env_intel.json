@@ -5,7 +5,7 @@
   "cpu": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz",
   "machine_type": "c4-standard-16",
   "zone": "us-central1-a",
-  "image_family": "dl-labs-bench",
+  "os": "Ubuntu 24.04 LTS",
   "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
   "rustflags": "-C target-cpu=native",
   "mkl_lib": "libmkl_rt.so.3",

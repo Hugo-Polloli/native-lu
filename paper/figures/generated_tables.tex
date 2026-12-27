@@ -81,7 +81,7 @@ Power / EM / Struct & 21 & 55.92 & 63.45 & 1.18x & 1.45x & 1.82x & 2.10x & 1.29x
 
 \begin{table}[htbp]
 \centering
-\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T (\code{iparm[23]=0}) on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 525.2 to 544.6~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, where \code{MKL\_VERBOSE} confirms unthrottled Intel AVX-512 FP64 dispatch at 644.5 to 669.4~GF/s median / 726.8~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}
+\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T (\code{iparm[23]=0}) on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 525.2 to 544.6~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, where \code{MKL\_VERBOSE} confirms Intel AVX-512 FP64 dispatch at 614.2 to 619.6~GF/s median / 636.6~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}
 \label{tab:intel_xeon_compare}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}

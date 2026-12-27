@@ -1690,7 +1690,11 @@ pub fn dgemv_n_sub_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= (n - 1) * lda + m);
+    let req_a = (n - 1)
+        .checked_mul(lda)
+        .and_then(|v| v.checked_add(m))
+        .expect("gemv matrix size overflow");
+    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     let level = active_simd_level();
     let work = m.saturating_mul(n);
     let nt = pool.num_threads();
@@ -2635,7 +2639,11 @@ pub fn factor_panel_stop_on_delay(
     assert!(k_fs_rows <= m_rem);
     assert!(jb <= k_fs_rows);
     assert!(piv_out.len() >= jb);
-    assert!(panel.len() >= (jb - 1) * ld + m_rem);
+    let req_panel = (jb - 1)
+        .checked_mul(ld)
+        .and_then(|v| v.checked_add(m_rem))
+        .expect("f64 panel size overflow");
+    assert!(panel.len() >= req_panel);
 
     let level = active_simd_level();
     let ptr = panel.as_mut_ptr();
@@ -3478,7 +3486,11 @@ pub fn sgemv_n_sub(m: usize, n: usize, a: &[f32], lda: usize, x: &[f32], y: &mut
     if m == 0 || n == 0 {
         return;
     }
-    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= (n - 1) * lda + m);
+    let req_a = (n - 1)
+        .checked_mul(lda)
+        .and_then(|v| v.checked_add(m))
+        .expect("gemv matrix size overflow");
+    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     unsafe {
         sgemv_n_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
     }
@@ -3500,7 +3512,11 @@ pub fn sgemv_n_sub_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= (n - 1) * lda + m);
+    let req_a = (n - 1)
+        .checked_mul(lda)
+        .and_then(|v| v.checked_add(m))
+        .expect("gemv matrix size overflow");
+    assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     let level = active_simd_level();
     let work = m.saturating_mul(n);
     let nt = pool.num_threads();
@@ -4280,7 +4296,11 @@ pub fn factor_panel_stop_on_delay_f32(
         return 0;
     }
     assert!(ld >= m_rem && k_fs_rows <= m_rem && jb <= k_fs_rows && piv_out.len() >= jb);
-    assert!(panel.len() >= (jb - 1) * ld + m_rem);
+    let req_panel = (jb - 1)
+        .checked_mul(ld)
+        .and_then(|v| v.checked_add(m_rem))
+        .expect("f32 panel size overflow");
+    assert!(panel.len() >= req_panel);
 
     let level = active_simd_level();
     let ptr = panel.as_mut_ptr();
