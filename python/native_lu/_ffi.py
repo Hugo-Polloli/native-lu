@@ -1,0 +1,961 @@
+"""Low-level zero-copy ctypes bindings for the `native-lu` C-ABI.
+
+Auto-locates `native_lu.dll` (Windows), `libnative_lu.so` (Linux), or
+`libnative_lu.dylib` (macOS) and passes NumPy array pointers directly to Rust
+with zero unnecessary copies.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None
+
+# Status / error codes matching include/native_lu.h
+NATIVE_LU_OK = 0
+NATIVE_LU_ERR_INVALID_ARGS = -1
+NATIVE_LU_ERR_SINGULAR = -2
+NATIVE_LU_ERR_STRUCTURALLY_SINGULAR = -3
+NATIVE_LU_ERR_NUMERIC = -4
+NATIVE_LU_ERR_OOM = -5
+NATIVE_LU_ERR_NOT_FACTORED = -6
+NATIVE_LU_ERR_NOT_SUPPORTED = -7
+NATIVE_LU_ERR_PANIC = -99
+
+# Enum maps matching include/native_lu.h
+ORDERING_MAP: Dict[Union[str, int], int] = {
+    "auto": 0,
+    "colamd": 1,
+    "amd": 2,
+    "amd_aat": 2,
+    "mmd_at_plus_a": 2,
+    "nd": 3,
+    "nested_dissection": 3,
+    "metis": 3,
+    "natural": 4,
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+}
+
+ORDERING_NAMES: Dict[int, str] = {
+    0: "auto",
+    1: "colamd",
+    2: "amd",
+    3: "nd",
+    4: "natural",
+}
+
+SCALING_MAP: Dict[Union[str, int], int] = {
+    "auto": 0,
+    "mc64": 1,
+    "ruiz": 2,
+    "mc64_ruiz": 3,
+    "mc64+ruiz": 3,
+    "mc64thenruiz": 3,
+    "none": 4,
+    "off": 4,
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+}
+
+BTF_MAP: Dict[Union[str, int], int] = {
+    "auto": 0,
+    "force": 1,
+    "on": 1,
+    "off": 2,
+    "none": 2,
+    0: 0,
+    1: 1,
+    2: 2,
+}
+
+PRECISION_MAP: Dict[Union[str, int], int] = {
+    "fp64": 0,
+    "f64": 0,
+    "fp32": 1,
+    "f32": 1,
+    "fp32ir": 1,
+    "fp32_ir": 1,
+    0: 0,
+    1: 1,
+}
+
+SIMD_NAMES: Dict[int, str] = {
+    0: "scalar",
+    1: "avx2",
+    2: "avx512",
+}
+
+
+class NativeLuStats(dict):
+    """Dictionary of solver statistics with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            ) from exc
+
+    def copy(self) -> "NativeLuStats":
+        return NativeLuStats(super().copy())
+
+
+class NativeLuError(RuntimeError):
+    """Base error raised by `native-lu` FFI calls."""
+
+    def __init__(self, code: int, message: str) -> None:
+        self.code = code
+        super().__init__(f"[native-lu error {code}] {message}")
+
+
+class NativeLuInvalidArgsError(NativeLuError, ValueError):
+    """Raised when invalid arguments, index bounds, or non-finite inputs are passed."""
+
+
+if _np is not None:
+
+    class NativeLuSingularError(NativeLuError, _np.linalg.LinAlgError):
+        """Raised when the matrix is numerically singular (is both RuntimeError and LinAlgError)."""
+
+else:
+
+    class NativeLuSingularError(NativeLuError):  # type: ignore[no-redef]
+        """Raised when the matrix is numerically singular."""
+
+
+class NativeLuStructurallySingularError(NativeLuSingularError):
+    """Raised when bipartite matching detects structural rank deficiency."""
+
+
+class NativeLuNumericError(NativeLuError):
+    """Raised on numerical breakdown or internal solver error."""
+
+
+class NativeLuOutOfMemoryError(NativeLuError, MemoryError):
+    """Raised when a native memory allocation fails."""
+
+
+class NativeLuNotFactoredError(NativeLuError):
+    """Raised when solve or factor extraction is called before factorization."""
+
+
+class NativeLuNotSupportedError(NativeLuError, NotImplementedError):
+    """Raised when an optional capability is not supported by the active backend."""
+
+
+class NativeLuPanicError(NativeLuError):
+    """Raised when a Rust panic was caught at the FFI boundary."""
+
+
+class NativeLuOptionsC(ctypes.Structure):
+    """Exact 64-byte C-ABI layout matching `include/native_lu.h`."""
+
+    _fields_ = [
+        ("ordering", ctypes.c_int32),
+        ("scaling", ctypes.c_int32),
+        ("btf", ctypes.c_int32),
+        ("precision", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("ir_max_iters", ctypes.c_int32),
+        ("supernode_relax", ctypes.c_int32),
+        ("btf_small_block_limit", ctypes.c_int32),
+        ("use_gmres_ir", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+        ("pivot_tol", ctypes.c_double),
+        ("small_pivot_tol", ctypes.c_double),
+        ("ir_tol", ctypes.c_double),
+    ]
+
+
+class NativeLuStatsC(ctypes.Structure):
+    """Exact 136-byte C-ABI layout matching `include/native_lu.h`."""
+
+    _fields_ = [
+        ("n", ctypes.c_int64),
+        ("nnz_a", ctypes.c_int64),
+        ("nnz_l", ctypes.c_int64),
+        ("nnz_u", ctypes.c_int64),
+        ("num_btf_blocks", ctypes.c_int64),
+        ("max_btf_block", ctypes.c_int64),
+        ("num_singletons", ctypes.c_int64),
+        ("num_supernodes", ctypes.c_int64),
+        ("delayed_pivots", ctypes.c_int64),
+        ("tiny_pivots", ctypes.c_int64),
+        ("ir_iters", ctypes.c_int64),
+        ("ordering_used", ctypes.c_int64),
+        ("analyze_ms", ctypes.c_double),
+        ("factor_ms", ctypes.c_double),
+        ("solve_ms", ctypes.c_double),
+        ("flops_factor", ctypes.c_double),
+        ("backward_err", ctypes.c_double),
+    ]
+
+
+_LIB_LOCK = threading.Lock()
+_LIB_CACHE: Dict[str, ctypes.CDLL] = {}
+_DLL_DIR_HANDLES: List[Any] = []
+
+
+def _platform_lib_names() -> List[str]:
+    if sys.platform.startswith("win"):
+        return ["native_lu.dll"]
+    if sys.platform == "darwin":
+        return ["libnative_lu.dylib", "native_lu.dylib"]
+    return ["libnative_lu.so", "native_lu.so"]
+
+
+def _default_lib_candidates() -> List[Path]:
+    names = _platform_lib_names()
+    candidates: List[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp not in seen:
+            seen.add(rp)
+            candidates.append(p)
+
+    env_path = os.environ.get("NATIVE_LU_LIB")
+    if env_path:
+        _add(Path(env_path))
+
+    here = Path(__file__).resolve().parent
+    # python/native_lu/_ffi.py -> repo root is 2 levels up
+    search_roots = [here.parent.parent, here.parent, here, Path.cwd().resolve()]
+    for base in search_roots:
+        for profile in ("release", "debug"):
+            for name in names:
+                _add(base / "target" / profile / name)
+        for name in names:
+            _add(base / "_libs" / name)
+            _add(base / name)
+
+    sys_found = ctypes.util.find_library("native_lu")
+    if sys_found:
+        _add(Path(sys_found))
+
+    return candidates
+
+
+def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_void_p = ctypes.c_void_p
+    c_int32 = ctypes.c_int32
+    c_int64 = ctypes.c_int64
+    c_int32_p = ctypes.POINTER(ctypes.c_int32)
+    c_int64_p = ctypes.POINTER(ctypes.c_int64)
+    c_double_p = ctypes.POINTER(ctypes.c_double)
+
+    lib.native_lu_version.argtypes = []
+    lib.native_lu_version.restype = ctypes.c_char_p
+
+    lib.native_lu_last_error.argtypes = []
+    lib.native_lu_last_error.restype = ctypes.c_char_p
+
+    lib.native_lu_simd_level.argtypes = []
+    lib.native_lu_simd_level.restype = c_int32
+
+    lib.native_lu_default_options.argtypes = [ctypes.POINTER(NativeLuOptionsC)]
+    lib.native_lu_default_options.restype = c_int32
+
+    lib.native_lu_analyze.argtypes = [
+        c_int32,
+        c_int32,
+        c_int32_p,
+        c_int32_p,
+        c_double_p,
+        ctypes.POINTER(NativeLuOptionsC),
+        ctypes.POINTER(c_void_p),
+    ]
+    lib.native_lu_analyze.restype = c_int32
+
+    lib.native_lu_analyze_i64.argtypes = [
+        c_int64,
+        c_int64,
+        c_int64_p,
+        c_int64_p,
+        c_double_p,
+        ctypes.POINTER(NativeLuOptionsC),
+        ctypes.POINTER(c_void_p),
+    ]
+    lib.native_lu_analyze_i64.restype = c_int32
+
+    lib.native_lu_factor.argtypes = [c_void_p, c_double_p]
+    lib.native_lu_factor.restype = c_int32
+
+    lib.native_lu_refactor.argtypes = [c_void_p, c_double_p]
+    lib.native_lu_refactor.restype = c_int32
+
+    lib.native_lu_solve.argtypes = [c_void_p, c_double_p, c_double_p]
+    lib.native_lu_solve.restype = c_int32
+
+    lib.native_lu_solve_in_place.argtypes = [c_void_p, c_double_p]
+    lib.native_lu_solve_in_place.restype = c_int32
+
+    lib.native_lu_solve_transpose.argtypes = [c_void_p, c_double_p, c_double_p]
+    lib.native_lu_solve_transpose.restype = c_int32
+
+    lib.native_lu_solve_multi.argtypes = [c_void_p, c_int32, c_double_p, c_double_p]
+    lib.native_lu_solve_multi.restype = c_int32
+
+    lib.native_lu_extract_lu_dims.argtypes = [
+        c_void_p,
+        c_int64_p,
+        c_int64_p,
+        c_int64_p,
+    ]
+    lib.native_lu_extract_lu_dims.restype = c_int32
+
+    lib.native_lu_extract_lu_csc.argtypes = [
+        c_void_p,
+        c_int64_p,
+        c_int64_p,
+        c_double_p,
+        c_int64_p,
+        c_int64_p,
+        c_double_p,
+    ]
+    lib.native_lu_extract_lu_csc.restype = c_int32
+
+    lib.native_lu_stats.argtypes = [c_void_p, ctypes.POINTER(NativeLuStatsC)]
+    lib.native_lu_stats.restype = c_int32
+
+    lib.native_lu_free.argtypes = [c_void_p]
+    lib.native_lu_free.restype = None
+
+    return lib
+
+
+def _open_cdll(path: Path) -> ctypes.CDLL:
+    if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
+        parent = str(path.resolve().parent)
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(parent))
+        except OSError:
+            pass
+    return _configure_signatures(ctypes.CDLL(str(path)))
+
+
+def load_library(
+    lib_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ctypes.CDLL:
+    """Load and cache the `native_lu` shared library (thread-safe)."""
+    with _LIB_LOCK:
+        if lib_path is not None:
+            resolved = Path(lib_path).resolve()
+            key = str(resolved)
+            cached = _LIB_CACHE.get(key)
+            if cached is not None:
+                return cached
+            if not resolved.is_file():
+                raise FileNotFoundError(
+                    f"native-lu shared library not found at {resolved}"
+                )
+            lib = _open_cdll(resolved)
+            _LIB_CACHE[key] = lib
+            return lib
+
+        cached_default = _LIB_CACHE.get("__default__")
+        if cached_default is not None:
+            return cached_default
+
+        tried: List[str] = []
+        for candidate in _default_lib_candidates():
+            tried.append(str(candidate))
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                key = str(resolved)
+                lib = _LIB_CACHE.get(key)
+                if lib is None:
+                    lib = _open_cdll(resolved)
+                    _LIB_CACHE[key] = lib
+                _LIB_CACHE["__default__"] = lib
+                return lib
+
+        raise FileNotFoundError(
+            "Could not locate native-lu shared library. Set NATIVE_LU_LIB or build "
+            "with `cargo build --release --lib`. Tried: " + ", ".join(tried)
+        )
+
+
+def _get_last_error(lib: Optional[ctypes.CDLL]) -> str:
+    if lib is None:
+        return ""
+    raw = lib.native_lu_last_error()
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def version(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
+    """Return the native-lu library version string."""
+    lib = load_library(lib_path)
+    raw = lib.native_lu_version()
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
+def simd_level(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
+    """Return runtime CPU SIMD tier ('scalar', 'avx2', or 'avx512')."""
+    lib = load_library(lib_path)
+    return SIMD_NAMES.get(int(lib.native_lu_simd_level()), "scalar")
+
+
+def last_error(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
+    """Return thread-local diagnostic message from the last failed C-ABI call."""
+    return _get_last_error(load_library(lib_path))
+
+
+def check_status(
+    code: int, op: str, lib: Optional[ctypes.CDLL] = None
+) -> None:
+    """Raise a typed `NativeLuError` subclass if `code != NATIVE_LU_OK`."""
+    if code == NATIVE_LU_OK:
+        return
+    detail = _get_last_error(lib)
+    suffix = f" ({detail})" if detail else ""
+    if code == NATIVE_LU_ERR_INVALID_ARGS:
+        raise NativeLuInvalidArgsError(
+            code, f"{op}: invalid arguments or non-finite input{suffix}"
+        )
+    if code == NATIVE_LU_ERR_SINGULAR:
+        raise NativeLuSingularError(code, f"{op}: matrix is singular{suffix}")
+    if code == NATIVE_LU_ERR_STRUCTURALLY_SINGULAR:
+        raise NativeLuStructurallySingularError(
+            code, f"{op}: matrix is structurally singular{suffix}"
+        )
+    if code == NATIVE_LU_ERR_NUMERIC:
+        raise NativeLuNumericError(code, f"{op}: numerical failure{suffix}")
+    if code == NATIVE_LU_ERR_OOM:
+        raise NativeLuOutOfMemoryError(code, f"{op}: out of memory{suffix}")
+    if code == NATIVE_LU_ERR_NOT_FACTORED:
+        raise NativeLuNotFactoredError(code, f"{op}: solver not factored{suffix}")
+    if code == NATIVE_LU_ERR_NOT_SUPPORTED:
+        raise NativeLuNotSupportedError(code, f"{op}: operation not supported{suffix}")
+    if code == NATIVE_LU_ERR_PANIC:
+        raise NativeLuPanicError(
+            code, f"{op}: internal Rust panic caught at FFI boundary{suffix}"
+        )
+    raise NativeLuError(code, f"{op}: unknown error code{suffix}")
+
+
+def build_c_options(
+    lib: ctypes.CDLL,
+    *,
+    ordering: Optional[Union[str, int]] = None,
+    scaling: Optional[Union[str, int]] = None,
+    btf: Optional[Union[str, int]] = None,
+    precision: Optional[Union[str, int]] = None,
+    num_threads: Optional[int] = None,
+    ir_max_iters: Optional[int] = None,
+    supernode_relax: Optional[int] = None,
+    btf_small_block_limit: Optional[int] = None,
+    use_gmres_ir: Optional[bool] = None,
+    pivot_tol: Optional[float] = None,
+    small_pivot_tol: Optional[float] = None,
+    ir_tol: Optional[float] = None,
+) -> NativeLuOptionsC:
+    """Populate a `NativeLuOptionsC` struct from native defaults plus overrides."""
+    opts = NativeLuOptionsC()
+    check_status(
+        lib.native_lu_default_options(ctypes.byref(opts)),
+        "native_lu_default_options",
+        lib,
+    )
+
+    if ordering is not None:
+        key = ordering.strip().lower() if isinstance(ordering, str) else ordering
+        if key not in ORDERING_MAP:
+            raise ValueError(f"Unknown ordering strategy: {ordering!r}")
+        opts.ordering = ORDERING_MAP[key]
+
+    if scaling is not None:
+        key = scaling.strip().lower() if isinstance(scaling, str) else scaling
+        if key not in SCALING_MAP:
+            raise ValueError(f"Unknown scaling mode: {scaling!r}")
+        opts.scaling = SCALING_MAP[key]
+
+    if btf is not None:
+        if isinstance(btf, bool):
+            opts.btf = 1 if btf else 2
+        else:
+            key = btf.strip().lower() if isinstance(btf, str) else btf
+            if key not in BTF_MAP:
+                raise ValueError(f"Unknown BTF mode: {btf!r}")
+            opts.btf = BTF_MAP[key]
+
+    if precision is not None:
+        key = precision.strip().lower() if isinstance(precision, str) else precision
+        if key not in PRECISION_MAP:
+            raise ValueError(f"Unknown precision mode: {precision!r}")
+        opts.precision = PRECISION_MAP[key]
+
+    if num_threads is not None:
+        opts.num_threads = int(num_threads)
+    if ir_max_iters is not None:
+        opts.ir_max_iters = int(ir_max_iters)
+    if supernode_relax is not None:
+        opts.supernode_relax = int(supernode_relax)
+    if btf_small_block_limit is not None:
+        opts.btf_small_block_limit = int(btf_small_block_limit)
+    if use_gmres_ir is not None:
+        opts.use_gmres_ir = 1 if use_gmres_ir else 0
+    if pivot_tol is not None:
+        opts.pivot_tol = float(pivot_tol)
+    if small_pivot_tol is not None:
+        opts.small_pivot_tol = float(small_pivot_tol)
+    if ir_tol is not None:
+        opts.ir_tol = float(ir_tol)
+
+    return opts
+
+
+def stats_c_to_dict(s: NativeLuStatsC) -> NativeLuStats:
+    return NativeLuStats(
+        {
+            "n": int(s.n),
+            "nnz_a": int(s.nnz_a),
+            "nnz_l": int(s.nnz_l),
+            "nnz_u": int(s.nnz_u),
+            "num_btf_blocks": int(s.num_btf_blocks),
+            "max_btf_block": int(s.max_btf_block),
+            "num_singletons": int(s.num_singletons),
+            "num_supernodes": int(s.num_supernodes),
+            "delayed_pivots": int(s.delayed_pivots),
+            "tiny_pivots": int(s.tiny_pivots),
+            "ir_iters": int(s.ir_iters),
+            "ordering_used": ORDERING_NAMES.get(int(s.ordering_used), "auto"),
+            "analyze_ms": float(s.analyze_ms),
+            "factor_ms": float(s.factor_ms),
+            "solve_ms": float(s.solve_ms),
+            "flops_factor": float(s.flops_factor),
+            "backward_err": float(s.backward_err),
+        }
+    )
+
+
+def as_float64_ptr(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]:
+    """Return `(keepalive_ref, double*, len)` with zero copy for contiguous float64 ndarrays."""
+    if _np is not None:
+        arr = _np.ascontiguousarray(seq, dtype=_np.float64)
+        if arr.ndim != 1:
+            arr = arr.ravel()
+        ptr = (
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            if arr.size > 0
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        return arr, ptr, int(arr.size)
+    vals = [float(v) for v in seq]
+    n = len(vals)
+    buf = (ctypes.c_double * n)(*vals)
+    ptr = (
+        ctypes.cast(buf, ctypes.POINTER(ctypes.c_double))
+        if n > 0
+        else ctypes.POINTER(ctypes.c_double)()
+    )
+    return buf, ptr, n
+
+
+def as_index_ptrs(
+    col_ptr: Any, row_idx: Any
+) -> Tuple[bool, Any, Any, Any, Any, int, int]:
+    """Return `(use_i64, cp_keep, cp_ptr, ri_keep, ri_ptr, cp_len, ri_len)`.
+
+    Preserves zero-copy `int32` pointers when both arrays are C-contiguous `int32`
+    (SciPy default), or zero-copy `int64` pointers when either uses `int64`.
+    """
+    if _np is not None:
+        cp_arr = _np.asarray(col_ptr)
+        ri_arr = _np.asarray(row_idx)
+        use_i64 = (
+            cp_arr.dtype == _np.int64
+            or ri_arr.dtype == _np.int64
+            or cp_arr.size > 2_147_483_647
+            or ri_arr.size > 2_147_483_647
+        )
+        if use_i64:
+            cp_c = _np.ascontiguousarray(cp_arr, dtype=_np.int64).ravel()
+            ri_c = _np.ascontiguousarray(ri_arr, dtype=_np.int64).ravel()
+            cp_p = cp_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            ri_p = (
+                ri_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+                if ri_c.size > 0
+                else ctypes.POINTER(ctypes.c_int64)()
+            )
+            return True, cp_c, cp_p, ri_c, ri_p, int(cp_c.size), int(ri_c.size)
+
+        cp_c = _np.ascontiguousarray(cp_arr, dtype=_np.int32).ravel()
+        ri_c = _np.ascontiguousarray(ri_arr, dtype=_np.int32).ravel()
+        cp_p = cp_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        ri_p = (
+            ri_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            if ri_c.size > 0
+            else ctypes.POINTER(ctypes.c_int32)()
+        )
+        return False, cp_c, cp_p, ri_c, ri_p, int(cp_c.size), int(ri_c.size)
+
+    cp_list = [int(v) for v in col_ptr]
+    ri_list = [int(v) for v in row_idx]
+    cp_buf = (ctypes.c_int32 * len(cp_list))(*cp_list)
+    ri_buf = (ctypes.c_int32 * len(ri_list))(*ri_list)
+    cp_p = ctypes.cast(cp_buf, ctypes.POINTER(ctypes.c_int32))
+    ri_p = (
+        ctypes.cast(ri_buf, ctypes.POINTER(ctypes.c_int32))
+        if ri_list
+        else ctypes.POINTER(ctypes.c_int32)()
+    )
+    return False, cp_buf, cp_p, ri_buf, ri_p, len(cp_list), len(ri_list)
+
+
+class NativeLuSolver:
+    """Direct zero-copy Python wrapper around an opaque `NativeLuHandle`."""
+
+    def __init__(
+        self,
+        *,
+        ordering: Optional[Union[str, int]] = None,
+        scaling: Optional[Union[str, int]] = None,
+        btf: Optional[Union[str, int]] = None,
+        precision: Optional[Union[str, int]] = None,
+        num_threads: Optional[int] = None,
+        ir_max_iters: Optional[int] = None,
+        supernode_relax: Optional[int] = None,
+        btf_small_block_limit: Optional[int] = None,
+        use_gmres_ir: Optional[bool] = None,
+        pivot_tol: Optional[float] = None,
+        small_pivot_tol: Optional[float] = None,
+        ir_tol: Optional[float] = None,
+        lib_path: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> None:
+        self._lib = load_library(lib_path)
+        self._opts = build_c_options(
+            self._lib,
+            ordering=ordering,
+            scaling=scaling,
+            btf=btf,
+            precision=precision,
+            num_threads=num_threads,
+            ir_max_iters=ir_max_iters,
+            supernode_relax=supernode_relax,
+            btf_small_block_limit=btf_small_block_limit,
+            use_gmres_ir=use_gmres_ir,
+            pivot_tol=pivot_tol,
+            small_pivot_tol=small_pivot_tol,
+            ir_tol=ir_tol,
+        )
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._n: int = 0
+        self._nnz: int = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._handle is None or not bool(self._handle.value)
+
+    @property
+    def n(self) -> int:
+        return self._n
+
+    @property
+    def nnz(self) -> int:
+        return self._nnz
+
+    def _require_handle(self) -> ctypes.c_void_p:
+        if self._handle is None or not self._handle.value:
+            raise RuntimeError("NativeLuSolver has no active handle (not analyzed or closed)")
+        return self._handle
+
+    def close(self) -> None:
+        """Release the underlying native handle (idempotent)."""
+        if self._handle is not None and self._handle.value:
+            h = self._handle
+            self._handle = None
+            self._lib.native_lu_free(h)
+
+    def __enter__(self) -> "NativeLuSolver":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def analyze(
+        self,
+        n: int,
+        col_ptr: Any,
+        row_idx: Any,
+        values: Optional[Any] = None,
+    ) -> NativeLuStats:
+        """Analyze a 0-based square CSC matrix and allocate a new native handle."""
+        use_i64, _cp_k, cp_ptr, _ri_k, ri_ptr, cp_len, ri_len = as_index_ptrs(
+            col_ptr, row_idx
+        )
+        if cp_len != int(n) + 1:
+            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
+
+        if values is not None:
+            _v_k, v_ptr, v_len = as_float64_ptr(values)
+            if v_len != ri_len:
+                raise ValueError(f"values length {v_len} != row_idx length {ri_len}")
+        else:
+            v_ptr = ctypes.POINTER(ctypes.c_double)()
+
+        new_handle = ctypes.c_void_p()
+        if use_i64:
+            rc = self._lib.native_lu_analyze_i64(
+                ctypes.c_int64(int(n)),
+                ctypes.c_int64(ri_len),
+                cp_ptr,
+                ri_ptr,
+                v_ptr,
+                ctypes.byref(self._opts),
+                ctypes.byref(new_handle),
+            )
+            check_status(rc, "native_lu_analyze_i64", self._lib)
+        else:
+            rc = self._lib.native_lu_analyze(
+                ctypes.c_int32(int(n)),
+                ctypes.c_int32(ri_len),
+                cp_ptr,
+                ri_ptr,
+                v_ptr,
+                ctypes.byref(self._opts),
+                ctypes.byref(new_handle),
+            )
+            check_status(rc, "native_lu_analyze", self._lib)
+
+        # Free any previous handle only after the new analysis succeeded.
+        self.close()
+        self._handle = new_handle
+        self._n = int(n)
+        self._nnz = ri_len
+        return self.stats()
+
+    def factor(self, values: Any) -> NativeLuStats:
+        """Perform full numerical LU factorization with pivoting."""
+        h = self._require_handle()
+        _v_k, v_ptr, v_len = as_float64_ptr(values)
+        if v_len != self._nnz:
+            raise ValueError(f"values length {v_len} != analyzed nnz ({self._nnz})")
+        check_status(self._lib.native_lu_factor(h, v_ptr), "native_lu_factor", self._lib)
+        return self.stats()
+
+    def refactor(self, values: Any) -> NativeLuStats:
+        """Fast zero-allocation numerical refactorization on the same sparsity pattern."""
+        h = self._require_handle()
+        _v_k, v_ptr, v_len = as_float64_ptr(values)
+        if v_len != self._nnz:
+            raise ValueError(f"values length {v_len} != analyzed nnz ({self._nnz})")
+        check_status(
+            self._lib.native_lu_refactor(h, v_ptr), "native_lu_refactor", self._lib
+        )
+        return self.stats()
+
+    def solve_vec_into(
+        self, rhs: Any, out: Any, *, transpose: bool = False
+    ) -> None:
+        """Zero-copy single-RHS solve directly into a contiguous float64 NumPy buffer."""
+        if _np is None:
+            raise RuntimeError("solve_vec_into requires NumPy")
+        h = self._require_handle()
+        rhs_arr = _np.ascontiguousarray(rhs, dtype=_np.float64).ravel()
+        if rhs_arr.size != self._n:
+            raise ValueError(f"rhs length {rhs_arr.size} != matrix dimension {self._n}")
+        if out.size != self._n:
+            raise ValueError(f"out length {out.size} != matrix dimension {self._n}")
+        if out.dtype != _np.float64 or not out.flags.c_contiguous:
+            raise ValueError("out must be a C-contiguous float64 NumPy array")
+        rhs_ptr = rhs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        if transpose:
+            rc = self._lib.native_lu_solve_transpose(h, rhs_ptr, out_ptr)
+            check_status(rc, "native_lu_solve_transpose", self._lib)
+        else:
+            rc = self._lib.native_lu_solve(h, rhs_ptr, out_ptr)
+            check_status(rc, "native_lu_solve", self._lib)
+
+    def solve_multi_into(self, rhs_f: Any, out_f: Any) -> None:
+        """Zero-copy multi-RHS solve on Fortran-ordered (n, nrhs) float64 arrays."""
+        if _np is None:
+            raise RuntimeError("solve_multi_into requires NumPy")
+        h = self._require_handle()
+        if rhs_f.ndim != 2 or out_f.ndim != 2:
+            raise ValueError("rhs_f and out_f must be 2-D arrays")
+        n, nrhs = rhs_f.shape
+        if n != self._n or out_f.shape != (n, nrhs):
+            raise ValueError(
+                f"shape mismatch: rhs={rhs_f.shape}, out={out_f.shape}, n={self._n}"
+            )
+        if not (
+            rhs_f.dtype == _np.float64
+            and out_f.dtype == _np.float64
+            and rhs_f.flags.f_contiguous
+            and out_f.flags.f_contiguous
+        ):
+            raise ValueError("rhs_f and out_f must be Fortran-contiguous float64 arrays")
+        if nrhs == 0:
+            return
+        b_ptr = rhs_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        x_ptr = out_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        rc = self._lib.native_lu_solve_multi(h, ctypes.c_int32(nrhs), b_ptr, x_ptr)
+        check_status(rc, "native_lu_solve_multi", self._lib)
+
+    def solve(self, rhs: Any, *, transpose: bool = False) -> Any:
+        """Solve `A x = rhs` (or `A^T x = rhs`) for 1-D `(n,)` or 2-D `(n, nrhs)` RHS."""
+        h = self._require_handle()
+        if _np is not None:
+            b = _np.asarray(rhs, dtype=_np.float64)
+            if b.ndim == 1:
+                if b.shape[0] != self._n:
+                    raise ValueError(
+                        f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
+                    )
+                out = _np.empty(self._n, dtype=_np.float64)
+                self.solve_vec_into(b, out, transpose=transpose)
+                return out
+            if b.ndim == 2:
+                n, nrhs = int(b.shape[0]), int(b.shape[1])
+                if n != self._n:
+                    raise ValueError(
+                        f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
+                    )
+                if nrhs == 0:
+                    return _np.empty((n, 0), dtype=_np.float64)
+                if not transpose:
+                    b_f = _np.asfortranarray(b, dtype=_np.float64)
+                    out_f = _np.empty((n, nrhs), dtype=_np.float64, order="F")
+                    self.solve_multi_into(b_f, out_f)
+                    return out_f
+                out_f = _np.empty((n, nrhs), dtype=_np.float64, order="F")
+                for k in range(nrhs):
+                    self.solve_vec_into(b[:, k], out_f[:, k], transpose=True)
+                return out_f
+            raise ValueError(f"rhs must be 1-D or 2-D, got shape {b.shape}")
+
+        # Pure-Python fallback for 1-D sequences
+        _b_k, b_ptr, n = as_float64_ptr(rhs)
+        if n != self._n:
+            raise ValueError(f"rhs length {n} != matrix dimension {self._n}")
+        sol_buf = (ctypes.c_double * n)()
+        sol_ptr = ctypes.cast(sol_buf, ctypes.POINTER(ctypes.c_double))
+        if transpose:
+            rc = self._lib.native_lu_solve_transpose(h, b_ptr, sol_ptr)
+            check_status(rc, "native_lu_solve_transpose", self._lib)
+        else:
+            rc = self._lib.native_lu_solve(h, b_ptr, sol_ptr)
+            check_status(rc, "native_lu_solve", self._lib)
+        return [float(sol_buf[i]) for i in range(n)]
+
+    def extract_lu_csc(self) -> Tuple[Any, Any, Any, Any, Any, Any, int]:
+        """Extract explicit `(l_cp, l_ri, l_val, u_cp, u_ri, u_val, n)` NumPy CSC arrays."""
+        if _np is None:
+            raise RuntimeError("extract_lu_csc requires NumPy")
+        h = self._require_handle()
+        c_n = ctypes.c_int64()
+        c_nnz_l = ctypes.c_int64()
+        c_nnz_u = ctypes.c_int64()
+        rc = self._lib.native_lu_extract_lu_dims(
+            h, ctypes.byref(c_n), ctypes.byref(c_nnz_l), ctypes.byref(c_nnz_u)
+        )
+        check_status(rc, "native_lu_extract_lu_dims", self._lib)
+
+        n = int(c_n.value)
+        nnz_l = int(c_nnz_l.value)
+        nnz_u = int(c_nnz_u.value)
+
+        l_cp = _np.empty(n + 1, dtype=_np.int64)
+        l_ri = _np.empty(nnz_l, dtype=_np.int64)
+        l_val = _np.empty(nnz_l, dtype=_np.float64)
+        u_cp = _np.empty(n + 1, dtype=_np.int64)
+        u_ri = _np.empty(nnz_u, dtype=_np.int64)
+        u_val = _np.empty(nnz_u, dtype=_np.float64)
+
+        rc = self._lib.native_lu_extract_lu_csc(
+            h,
+            l_cp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            l_ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            if nnz_l > 0
+            else ctypes.POINTER(ctypes.c_int64)(),
+            l_val.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            if nnz_l > 0
+            else ctypes.POINTER(ctypes.c_double)(),
+            u_cp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            u_ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            if nnz_u > 0
+            else ctypes.POINTER(ctypes.c_int64)(),
+            u_val.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            if nnz_u > 0
+            else ctypes.POINTER(ctypes.c_double)(),
+        )
+        check_status(rc, "native_lu_extract_lu_csc", self._lib)
+        return l_cp, l_ri, l_val, u_cp, u_ri, u_val, n
+
+    def stats(self) -> NativeLuStats:
+        """Return latest solver statistics as a `NativeLuStats` dict."""
+        h = self._require_handle()
+        st = NativeLuStatsC()
+        check_status(
+            self._lib.native_lu_stats(h, ctypes.byref(st)),
+            "native_lu_stats",
+            self._lib,
+        )
+        return stats_c_to_dict(st)
+
+
+__all__ = [
+    "NATIVE_LU_OK",
+    "NATIVE_LU_ERR_INVALID_ARGS",
+    "NATIVE_LU_ERR_SINGULAR",
+    "NATIVE_LU_ERR_STRUCTURALLY_SINGULAR",
+    "NATIVE_LU_ERR_NUMERIC",
+    "NATIVE_LU_ERR_OOM",
+    "NATIVE_LU_ERR_NOT_FACTORED",
+    "NATIVE_LU_ERR_NOT_SUPPORTED",
+    "NATIVE_LU_ERR_PANIC",
+    "ORDERING_MAP",
+    "SCALING_MAP",
+    "BTF_MAP",
+    "PRECISION_MAP",
+    "NativeLuOptionsC",
+    "NativeLuStatsC",
+    "NativeLuStats",
+    "NativeLuError",
+    "NativeLuInvalidArgsError",
+    "NativeLuSingularError",
+    "NativeLuStructurallySingularError",
+    "NativeLuNumericError",
+    "NativeLuOutOfMemoryError",
+    "NativeLuNotFactoredError",
+    "NativeLuNotSupportedError",
+    "NativeLuPanicError",
+    "NativeLuSolver",
+    "load_library",
+    "version",
+    "simd_level",
+    "last_error",
+]

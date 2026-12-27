@@ -1,0 +1,361 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.88in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[section]{placeins}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newcommand{\nlu}{\texttt{native-lu}}
+\newcommand{\nluver}{\texttt{native-lu 1.0.0}}
+\newcommand{\code}[1]{\texttt{#1}}
+\emergencystretch=2em
+
+\title{\textbf{\nluver: A Zero-Dependency Pure-Rust Hybrid BTF+KLU and AVX-512 Multifrontal General Unsymmetric Sparse Direct LU Solver}}
+
+\author{
+  Hugo Polloli\thanks{Corresponding author. Independent project, Lyon, France. Provenance, AI-assisted engineering disclosure, and non-affiliation notices appear in Section~\ref{sec:provenance}.}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+General unsymmetric sparse linear systems $Ax = b$ span two structurally opposite regimes: highly reducible, ultra-sparse graphs from SPICE circuit simulation and chemical process Jacobians, and large irreducible 2D/3D PDE meshes from computational fluid dynamics (CFD), semiconductor TCAD, and electromagnetics.
+Purely left-looking circuit solvers such as KLU achieve microsecond-class performance on reducible circuits via Dulmage-Mendelsohn Block Triangular Form (BTF) and Gilbert-Peierls LU, but suffer severe slowdowns on dense 3D supernodal fronts; conversely, purely supernodal or multifrontal solvers such as Intel MKL PARDISO, UMFPACK, SuperLU, and \code{faer} pay unnecessary graph-partitioning and dense-blocking overhead on reducible circuit blocks.
+We present \nluver, a pure-Rust, zero-dependency, multi-threaded general unsymmetric sparse direct LU solver ($P D_r A D_c Q = L U$, 48,252 lines in \code{src/} and 4,405 lines in \code{tests/}) independently implemented from published numerical linear algebra literature with zero external crate dependencies and zero copied third-party code.
+\nluver{} unifies Duff-Koster MC64 Job~5 maximum-product matching and Ruiz equilibration, iterative Tarjan SCC BTF decomposition, a KLU-style BTF dispatcher (singletons, contiguous-arena dense blocks $\le 64$, Gilbert-Peierls sparse LU with zero-DFS same-pivot refactorization, and multifrontal dispatch for dense irreducible blocks), COLAMD/AMD/parallel Multilevel Nested Dissection orderings, a Chase-Lev lock-free work-stealing DAG pool, rectangular supernodal multifrontal factorization with inter-nodal delayed pivoting, runtime-dispatched Zen~5 AVX-512 \code{24x8} FP64 and \code{48x8} FP32 microkernels, right-preconditioned \code{DD-GMRES-IR}, and opt-in mixed-precision FP32 factorization with FP64 GMRES-IR (\code{--precision fp32}).
+All benchmark comparisons on AMD Ryzen~7 9800X3D explicitly disclose that Intel oneMKL dispatches AVX2 kernels on this CPU (525.2 to 544.6~GFLOP/s 8T DGEMM versus 927.9 to 1,035.0~GFLOP/s for \nluver{} Zen~5 AVX-512 FP64 and 2,136.4 to 2,301.5~GFLOP/s FP32), report all five geometric-mean phases (analyze, factor, refactor, solve, total) overall and on large/hard matrices, and separate default FP64 from opt-in FP32-IR.
+On a 116-matrix SuiteSparse unsymmetric corpus (AMD Ryzen~7 9800X3D, sealed quiet-box 8T), default FP64 \nluver{} achieves 113/116 GOLD ($\eta \le 10^{-12}$, 99.1\% on 114 structurally nonsingular matrices, median $\eta = 1.80\times 10^{-16}$, rejecting 2 genuinely structurally singular matrices), beating MKL PARDISO 8T (AVX2 dispatch on AMD, 104/116 PASS) by $1.61\times$ geomean Total ($1.25\times$ median, $1.28\times$ summed wall time) / $1.81\times$ Factor / $1.89\times$ Refactor ($1.48\times$ / $2.03\times$ / $1.83\times$ on Large/Hard), NVIDIA RTX~3070 cuDSS by $3.83\times$ Total / $1.49\times$ Factor / $1.65\times$ Refactor, UMFPACK 1T by $2.38\times$ / $8.59\times$ / $12.39\times$, KLU 1T by $1.77\times$ / $7.63\times$ / $11.23\times$, \code{faer} 0.24.4 8T by $3.86\times$ / $15.72\times$ / $18.66\times$, and SciPy/SuperLU 1T by $3.43\times$ / $19.80\times$.
+To isolate algorithmic behavior from MKL's AVX2 dispatch on AMD, we independently benchmarked the same 116-matrix corpus on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, \code{MKL\_VERBOSE} confirming unthrottled Intel AVX-512 FP64 dispatch at 787.4 to 805.2~GFLOP/s median / 835.1~GFLOP/s peak 8T DGEMM): \nluver{} achieves 112/116 GOLD versus MKL's 104/116 PASS (102/116 GOLD) and is roughly even overall with unthrottled Intel MKL PARDISO 8T, leading in Factor ($1.17\times$, 62/102 wins), Refactor ($1.21\times$, 62/102 wins), Analyze ($1.15\times$), and geometric-mean Total ($1.12\times$; $1.28\times$ Total / $1.38\times$ Refactor on \code{smoke\_20}), while MKL wins 56/102 matrices in Total time (46/102 for \nluver), median Total ratio ($0.96\times$), summed wall time (30.5~s vs 25.6~s), Large/Hard Total ($0.92\times$), and Solve ($0.80\times$).
+Distributed as source-available, noncommercial software under the PolyForm Noncommercial License 1.0.0, \nluver{} provides a stable 16-symbol C-ABI v1.0, a zero-copy Python/SciPy drop-in (\code{splu}, \code{spsolve}, \code{factorized}), and an idiomatic Julia wrapper (\code{NativeLU.jl}).
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Direct factorization of general real unsymmetric sparse linear systems $Ax = b$ sits in the inner Newton-Raphson or implicit time-stepping loop of SPICE circuit simulators, semiconductor drift-diffusion (TCAD) solvers, chemical process simulators, Navier-Stokes CFD codes, and power-grid transient analysis.
+Unlike symmetric positive-definite or symmetric indefinite systems, general unsymmetric matrices exhibit arbitrary pattern asymmetry (including 100\% zero diagonals where $a_{ii} = 0$ for all $i$), entries spanning 10 to 25 orders of magnitude, and block-triangular reducibility that varies dramatically across application domains.
+
+Existing unsymmetric sparse direct solvers expose two structural gaps:
+\begin{itemize}
+  \item \textbf{Specialist regime split:} Circuit-oriented solvers such as SuiteSparse KLU~\cite{davis2010klu} combine Dulmage-Mendelsohn BTF~\cite{pothen1990btf} with Gilbert-Peierls left-looking LU~\cite{gilbert1988gp} to solve reducible SPICE graphs with minimal fill and zero-DFS refactorization, yet lack BLAS-3 supernodal kernels and become orders of magnitude slower on 3D TCAD or CFD meshes. Conversely, general supernodal and multifrontal solvers such as Intel MKL PARDISO~\cite{schenk2004pardiso}, UMFPACK~\cite{davis2004umfpack}, SuperLU~\cite{li2005superlu}, and Rust \code{faer} excel on large dense fronts but pay large symbolic and frontal overheads on reducible circuits.
+  \item \textbf{Dependency, ISA dispatch, and packaging friction:} Traditional high-performance C/Fortran solvers require vendor BLAS/LAPACK, METIS, and OpenMP runtimes. Moreover, on modern AMD Zen~5 processors supporting full-width 512-bit AVX-512F, Intel oneMKL restricts BLAS-3 dispatch to 256-bit AVX2, leaving half of the CPU's peak floating-point throughput unused.
+\end{itemize}
+
+\nluver{} addresses both gaps in a single, zero-dependency pure-Rust crate (\code{[dependencies]} empty in \code{Cargo.toml}).
+It computes
+\begin{equation}
+  P \, (D_r A D_c) \, Q = L \, U,
+  \label{eq:paqlu}
+\end{equation}
+automatically routing reducible matrices through a parallel BTF+KLU+multifrontal hybrid dispatcher and large irreducible matrices through a bottom-up rectangular AVX-512 multifrontal engine, while verifying normwise backward error
+\begin{equation}
+  \eta(x) = \frac{\|Ax - b\|_\infty}{\|A\|_\infty \|x\|_\infty + \|b\|_\infty}
+  \label{eq:berr}
+\end{equation}
+against the original unscaled matrix $A$ and targeting $\eta \le 10^{-12}$ (GOLD).
+
+\subsection{Provenance, Licensing, and AI-Assisted Engineering Disclosure}
+\label{sec:provenance}
+
+\nluver{} was independently implemented in Rust from published numerical linear algebra literature~\cite{amestoy1996amd,amestoy2001mumps,amestoy2004amd,arioli1989backward,ashcraft1989relaxed,carson2018gmresir,chase2005deque,davis2004colamd,davis2004umfpack,davis2006csparse,davis2010klu,duff1984unsym,duff2001mc64,fiduccia1982fm,george1973nd,gilbert1988gp,gilbert1994colcounts,goto2008gemm,higham2002accuracy,hopcroft1973matching,karypis1998metis,li2005superlu,liu1990etree,pothen1990btf,ruiz2001scaling,schenk2004pardiso,tarjan1972scc,vanzee2015blis}, with zero source code, headers, lookup tables, or binary artifacts copied or translated from SuiteSparse, SuperLU, MUMPS, Intel MKL PARDISO, METIS, BLIS, OpenBLAS, \code{faer}, or NVIDIA cuDSS.
+The core library comprises 48,252 lines in \code{src/} and 4,405 lines in \code{tests/}, distributed under the PolyForm Noncommercial License 1.0.0 (source-available, noncommercial; not OSI open-source; commercial use requires a separate license).
+
+\paragraph{AI-Assisted Engineering Disclosure.}
+No source code in \nluver{} was written by hand.
+Development followed a human-directed multi-agent AI engineering workflow: the human author owned project scope, architectural decisions, acceptance criteria, referee constraints, and review, while autonomous AI agents implemented the Rust modules, adversarial test suites, benchmark harnesses, figure scripts, and manuscript drafts.
+No external solver source code was provided in prompts or workspace context, though frontier models are trained on public software corpora and this workflow is not a formal legal clean-room isolation protocol.
+No independent external human audit or third-party reproduction has occurred yet.
+Every numerical and performance claim in this paper is backed by reproducible scripts, raw CSV logs, and external float64 backward-error verification against independent external solver binaries on the SuiteSparse Matrix Collection~\cite{davis2011suitesparse}.
+
+\section{Hybrid Solver Architecture}
+\label{sec:arch}
+
+Figure~\ref{fig:pipeline} illustrates the execution pipeline of \nluver, and Table~\ref{tab:arch_compare} compares its structural design against six widely used unsymmetric sparse direct solvers.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.45cm and 0.78cm,
+  box/.style={rectangle, draw=black!75, rounded corners=2pt, fill=blue!4, text width=3.05cm, align=center, font=\footnotesize, inner sep=4pt, minimum height=1.3cm},
+  kbox/.style={rectangle, draw=black!75, rounded corners=2pt, fill=green!6, text width=3.05cm, align=center, font=\footnotesize, inner sep=4pt, minimum height=1.3cm},
+  btfbox/.style={rectangle, draw=black!75, rounded corners=2pt, fill=orange!8, text width=3.05cm, align=center, font=\footnotesize, inner sep=4pt, minimum height=1.3cm},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!80}
+]
+  \node[box] (in) {0-based CSC\\ \code{CscMatrix}\\(validated)};
+  \node[box, right=of in] (mc64) {Preproc (\code{Auto})\\MC64 Job~5 Match\\+ Dual / Ruiz Scale};
+  \node[box, right=of mc64] (btf) {Tarjan SCC BTF\\Auto Bypass on\\Irreducible Meshes};
+  \node[btfbox, right=of btf] (klu) {BTF+KLU Path\\1x1, Dense $\le 64$,\\GP-LU + MF Blocks};
+  \node[box, right=of klu] (sol) {Solve + Refine\\Fwd/Back, $A^T$, Multi\\IR + \code{DD-GMRES-IR}};
+
+  \node[kbox, below=0.92cm of mc64] (ord) {Ordering (\code{Auto})\\COLAMD / AMD /\\Parallel Multilevel ND};
+  \node[kbox, right=of ord] (sym) {Symbolic Analysis\\Parallel Bucket Etree\\Relaxed Supernodes};
+  \node[kbox, right=of sym] (mf) {Multifrontal DAG\\Chase-Lev Pool +\\Nested 2D Fronts};
+  \node[kbox, right=of mf] (gemm) {AVX-512 Kernels\\\code{24x8} FP64 / \code{48x8} FP32\\Delayed Pivoting};
+
+  \draw[arr] (in) to (mc64);
+  \draw[arr] (mc64) to (btf);
+  \draw[arr] (btf) to node[midway, above=2pt, font=\scriptsize] {reducible} (klu);
+  \draw[arr] (klu) to (sol);
+  \draw[arr] (btf.south) -- ++(0,-0.38) -| node[pos=0.25, above=2pt, font=\scriptsize] {irreducible} (ord.north);
+  \draw[arr] (ord) to (sym);
+  \draw[arr] (sym) to (mf);
+  \draw[arr] (mf) to (gemm);
+  \draw[arr] (gemm.north) -- ++(0,0.32) -| (sol.south);
+\end{tikzpicture}%
+}
+\caption{Hybrid execution pipeline of \nluver. Reducible circuit and chemical graphs flow through the upper BTF+KLU path (with zero-DFS same-pivot refactorization and automatic multifrontal promotion for large dense blocks); irreducible CFD, TCAD, and FEM meshes flow through the lower AVX-512 supernodal multifrontal DAG path.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Architectural comparison of \nluver{} against six reference unsymmetric sparse direct solvers.}
+\label{tab:arch_compare}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llllllll@{}}
+\toprule
+Property & \nluver & MKL PARDISO & UMFPACK & KLU & SuperLU & \code{faer 0.24.4} & NVIDIA cuDSS \\
+\midrule
+Engine & Hybrid BTF+KLU+MF & Left-looking SN & Unsym.\ MF & BTF + GP-LU & Left-looking SN & Left-looking SN & GPU Supernodal \\
+BTF Decomp. & Auto Tarjan SCC & No & No & Yes (always) & No & No & No \\
+Preproc/Match & MC64 Job~5 + Ruiz & MC64 + Scale & Row/Col Scale & BTF Transversal & Opt.\ MC64 & None & Match + Scale \\
+Ordering & COLAMD/AMD/Par.\ ND & OpenMP ND & AMD/COLAMD & AMD/COLAMD & COLAMD/MMD & COLAMD & METIS / AMD (1T) \\
+Pivoting & Threshold + Delayed & Static + Perturb & Threshold & Threshold & Partial & Partial & Static / Partial \\
+Dense Kernel & AVX-512 \code{24x8}/\code{48x8} & AVX2 on AMD & Ext.\ BLAS-3 & None (sparse) & Ext.\ BLAS-3 & Rust SIMD & CUDA cuBLAS \\
+Parallelism & Chase-Lev + 2D & OpenMP & 1T (or BLAS) & 1T & 1T & Rayon & GPU + 1T host \\
+Refactor Fast & Zero-DFS GP + Reuse & Phase~22 Reuse & Numeric Reuse & Same-Pivot GP & None (SciPy) & Numeric Reuse & GPU Refactor \\
+Refinement & IR + DD-GMRES-IR & CGS / IR & Classical IR & None & None (SciPy) & External & GPU IR \\
+Mixed FP32 & Opt-in FP32+GMRES & No (sep.\ API) & No & No & No & No & No \\
+Dependencies & Zero (Pure Rust) & Intel oneMKL & C + BLAS & C & C + BLAS & Rust crates & CUDA Toolkit \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Core Algorithms and Implementation}
+\label{sec:algos}
+
+\subsection{MC64 Job 5 Matching and Ruiz Equilibration}
+\label{sec:mc64}
+
+Before ordering or BTF decomposition, \code{src/preproc/mc64.rs} computes a maximum-product bipartite matching $P_m$ and positive dual scaling vectors $D_r, D_c$ satisfying $|(D_r A D_c)_{P_m(j), j}| = 1$ on every matched diagonal and $|(D_r A D_c)_{i, j}| \le 1 + 10^{-12}$ everywhere~\cite{duff2001mc64}.
+To eliminate analysis bottlenecks on well-conditioned and large graphs, our implementation layers four stages:
+\begin{enumerate}
+  \item \textbf{O(nnz) diagonal fast path:} If every column already attains its maximum magnitude on the diagonal, matching is skipped immediately.
+  \item \textbf{Ratio-domain Phase 1 and lazy log costs:} Instead of computing $\ln |a_{ij}|$ for every matrix entry up front, Phase 1 computes initial row duals in the ratio domain $r_i = \max_j |a_{ij}| / c_{\max,j}$, runs greedy tight-edge matching (typically matching 85\% to 98\% of columns in one pass), and evaluates logarithmic costs lazily per column only when touched by Dijkstra.
+  \item \textbf{Hopcroft-Karp tight-edge augmentation:} Runs $O(|E_{\text{tight}}|\sqrt{n})$ maximum matching on the zero-slack subgraph with zero dual edits~\cite{hopcroft1973matching}.
+  \item \textbf{Indexed-heap shortest augmenting paths with fallback warm-start:} Resolves remaining unmatched columns via a zero-slack queue paired with a compact \code{u32} indexed binary min-heap, Hall-component \code{dead\_row} pruning for exact structural singularity detection (\code{LuError::StructurallySingular}), and an edge-scan budget ($40 \cdot \text{nnz} + 200{,}000$) that triggers a 4-sweep Ruiz warm-start only on extreme-spread TCAD matrices where unwarmed Dijkstra would stall. A thread-local reusable \code{Mc64Workspace} eliminates cold page faults across repeated \code{analyze()} calls.
+  \item \textbf{Parallel single-barrier Ruiz equilibration (\code{src/preproc/equilibrate.rs}):} For matrices already possessing a strong zero-free diagonal, \code{ScalingMode::Auto} reuses Pass-0 row/column norms and executes branchless \code{fmax\_fast} sweeps across a single scoped thread barrier (\code{nnz >= 250,000}, capped at 4 sweeps with tolerance $0.05$ in \code{Auto} mode), achieving bit-identical scaling to serial Ruiz while cutting preprocessing overhead on large CFD meshes by $6\times$ to $9\times$.
+\end{enumerate}
+
+\subsection{BTF Decomposition and Hybrid KLU + Multifrontal Dispatch}
+\label{sec:btf}
+
+On the directed graph of $P_m A$, \code{src/ordering/btf.rs} runs an iterative (stack-safe for $n > 10^6$) Tarjan strongly connected components pass~\cite{tarjan1972scc,pothen1990btf} to form a strictly block-upper-triangular permutation $A_{\text{btf}}$.
+Under \code{BtfMode::Auto}, a conservative $O(\min(n, 2048))$ sampled pre-screen skips Tarjan traversal on dense symmetric-pattern PDE meshes ($\ge 99\%$ symmetry, average degree $\ge 15$, identity matching), and BTF extraction is bypassed whenever the largest block exceeds $85\%$ of $n$ with $\le 5\%$ singletons.
+
+When BTF exposes reducible structure, \code{src/numeric/klu\_block.rs} extracts unscaled diagonal blocks into an \code{Arc}-shared \code{KluBlockPlan} (eliminating deep copies on fresh \code{factor()} via \code{bind\_source\_values} and preventing global 20-decade off-diagonal scaling from distorting independent diagonal blocks), then dispatches every diagonal block $B_k$ to the optimal engine for its size and density:
+\begin{itemize}
+  \item $1\times 1$ singletons execute in a tight scalar reciprocal loop with zero heap allocations.
+  \item Small blocks ($2 \le d \le 64$) apply per-block local row equilibration (\code{dense\_row\_scale\_arena}) and execute column-major partial-pivoting dense LU inside one flat contiguous arena (\code{dense\_lu\_arena} + \code{dense\_ipiv\_arena}), tracking per-entry magnitude \code{entry\_mag} on the stack to distinguish exact catastrophic cancellation (rank deficiency) from legitimate small physical entries.
+  \item Sparse irreducible blocks run Gilbert-Peierls left-looking sparse LU (\code{src/numeric/gp\_lu.rs}) with an iterative $O(\text{flops})$ topological DFS reach, unified timestamp marking, threshold pivoting ($u = 0.1$), strict singular cancellation checks under default \code{small\_pivot\_tol = 0.0}, and a zero-DFS \code{refactor\_same\_pivots()} fast path that reuses stored pivot structure and automatically falls back to full pivoting if pivot growth violates stability.
+  \item Large dense irreducible blocks ($d > 256$ with high degree or fill estimate) apply local per-block MC64 equilibration in parallel across blocks (\code{preanalyze\_mf\_block}) and promote automatically to the parallel AVX-512 multifrontal engine, combining KLU's BTF efficiency with BLAS-3 supernodal speed inside hybrid graphs.
+\end{itemize}
+
+\subsection{Fill-Reducing Orderings and Parallel Symbolic Analysis}
+\label{sec:ordering}
+
+For irreducible blocks and non-BTF matrices, \code{src/ordering/} provides pure-Rust COLAMD~\cite{davis2004colamd}, AMD on $G(P_m A + (P_m A)^T)$~\cite{amestoy1996amd,amestoy2004amd}, and parallel Multilevel Nested Dissection (ND)~\cite{george1973nd,fiduccia1982fm,karypis1998metis} with exact identical-adjacency graph compression.
+\code{OrderingStrategy::Auto} inspects pattern symmetry and twin-compressed average degree: sparse circuit/power graphs (compressed degree $< 5.0$) probe AMD fill before invoking ND, while 2D/3D mesh-like graphs dispatch directly to parallel ND.
+
+Symbolic analysis (\code{src/symbolic/}) builds the elimination tree~\cite{liu1990etree}, runs deterministic \code{std::thread::scope} nnz-balanced parallel edge bucketing for graphs with $\text{nnz} \ge 250{,}000$, computes exact Gilbert-Ng-Peyton column counts~\cite{gilbert1994colcounts}, and forms relaxed supernodes (\code{supernode\_relax = 16})~\cite{ashcraft1989relaxed}.
+Mapping original CSC entries into permuted supernode slots (\code{UnsymPermMap::build\_par}) uses $O(1)$ thread-local marker arrays rather than binary searches, parallelized across supernodes.
+
+\subsection{Rectangular Multifrontal Engine, Chase-Lev DAG Pool, and AVX-512 Microkernels}
+\label{sec:mf_simd}
+
+For each supernode $s$ with $k_f$ fully summed rows and columns, \code{src/numeric/multifrontal.rs} assembles a 64-byte aligned column-major rectangular front $F \in \mathbb{R}^{m_f \times n_f}$:
+\begin{equation}
+  F = \begin{pmatrix} F_{11} & F_{12} \\ F_{21} & F_{22} \end{pmatrix}
+  \;\longrightarrow\;
+  \begin{pmatrix} L_{11} \backslash U_{11} & U_{12} \\ L_{21} & S_{22} \end{pmatrix},
+  \qquad S_{22} = F_{22} - L_{21} U_{12}.
+\end{equation}
+Threshold partial pivoting ($|F_{p,j}| \ge u \max_{i \ge j} |F_{i,j}|$, default $u = 0.1$, paired with a dynamic delayed-pivot anti-bloat guard on large fronts $m_f \ge 512$) eliminates $k_{\text{elim}} \le k_f$ pivots inside the front; any pivot failing the threshold is delayed verbatim into the contribution block $S_{22}$ and promoted to the parent front~\cite{duff1984unsym,amestoy2001mumps}.
+Under the default \code{small\_pivot\_tol = 0.0}, structurally singular matrices are rejected via exact bipartite matching (\code{LuError::StructurallySingular}) and numerically singular detection is tolerance-based (\code{LuError::Singular}, matching standard direct solvers such as SuperLU/SciPy) across all four interfaces (Rust, CLI, C-ABI, Python), with small-pivot perturbation strictly opt-in.
+Key engineering mechanisms include:
+\begin{itemize}
+  \item \textbf{Lock-free DAG and nested 2D parallelism (\code{src/parallel/dag\_pool.rs}):} Independent tree branches run concurrently via a Chase-Lev work-stealing pool~\cite{chase2005deque}. Matrices below $2.0\times 10^6$ symbolic flops execute inline on 1 thread with zero pool wakeup overhead; giant root fronts ($m_f \ge 128$) defer to top-level 8-core parallelism, and large non-root fronts ($m_f \ge 256$) engage idle-aware nested 2D tiling across panel LU, TRSM, and Schur GEMM.
+  \item \textbf{Memory and L3 V-Cache residency:} Single-child chains with $n_{\text{cb}} \ge 384$ use \code{DirectDense} zero-pack handoff; contiguous index runs in extend-add execute vectorized \code{vaddpd}; front zeroing switches from temporal AVX-512 stores (\code{vmovupd}) below 80~MiB to non-temporal streaming stores (\code{vmovntpd}) above 80~MiB to match the 96~MiB 3D V-Cache of Zen~5; and reusable \code{FactorWorkspace} slabs eliminate Windows page faults across \code{refactor\_values()} calls.
+  \item \textbf{Runtime-dispatched BLIS-style SIMD microkernels (\code{src/kernel/gemm\_avx512.rs}):} Compiles cleanly for baseline \code{x86-64} while dispatching at runtime via \code{is\_x86\_feature\_detected!} across:
+    \begin{itemize}
+      \item AVX-512 (\code{avx512f,fma}): \code{24x8} FP64 (24 ZMM accumulators, 8x K-unroll) and \code{48x8} FP32 (768 FLOPs/K-step, 8x K-unroll) register-blocked microkernels~\cite{goto2008gemm,vanzee2015blis} with in-register \code{8x8} transpose packers for NN and TN layouts.
+      \item AVX2 (\code{avx2,fma}): \code{8x6} FP64 and \code{16x6} FP32 YMM microkernels.
+      \item Portable scalar fallback: \code{4x4} register-blocked cache-tiled microkernels.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Solves, DD-GMRES-IR, and Opt-In Mixed-Precision FP32-IR}
+\label{sec:solve_fp32}
+
+\code{src/numeric/solve.rs} executes forward/backward solves ($Ax = b$), zero-refactor transpose solves ($A^T x = b$), and column-major multi-RHS BLAS-3 solves ($AX = B$) using a caller-owned zero-allocation \code{SolveWorkspace}.
+Every solve checks the exact FP64 normwise backward error~\eqref{eq:berr} against the unscaled matrix $A$~\cite{arioli1989backward,higham2002accuracy}.
+If $\eta > \code{ir\_tol}$ (default $10^{-12}$), classical FP64 iterative refinement runs first, automatically escalating to Carson-Higham right-preconditioned equilibrated \code{DD-GMRES-IR}~\cite{carson2018gmresir} with compensated double-double residuals (and automatic unequilibrated GMRES fallback when extreme 20-decade row scaling masks unweighted residual stagnation).
+
+Opt-in mixed-precision factorization (\code{PrecisionMode::Fp32Ir}, \code{--precision fp32}, \code{src/numeric/fp32.rs}) equilibrates $D_r A D_c$ in FP64, factors multifrontal slabs in FP32 via the \code{48x8} AVX-512 SGEMM kernel, dynamically normalizes tiny residual vectors by $\|r\|_\infty$ during FP32 triangular solves to avoid subnormal underflow, and refines in FP64 via \code{DD-GMRES(20)-IR} to recover $\eta \le 10^{-12}$ accuracy.
+Default FP64 and opt-in FP32-IR are strictly separated in all APIs, benchmarks, and figures.
+
+\section{Hardware Roofline and Intel MKL AMD AVX2 Dispatch Disclosure}
+\label{sec:roofline}
+
+All CPU experiments run on an AMD Ryzen~7 9800X3D (8 cores / 16 threads, Zen~5 microarchitecture, dual 512-bit FMA execution units per core, 96~MiB 3D V-Cache L3, 64~GB DDR5 RAM, native Windows~11).
+At 5.2~GHz all-core boost, the architectural 8-core peak is 1,331.2~GFLOP/s in FP64 AVX-512 (166.4~GFLOP/s per core) and 2,662.4~GFLOP/s in FP32 AVX-512 (332.8~GFLOP/s per core), whereas 256-bit AVX2 execution is architecturally capped at half that rate: 665.6~GFLOP/s (83.2~GFLOP/s per core) in FP64.
+
+\paragraph{Mandatory Intel MKL AMD AVX2 Disclosure and Cross-Vendor Xeon Verification.}
+On AMD Ryzen~7 9800X3D, Intel oneMKL 2026.3 dispatches 256-bit AVX2 \code{cblas\_dgemm} kernels rather than Zen~5 512-bit AVX-512.
+On our sealed pinned-8C Ryzen~7 9800X3D measurement (\code{benches/mkl\_dgemm\_amd\_cap.json}), Intel MKL achieves 75.9 to 77.6~GFLOP/s (1T) and 525.2 to 544.6~GFLOP/s (8T), whereas \nluver{}'s Zen~5 AVX-512 \code{dgemm\_sub} achieves 132.4 to 143.2~GFLOP/s (1T, 86.1\% of peak) and 927.9 to 1,035.0~GFLOP/s (8T, 77.7\% of peak, $1.90\times$ to $1.94\times$ MKL), and \code{sgemm\_sub} achieves 293.1 to 300.9~GFLOP/s (1T, 90.4\% of peak) and 2,136.4 to 2,301.5~GFLOP/s (8T, 86.4\% of peak).
+Consequently, AMD 9800X3D comparisons against Intel MKL PARDISO 8T reflect both algorithmic differences and MKL's 2x vector-width dispatch difference.
+To separate the two effects rigorously, we also evaluated \nluver{} against Intel oneMKL 2026.3 on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, Ubuntu 24.04 LTS, \code{benches/intel\_xeon\_8581c/}), where \code{MKL\_VERBOSE=1} confirms unthrottled Intel AVX-512 FP64 dispatch delivering 110.8 to 112.9~GFLOP/s (1T) and 778.7 to 835.1~GFLOP/s (8T, $+51.5\%$ over MKL on AMD).
+Figure~\ref{fig:roofline} visualizes both the Zen~5 roofline and the measured AMD versus Intel Xeon MKL throughput gap.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_roofline.pdf}
+\caption{Hardware roofline and measured dense kernel utilization on AMD Ryzen~7 9800X3D (8 cores, Zen~5 AVX-512 vs 256-bit AVX2 ceiling). Intel oneMKL dispatches AVX2 kernels on this CPU (50\% of Zen~5 AVX-512 peak).}
+\label{fig:roofline}
+\end{figure}
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\subsection{Benchmark Corpus and Verification Protocol}
+\label{sec:methodology}
+
+We evaluate \nluver{} across 116 real square unsymmetric matrices from the SuiteSparse Matrix Collection~\cite{davis2011suitesparse} (\code{benches/manifest\_unsym\_100.json}), spanning five industrial domains: Circuits / SPICE (30 matrices), CFD (26), Chemical Process Simulation (22), Power / EM / Structural (21), and Semiconductor TCAD (17), grouped into small ($n < 10{,}000$: 42 matrices), medium ($10{,}000 \le n < 100{,}000$: 43 matrices), and large ($n \ge 100{,}000$: 31 matrices) tiers.
+Every solver is invoked in an isolated subprocess with per-solver timeouts of 60~s for \nluver{} and MKL PARDISO 8T on AMD, 30~s for KLU, UMFPACK, \code{faer}, and SciPy/SuperLU on AMD, and 45~s for both solvers on Intel Xeon (with 1 warmup pass, timed analyze/factor/refactor/solve phases, and 10 timed refactor iterations for \nluver{} versus 3 for MKL on Intel Xeon), using identical deterministic ground truth $x_{\text{true}}[i] = \sin(0.7i + 1.0) + 0.5\cos(0.3i)$, $b = A x_{\text{true}}$.
+Solution vectors from Rust binaries (\nluver{} and \code{faer}) are dumped in raw little-endian \code{f64} (\code{--dump-x}) and verified independently in Python \code{float64} against the raw Matrix Market file: GOLD requires $\eta \le 10^{-12}$ and PASS requires $\eta \le 10^{-10}$.
+
+Reference baselines are configured for fair unsymmetric accuracy and speed:
+\begin{itemize}
+  \item \textbf{Intel MKL PARDISO 8T:} \code{mtype = 11}, \code{iparm[1] = 3} (parallel OpenMP Nested Dissection), \code{iparm[7] = 2} max IR steps (a 2-step iterative refinement cap, compared to \nluver{}'s default of up to 5 classical IR steps plus GMRES-IR fallback), \code{iparm[9] = 13} ($10^{-13}$ perturbation), \code{iparm[10] = 1} (scaling), \code{iparm[12] = 1} (MC64 matching), \code{iparm[34] = 1} (0-based CSR), \code{MKL\_DYNAMIC=FALSE} (MKL dispatches AVX2 kernels on the AMD host as disclosed in Section~\ref{sec:roofline}).
+  \item \textbf{SuiteSparse UMFPACK 1T and KLU 1T:} \code{kvxopt.umfpack} and \code{kvxopt.klu} with \code{OPENBLAS\_NUM\_THREADS=1}, reporting separate symbolic, numeric, refactor, and solve timings.
+  \item \textbf{\code{faer} 0.24.4 8T:} Standalone Rust sparse LU binary (\code{benches/faer\_baseline/}), Rayon 8T, verified externally via \code{--dump-x}.
+  \item \textbf{SciPy / SuperLU 1T:} \code{scipy.sparse.linalg.splu} (symbolic analysis folded into factor; refactor unavailable).
+  \item \textbf{NVIDIA cuDSS (RTX 3070 8~GB):} General unsymmetric (\code{"G"}) via Julia \code{CUDSS.jl} (\code{ir\_n\_steps = 2}, 1T host analysis, H2D transfer excluded).
+\end{itemize}
+
+\subsection{Performance Profiles, Domain Breakdown, Cross-Platform Xeon Results, and Accuracy}
+\label{sec:results}
+
+Tables~\ref{tab:overall_perf}, \ref{tab:h2h_speedups}, \ref{tab:domain_breakdown}, and~\ref{tab:intel_xeon_compare} report the complete 5-phase geometric mean timings and paired head-to-head speedups generated programmatically from the final sealed AMD Ryzen~7 9800X3D CSV (\code{benches/results\_116\_v10.csv}, \code{benches/bench\_env\_v10.json} verifying \code{quiet\_verified = true} and \code{pinned\_physical\_8c = true}) and the unthrottled Intel Xeon Platinum 8581C CSVs (\code{benches/intel\_xeon\_8581c/lu\_116\_intel.csv} and \code{lu\_smoke20\_intel.csv}).
+On AMD Ryzen~7 9800X3D, default FP64 \code{native-lu 8T} reaches 113/116 GOLD (99.1\% of the 114 structurally nonsingular matrices; median $\eta = 1.80\times 10^{-16}$), rejecting both genuinely structurally singular SuiteSparse matrices (\code{bips07\_3078} rank 21,126/21,128 and \code{bauru5727} rank 40,364/40,366) and timing out only on \code{cage12} (where MKL PARDISO 8T also times out at 60~s).
+Across 102 common PASS pairs on AMD, \code{native-lu 8T} beats MKL PARDISO 8T (which dispatches AVX2 kernels on this CPU) by $1.61\times$ geomean Total ($1.25\times$ median, $1.28\times$ summed wall time at 28.1~s vs 36.1~s; $1.43\times$ Analyze, $1.81\times$ Factor, $1.89\times$ Refactor, $1.78\times$ Solve; winning 77/102 Total, 75/102 Factor, 80/102 Refactor), and leads the 54-matrix Large/Hard subset ($n = 47$ common) by $1.48\times$ Total / $2.03\times$ Factor / $1.83\times$ Refactor.
+Against the other 6 reference baselines on AMD, \code{native-lu 8T} outperforms RTX~3070 cuDSS by $3.83\times$ Total / $1.49\times$ Factor / $1.65\times$ Refactor ($2.86\times$ / $1.09\times$ / $1.15\times$ on Large/Hard), UMFPACK 1T by $2.38\times$ / $8.59\times$ / $12.39\times$, KLU 1T by $1.77\times$ / $7.63\times$ / $11.23\times$, \code{faer} 0.24.4 8T by $3.86\times$ / $15.72\times$ / $18.66\times$, and SciPy/SuperLU 1T by $3.43\times$ / $19.80\times$.
+Opt-in FP32-IR (\code{--precision fp32}) solves 112/116 GOLD (median $\eta = 2.65\times 10^{-16}$) and accelerates same-pattern refactorization by $1.16\times$ overall and $1.28\times$ on the Large/Hard subset over FP64.
+
+Table~\ref{tab:intel_xeon_compare} reports the cross-platform Intel Xeon Platinum 8581C verification with unthrottled Intel AVX-512 FP64 MKL dispatch (45~s timeout; 10 timed refactor iterations for \nluver{} vs 3 for MKL): overall performance is roughly even with unthrottled Intel MKL PARDISO.
+On Xeon 8581C, \code{native-lu 8T} achieves 112/116 GOLD versus MKL's 104/116 PASS (102/116 GOLD, 11 backward-error failures on MKL under MKL's \code{iparm[7]=2} refinement cap), leading in Factor ($1.17\times$, 62/102 wins), Refactor ($1.21\times$, 62/102 wins), Analyze ($1.15\times$), and geometric-mean Total ($1.12\times$), whereas MKL wins 56/102 matrices in Total time (46/102 for \code{native-lu 8T}), leads in median Total ratio ($0.96\times$), summed wall time across 102 common PASS matrices (30.5~s vs 25.6~s), Large/Hard Total ($0.92\times$), Solve ($0.80\times$), and TCAD total time ($0.78\times$).
+On the Large/Hard Xeon subset ($n = 44$), \code{native-lu 8T} leads unthrottled MKL on Factor ($1.12\times$) and Refactor ($1.11\times$) while trailing on Analyze ($0.93\times$), Solve ($0.60\times$), and Total ($0.92\times$).
+On \code{smoke\_20} (20/20 GOLD for both), \code{native-lu 8T} leads unthrottled MKL by $1.28\times$ Total, $1.40\times$ Analyze, $1.10\times$ Factor, and $1.38\times$ Refactor ($0.92\times$ Solve).
+
+Figure~\ref{fig:dolan_more} presents Dolan-Mor\'e performance profiles~\cite{dolan2002profiles} across Total, Pure Factor, and Same-Pattern Refactor wall times on the 9-solver AMD sealed sweep.
+Figure~\ref{fig:domains} breaks down geometric-mean Total and Factor times across all five domains, demonstrating why the hybrid BTF+KLU + AVX-512 multifrontal architecture avoids the failure modes of specialist solvers: pure-KLU loses orders of magnitude on TCAD and CFD meshes, whereas pure-supernodal solvers pay substantial overhead on reducible circuit and chemical Jacobians.
+Figure~\ref{fig:accuracy} plots the empirical backward-error CDF against the $\eta \le 10^{-12}$ GOLD threshold alongside the FP64 versus opt-in FP32-IR factor speedup distribution.
+
+\IfFileExists{figures/generated_tables.tex}{\input{figures/generated_tables.tex}}{}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_dolan_more.pdf}
+\caption{Dolan-Mor\'e performance profiles for Total, Pure Factor, and Same-Pattern Refactor times. Default FP64 (\code{native-lu 8T}) is plotted solid; opt-in FP32-IR is plotted dashed. Intel MKL PARDISO 8T dispatches AVX2 kernels on this Ryzen~7 9800X3D host.}
+\label{fig:dolan_more}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_domain_breakdown.pdf}
+\caption{Geometric-mean Total and Pure Factor times by application domain (log scale). On circuit matrices, KLU 1T leads \code{native-lu 8T} in Total time ($0.92\times$, \code{native-lu} winning 5/24, median $0.66\times$) due to lower symbolic analysis overhead, whereas \code{native-lu 8T} leads KLU in Factor ($3.64\times$) and Refactor ($6.17\times$) on circuits and outperforms specialist solvers across the remaining four domains.}
+\label{fig:domains}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_accuracy_fp32.pdf}
+\caption{(a) Empirical cumulative distribution of externally verified normwise backward error $\eta$ relative to the $10^{-12}$ GOLD threshold. (b) Opt-in FP32-IR versus default FP64 same-pattern refactor speedup as a function of FP64 refactor cost ($1.16\times$ overall, $1.28\times$ on Large/Hard).}
+\label{fig:accuracy}
+\end{figure}
+
+\section{Adversarial Red-Team Verification, Cross-ISA Audit, and Ecosystem Interfaces}
+\label{sec:ecosystem}
+
+\nluver{} exports a 16-symbol C-ABI v1.0 (\code{include/native\_lu.h}, \code{sizeof(NativeLuOptions) = 64}, \code{sizeof(NativeLuStats) = 136}) wrapping every Rust entry point in \code{std::panic::catch\_unwind} and supporting both \code{int32\_t} and \code{int64\_t} CSC indices.
+Thin zero-copy bindings target Python/SciPy (\code{python/native\_lu/scipy\_dropin.py}: \code{splu}, \code{spsolve}, \code{factorized}, \code{NativeSuperLU}) and Julia (\code{adapters/\allowbreak julia/\allowbreak NativeLU.jl}).
+
+On the frozen v1.0.0 codebase (\code{rustc 1.100.0}, 0 compiler warnings, strictly 0 external crate dependencies verified across \code{Cargo.toml}, \code{Cargo.lock}, and \code{cargo metadata}), all 144 fresh-clone release tests pass (119 unit, 7 BTF/MC64, 5 correctness, 3 FFI/Python, 5 kernel accuracy/throughput, and 5 adversarial red-team gates in \code{tests/redteam\_adversarial.rs}; plus 5 \code{\#[ignore]} tests covering 3 microbenchmarks and 2 optional SuiteSparse \code{.mtx} suites including 20/20 \code{smoke\_20} GOLD; full log in \code{audit\_v10/REDTEAM\_REPORT.md}).
+Red-team testing caught and resolved four pre-freeze defects: a failed-refactor state clobbering panic (RT-01), silent pivot perturbation on rank-deficient matrices under the old \code{1e-13} default (RT-02, resolved by making \code{small\_pivot\_tol = 0.0} tolerance-based singular rejection the default across all four interfaces), unvalidated non-finite RHS vectors in Rust \code{LuSolver::solve*} (RT-03), and an \code{avx512dq} feature-detection mismatch in \code{c\_api.rs} (RT-04).
+Table~\ref{tab:redteam} summarizes the final verified red-team and cross-ISA audit gates.
+
+\begin{table}[htbp]
+\centering
+\caption{Final Gen-3 adversarial red-team, singular rejection, memory-leak, and cross-ISA audit results on frozen \nluver{} (\code{audit\_v10/REDTEAM\_REPORT.md}).}
+\label{tab:redteam}
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+Verification Gate & Scope & Measured Result \\
+\midrule
+Gate 1: Singular / Rank-Deficient & Empty row/col, Hall violation, duplicate rows/cols, rank-def.\ 64/256 & Structural rejected; tolerance-based numeric \code{Err(Singular)} under default \code{tol=0.0} \\
+Gate 2: Zero-Diag \& 50-Decade & 100\% zero-diag perm/cycle/saddle + $10^{-25}$ to $10^{25}$ scaling & 100\% GOLD ($\eta \le 10^{-12}$) across all 20 matrix $\times$ solver pairs \\
+Gate 3: Pathological \& Non-Finite & $n \in \{0,1,2\}$, star hub $n=2000$, nilpotent, \code{NaN}/\code{Inf} in $A, b$ & GOLD on valid shapes; clean error rejection on bad inputs \\
+Gate 4A: Concurrent C-ABI Stress & 16 OS threads $\times$ 200 cycles (\code{i32}/\code{i64}, FP64/FP32, aliases) & 3,200/3,200 lifecycles, 0 panics, 0 races, 100\% GOLD \\
+Gate 4B: 1,000-Cycle RSS Audit & Win32 \code{K32GetProcessMemoryInfo}, $n=400$, MF/BTF/FP32-IR & 900-cycle post-warmup delta: WS $+0.39$ to $+0.71$~MB, Priv $+0.32$ to $+1.03$~MB \\
+Gate 5: 10-Step Refactor Mutation & Sign flips, zeroed pivots, $10^{\pm 6}$ jumps, rank drop + recovery & Clean rejection on rank drop, zero-panic recovery, 100\% GOLD on 9 valid steps \\
+4-Interface Singular Audit & Rust, CLI, C-ABI \code{native\_lu.dll}, Python \code{scipy\_dropin.py} & 60/60 PASS (0 failures under default and explicit \code{small\_pivot\_tol=0.0}) \\
+Cross-ISA \& Assembly Audit & \code{x86-64}, \code{x86-64-v3}, \code{native} release builds & 118/118 unit + 20/20 \code{smoke\_20} GOLD ($\eta \le 5.69\times 10^{-13}$); 0 VEX/EVEX leaks \\
+Zero-Dependency Audit & \code{Cargo.toml}, \code{Cargo.lock}, \code{cargo metadata} & Strictly 0 external crates \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Limitations and Open Engineering Items}
+\label{sec:limits}
+
+\begin{enumerate}
+  \item \textbf{MKL AMD AVX2 dispatch asymmetry and Xeon comparison:} Benchmarks on Ryzen~7 9800X3D compare native Zen~5 AVX-512 against Intel MKL's AVX2 dispatch on this CPU (geomean $1.61\times$, median $1.25\times$, summed time $1.28\times$); on Intel Xeon Platinum 8581C (unthrottled Intel AVX-512 FP64 dispatch, 45~s timeout, 10 native vs 3 MKL refactor repeats), \nluver{} is roughly even overall ($1.12\times$ geomean Total, $1.17\times$ Factor, $1.21\times$ Refactor, 62/102 Factor/Refactor wins), while MKL wins 56/102 matrices in Total time (median $0.96\times$, summed time 30.5~s vs 25.6~s), Large/Hard Total ($0.92\times$), single-RHS triangular solve ($0.80\times$, $0.60\times$ on Large/Hard), and TCAD total time ($0.78\times$). In addition, MKL uses \code{iparm[7]=2} (2-step IR cap) versus \nluver{}'s default of up to 5 classical IR steps plus GMRES-IR.
+  \item \textbf{Timeouts and tolerance-based singularity boundary on \code{rim}:} Both \nluver{} and MKL PARDISO 8T time out on \code{cage12} (60~s on AMD, 45~s on Intel; KLU, UMFPACK, \code{faer}, and SuperLU use a 30~s timeout on AMD). On Linux Xeon 8581C (\code{rustc 1.101.0}), severely ill-conditioned \code{rim} hits the default tolerance-based singular check (a numerical edge case, giving 112/116 GOLD), whereas Windows 9800X3D (\code{rustc 1.100.0}) solves \code{rim} to $\eta = 6.82\times 10^{-21}$ GOLD (113/116); MKL fails \code{rim} backward error on both hosts ($\eta = 2.75\times 10^{-10}$ on AMD, $1.52\times 10^{-9}$ on Intel).
+  \item \textbf{Real matrices only:} Complex-valued general matrices are out of scope for v1.0.0.
+  \item \textbf{Opt-in FP32-IR scope:} Mixed-precision FP32 factorization accelerates same-pattern refactorization ($1.16\times$ overall, $1.28\times$ on Large/Hard), but adds GMRES-IR solve overhead ($1.41\times$ slower solve) and should not be enabled on small, BTF-dominated, or severely ill-conditioned ($\kappa(A) > 10^7$) systems.
+  \item \textbf{Licensing:} Distributed under the PolyForm Noncommercial License 1.0.0 (source-available, noncommercial; commercial use requires a separate license).
+\end{enumerate}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

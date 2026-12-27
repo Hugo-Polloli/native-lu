@@ -1,0 +1,2375 @@
+{
+  "n_matrices": 116,
+  "n_large_hard": 54,
+  "large_hard_matrices": [
+    "2D_54019_highK",
+    "ASIC_100k",
+    "ASIC_320ks",
+    "FEM_3D_thermal2",
+    "TSOPF_RS_b300_c1",
+    "av41092",
+    "barrier2-1",
+    "bayer01",
+    "bbmat",
+    "bcircuit",
+    "cage11",
+    "cage12",
+    "circuit_2",
+    "circuit_4",
+    "crashbasis",
+    "dc1",
+    "ecl32",
+    "epb3",
+    "g7jac100",
+    "g7jac160",
+    "g7jac200",
+    "hcircuit",
+    "hvdc2",
+    "lhr34",
+    "lhr71",
+    "lung2",
+    "mac_econ_fwd500",
+    "mark3jac120",
+    "mosfet2",
+    "ns3Da",
+    "para-4",
+    "poisson3Db",
+    "pre2",
+    "rajat20",
+    "rajat21",
+    "rajat24",
+    "rajat29",
+    "rma10",
+    "scircuit",
+    "shyy161",
+    "sinc12",
+    "sinc15",
+    "sme3Dc",
+    "ss1",
+    "stomach",
+    "thermomech_dK",
+    "tmt_unsym",
+    "torso2",
+    "trans4",
+    "transient",
+    "twotone",
+    "venkat01",
+    "xenon1",
+    "xenon2"
+  ],
+  "source_csvs": [
+    "results_116_v10.csv"
+  ],
+  "run_tags": [
+    "v1.0.0_sealed"
+  ],
+  "solvers": {
+    "native_lu_8t": {
+      "count": 116,
+      "pass": 113,
+      "gold": 113,
+      "timeout": 1,
+      "fail": 3,
+      "median_berr": 1.804e-16,
+      "max_berr": 5.948e-13,
+      "geomean_ms": {
+        "analyze_ms": 43.63481759213791,
+        "factor_ms": 11.080102391783313,
+        "refactor_ms": 7.56244274562816,
+        "solve_ms": 2.665469035666039,
+        "total_ms": 62.20969228528219
+      },
+      "large_hard_pass": 53,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 179.20796239706007,
+        "factor_ms": 57.452943414875094,
+        "refactor_ms": 46.657606943032555,
+        "solve_ms": 15.885520375567076,
+        "total_ms": 286.12260397747076
+      }
+    },
+    "native_lu_8t_fp32": {
+      "count": 116,
+      "pass": 112,
+      "gold": 112,
+      "timeout": 2,
+      "fail": 4,
+      "median_berr": 2.6535e-16,
+      "max_berr": 7.696e-13,
+      "geomean_ms": {
+        "analyze_ms": 42.76745000910857,
+        "factor_ms": 15.599528575792112,
+        "refactor_ms": 6.195892227626173,
+        "solve_ms": 3.569352878035175,
+        "total_ms": 66.88421071911512
+      },
+      "large_hard_pass": 52,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 172.79750877539155,
+        "factor_ms": 81.17263793425937,
+        "refactor_ms": 33.894266521115796,
+        "solve_ms": 20.300389555236833,
+        "total_ms": 303.8578449525864
+      }
+    },
+    "native_lu_1t": {
+      "count": 116,
+      "pass": 113,
+      "gold": 113,
+      "timeout": 1,
+      "fail": 3,
+      "median_berr": 1.804e-16,
+      "max_berr": 7.033e-13,
+      "geomean_ms": {
+        "analyze_ms": 64.3099699171612,
+        "factor_ms": 24.74484629570588,
+        "refactor_ms": 16.805549691391768,
+        "solve_ms": 2.51964386028488,
+        "total_ms": 100.1358649876085
+      },
+      "large_hard_pass": 53,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 303.76188752029947,
+        "factor_ms": 153.32246594363323,
+        "refactor_ms": 115.48688088196154,
+        "solve_ms": 14.6528364601833,
+        "total_ms": 535.8849706473153
+      }
+    },
+    "mkl_pardiso_8t": {
+      "count": 116,
+      "pass": 104,
+      "gold": 102,
+      "timeout": 1,
+      "fail": 12,
+      "median_berr": 9.1515e-17,
+      "max_berr": 3.822e-12,
+      "geomean_ms": {
+        "analyze_ms": 55.95933068517673,
+        "factor_ms": 18.673256540652037,
+        "refactor_ms": 13.28423609538211,
+        "solve_ms": 4.406610209455156,
+        "total_ms": 90.292728206963
+      },
+      "large_hard_pass": 47,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 210.2188047092331,
+        "factor_ms": 118.14775551985865,
+        "refactor_ms": 85.7546579612889,
+        "solve_ms": 21.583634868865552,
+        "total_ms": 403.15412498434677
+      }
+    },
+    "umfpack": {
+      "count": 116,
+      "pass": 105,
+      "gold": 105,
+      "timeout": 9,
+      "fail": 11,
+      "median_berr": 8.974e-17,
+      "max_berr": 7.397e-16,
+      "geomean_ms": {
+        "analyze_ms": 21.2651252699452,
+        "factor_ms": 78.39966283209263,
+        "refactor_ms": 75.96790859660186,
+        "solve_ms": 8.994494313172273,
+        "total_ms": 123.23698278475145
+      },
+      "large_hard_pass": 45,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 129.0357150217882,
+        "factor_ms": 524.0670807137038,
+        "refactor_ms": 522.5716779179804,
+        "solve_ms": 50.18208518984615,
+        "total_ms": 886.6784296439897
+      }
+    },
+    "klu": {
+      "count": 116,
+      "pass": 81,
+      "gold": 70,
+      "timeout": 24,
+      "fail": 35,
+      "median_berr": 6.558e-16,
+      "max_berr": 7.768e-11,
+      "geomean_ms": {
+        "analyze_ms": 6.855770807929437,
+        "factor_ms": 36.479991356425685,
+        "refactor_ms": 33.44350785891223,
+        "solve_ms": 1.8100731416262419,
+        "total_ms": 55.06857607484111
+      },
+      "large_hard_pass": 27,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 39.16294896019908,
+        "factor_ms": 247.87438737922866,
+        "refactor_ms": 226.78433896400233,
+        "solve_ms": 11.70666676088603,
+        "total_ms": 352.1316703680458
+      }
+    },
+    "faer_8t": {
+      "count": 116,
+      "pass": 97,
+      "gold": 97,
+      "timeout": 14,
+      "fail": 19,
+      "median_berr": 1.031e-16,
+      "max_berr": 1.071e-14,
+      "geomean_ms": {
+        "analyze_ms": 28.6135125630226,
+        "factor_ms": 115.44893680792504,
+        "refactor_ms": 90.13601729333311,
+        "solve_ms": 2.4116685408695284,
+        "total_ms": 166.0843793754542
+      },
+      "large_hard_pass": 37,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 142.23699080155762,
+        "factor_ms": 871.2551374106763,
+        "refactor_ms": 715.2771506901395,
+        "solve_ms": 17.335055233231834,
+        "total_ms": 1130.3878902331116
+      }
+    },
+    "scipy_superlu": {
+      "count": 116,
+      "pass": 96,
+      "gold": 96,
+      "timeout": 18,
+      "fail": 20,
+      "median_berr": 1.271e-16,
+      "max_berr": 4.593e-14,
+      "geomean_ms": {
+        "analyze_ms": null,
+        "factor_ms": 139.50006457357247,
+        "refactor_ms": null,
+        "solve_ms": 2.8233416598323666,
+        "total_ms": 143.77745302806787
+      },
+      "large_hard_pass": 36,
+      "large_hard_geomean_ms": {
+        "analyze_ms": null,
+        "factor_ms": 1145.679104185864,
+        "refactor_ms": null,
+        "solve_ms": 16.06135576309652,
+        "total_ms": 1171.5549547503285
+      }
+    },
+    "cudss": {
+      "count": 116,
+      "pass": 105,
+      "gold": 105,
+      "timeout": 0,
+      "fail": 11,
+      "median_berr": 8.73e-17,
+      "max_berr": 1e-12,
+      "geomean_ms": {
+        "analyze_ms": 191.1132137541836,
+        "factor_ms": 16.936317603495382,
+        "refactor_ms": 12.719502323944734,
+        "solve_ms": 3.844608482138206,
+        "total_ms": 230.09331514394813
+      },
+      "large_hard_pass": 48,
+      "large_hard_geomean_ms": {
+        "analyze_ms": 676.8096909224313,
+        "factor_ms": 73.96141489239042,
+        "refactor_ms": 62.35981331349826,
+        "solve_ms": 9.613323467205232,
+        "total_ms": 878.9273101646444
+      }
+    }
+  },
+  "head_to_head_vs_native_8t": {
+    "native_lu_8t_fp32": {
+      "common_pass": 112,
+      "analyze_ms": {
+        "geomean_speedup": 1.0120973845906849,
+        "wins": 58,
+        "n": 112
+      },
+      "factor_ms": {
+        "geomean_speedup": 1.474617847466468,
+        "wins": 80,
+        "n": 112
+      },
+      "refactor_ms": {
+        "geomean_speedup": 0.8620509180433629,
+        "wins": 43,
+        "n": 112
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.4147434516852124,
+        "wins": 80,
+        "n": 112
+      },
+      "total_ms": {
+        "geomean_speedup": 1.1177324418964245,
+        "wins": 81,
+        "n": 112
+      }
+    },
+    "native_lu_1t": {
+      "common_pass": 113,
+      "analyze_ms": {
+        "geomean_speedup": 1.473822361726763,
+        "wins": 98,
+        "n": 113
+      },
+      "factor_ms": {
+        "geomean_speedup": 2.23326873892934,
+        "wins": 100,
+        "n": 113
+      },
+      "refactor_ms": {
+        "geomean_speedup": 2.222238270974948,
+        "wins": 99,
+        "n": 113
+      },
+      "solve_ms": {
+        "geomean_speedup": 0.9452909887791209,
+        "wins": 44,
+        "n": 113
+      },
+      "total_ms": {
+        "geomean_speedup": 1.6096505433334078,
+        "wins": 101,
+        "n": 113
+      }
+    },
+    "mkl_pardiso_8t": {
+      "common_pass": 102,
+      "analyze_ms": {
+        "geomean_speedup": 1.4344330255532425,
+        "wins": 67,
+        "n": 102
+      },
+      "factor_ms": {
+        "geomean_speedup": 1.8113778963994926,
+        "wins": 75,
+        "n": 102
+      },
+      "refactor_ms": {
+        "geomean_speedup": 1.8894235631750442,
+        "wins": 80,
+        "n": 102
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.7786314483145385,
+        "wins": 74,
+        "n": 102
+      },
+      "total_ms": {
+        "geomean_speedup": 1.6095299673293282,
+        "wins": 77,
+        "n": 102
+      }
+    },
+    "umfpack": {
+      "common_pass": 105,
+      "analyze_ms": {
+        "geomean_speedup": 0.5699026385785406,
+        "wins": 24,
+        "n": 105
+      },
+      "factor_ms": {
+        "geomean_speedup": 8.587925596974815,
+        "wins": 105,
+        "n": 105
+      },
+      "refactor_ms": {
+        "geomean_speedup": 12.386516152136771,
+        "wins": 105,
+        "n": 105
+      },
+      "solve_ms": {
+        "geomean_speedup": 4.1931265210865005,
+        "wins": 105,
+        "n": 105
+      },
+      "total_ms": {
+        "geomean_speedup": 2.3803156069755045,
+        "wins": 89,
+        "n": 105
+      }
+    },
+    "klu": {
+      "common_pass": 81,
+      "analyze_ms": {
+        "geomean_speedup": 0.2851168505149249,
+        "wins": 1,
+        "n": 81
+      },
+      "factor_ms": {
+        "geomean_speedup": 7.628028857534644,
+        "wins": 74,
+        "n": 81
+      },
+      "refactor_ms": {
+        "geomean_speedup": 11.229783485451268,
+        "wins": 79,
+        "n": 81
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.3119031825822518,
+        "wins": 52,
+        "n": 81
+      },
+      "total_ms": {
+        "geomean_speedup": 1.7736329447670534,
+        "wins": 46,
+        "n": 81
+      }
+    },
+    "faer_8t": {
+      "common_pass": 97,
+      "analyze_ms": {
+        "geomean_speedup": 0.8963692026201634,
+        "wins": 44,
+        "n": 97
+      },
+      "factor_ms": {
+        "geomean_speedup": 15.71789662332854,
+        "wins": 97,
+        "n": 97
+      },
+      "refactor_ms": {
+        "geomean_speedup": 18.66126718932612,
+        "wins": 97,
+        "n": 97
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.372295164472043,
+        "wins": 63,
+        "n": 97
+      },
+      "total_ms": {
+        "geomean_speedup": 3.855551432903064,
+        "wins": 86,
+        "n": 97
+      }
+    },
+    "scipy_superlu": {
+      "common_pass": 96,
+      "analyze_ms": {
+        "geomean_speedup": null,
+        "wins": 0,
+        "n": 0
+      },
+      "factor_ms": {
+        "geomean_speedup": 19.79602219620198,
+        "wins": 96,
+        "n": 96
+      },
+      "refactor_ms": {
+        "geomean_speedup": null,
+        "wins": 0,
+        "n": 0
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.6526517309557476,
+        "wins": 74,
+        "n": 96
+      },
+      "total_ms": {
+        "geomean_speedup": 3.4294881037887137,
+        "wins": 80,
+        "n": 96
+      }
+    },
+    "cudss": {
+      "common_pass": 102,
+      "analyze_ms": {
+        "geomean_speedup": 4.722958712882874,
+        "wins": 101,
+        "n": 102
+      },
+      "factor_ms": {
+        "geomean_speedup": 1.4922064234190082,
+        "wins": 69,
+        "n": 102
+      },
+      "refactor_ms": {
+        "geomean_speedup": 1.653627590578849,
+        "wins": 71,
+        "n": 102
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.4254998516068373,
+        "wins": 57,
+        "n": 102
+      },
+      "total_ms": {
+        "geomean_speedup": 3.8251297363641665,
+        "wins": 99,
+        "n": 102
+      }
+    }
+  },
+  "head_to_head_large_hard": {
+    "native_lu_8t_fp32": {
+      "common_pass": 52,
+      "analyze_ms": {
+        "geomean_speedup": 1.0055664987885318,
+        "wins": 26,
+        "n": 52
+      },
+      "factor_ms": {
+        "geomean_speedup": 1.5124099312966743,
+        "wins": 33,
+        "n": 52
+      },
+      "refactor_ms": {
+        "geomean_speedup": 0.7826857604158484,
+        "wins": 13,
+        "n": 52
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.389918863876891,
+        "wins": 34,
+        "n": 52
+      },
+      "total_ms": {
+        "geomean_speedup": 1.121281126214957,
+        "wins": 33,
+        "n": 52
+      }
+    },
+    "native_lu_1t": {
+      "common_pass": 53,
+      "analyze_ms": {
+        "geomean_speedup": 1.6950245036951717,
+        "wins": 50,
+        "n": 53
+      },
+      "factor_ms": {
+        "geomean_speedup": 2.668661635601014,
+        "wins": 52,
+        "n": 53
+      },
+      "refactor_ms": {
+        "geomean_speedup": 2.4751994036678155,
+        "wins": 51,
+        "n": 53
+      },
+      "solve_ms": {
+        "geomean_speedup": 0.9224020437328756,
+        "wins": 18,
+        "n": 53
+      },
+      "total_ms": {
+        "geomean_speedup": 1.8729207801055492,
+        "wins": 51,
+        "n": 53
+      }
+    },
+    "mkl_pardiso_8t": {
+      "common_pass": 47,
+      "analyze_ms": {
+        "geomean_speedup": 1.2678359118005922,
+        "wins": 33,
+        "n": 47
+      },
+      "factor_ms": {
+        "geomean_speedup": 2.028552854524534,
+        "wins": 38,
+        "n": 47
+      },
+      "refactor_ms": {
+        "geomean_speedup": 1.8254985717140406,
+        "wins": 36,
+        "n": 47
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.3815885644169295,
+        "wins": 28,
+        "n": 47
+      },
+      "total_ms": {
+        "geomean_speedup": 1.4832562447683333,
+        "wins": 38,
+        "n": 47
+      }
+    },
+    "umfpack": {
+      "common_pass": 45,
+      "analyze_ms": {
+        "geomean_speedup": 0.8069910960824459,
+        "wins": 16,
+        "n": 45
+      },
+      "factor_ms": {
+        "geomean_speedup": 10.697434298515944,
+        "wins": 45,
+        "n": 45
+      },
+      "refactor_ms": {
+        "geomean_speedup": 13.21362315443996,
+        "wins": 45,
+        "n": 45
+      },
+      "solve_ms": {
+        "geomean_speedup": 3.8180678985916017,
+        "wins": 45,
+        "n": 45
+      },
+      "total_ms": {
+        "geomean_speedup": 3.626507791469939,
+        "wins": 43,
+        "n": 45
+      }
+    },
+    "klu": {
+      "common_pass": 27,
+      "analyze_ms": {
+        "geomean_speedup": 0.3147346827067525,
+        "wins": 1,
+        "n": 27
+      },
+      "factor_ms": {
+        "geomean_speedup": 11.88073798864466,
+        "wins": 26,
+        "n": 27
+      },
+      "refactor_ms": {
+        "geomean_speedup": 14.888489520589664,
+        "wins": 27,
+        "n": 27
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.0827415047976352,
+        "wins": 14,
+        "n": 27
+      },
+      "total_ms": {
+        "geomean_speedup": 2.213590150151539,
+        "wins": 18,
+        "n": 27
+      }
+    },
+    "faer_8t": {
+      "common_pass": 37,
+      "analyze_ms": {
+        "geomean_speedup": 0.9777544798112651,
+        "wins": 19,
+        "n": 37
+      },
+      "factor_ms": {
+        "geomean_speedup": 21.869052798021233,
+        "wins": 37,
+        "n": 37
+      },
+      "refactor_ms": {
+        "geomean_speedup": 22.60789714265531,
+        "wins": 37,
+        "n": 37
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.5029717374976475,
+        "wins": 27,
+        "n": 37
+      },
+      "total_ms": {
+        "geomean_speedup": 5.352504520195268,
+        "wins": 36,
+        "n": 37
+      }
+    },
+    "scipy_superlu": {
+      "common_pass": 36,
+      "analyze_ms": {
+        "geomean_speedup": null,
+        "wins": 0,
+        "n": 0
+      },
+      "factor_ms": {
+        "geomean_speedup": 30.644127513328655,
+        "wins": 36,
+        "n": 36
+      },
+      "refactor_ms": {
+        "geomean_speedup": null,
+        "wins": 0,
+        "n": 0
+      },
+      "solve_ms": {
+        "geomean_speedup": 1.4252085574551923,
+        "wins": 25,
+        "n": 36
+      },
+      "total_ms": {
+        "geomean_speedup": 5.705965253276534,
+        "wins": 33,
+        "n": 36
+      }
+    },
+    "cudss": {
+      "common_pass": 47,
+      "analyze_ms": {
+        "geomean_speedup": 3.8244886849386734,
+        "wins": 46,
+        "n": 47
+      },
+      "factor_ms": {
+        "geomean_speedup": 1.091584566372073,
+        "wins": 24,
+        "n": 47
+      },
+      "refactor_ms": {
+        "geomean_speedup": 1.1460070533215665,
+        "wins": 26,
+        "n": 47
+      },
+      "solve_ms": {
+        "geomean_speedup": 0.5410009324810404,
+        "wins": 9,
+        "n": 47
+      },
+      "total_ms": {
+        "geomean_speedup": 2.8647424562760295,
+        "wins": 44,
+        "n": 47
+      }
+    }
+  },
+  "domains": {
+    "cfd": {
+      "n_matrices": 26,
+      "solvers": {
+        "native_lu_8t": {
+          "pass": 25,
+          "gold": 25,
+          "geomean_ms": {
+            "analyze_ms": 36.49619316363447,
+            "factor_ms": 10.424970472926512,
+            "refactor_ms": 7.350330493805058,
+            "solve_ms": 1.7926302896454296,
+            "total_ms": 53.69146187529911
+          }
+        },
+        "native_lu_8t_fp32": {
+          "pass": 25,
+          "gold": 25,
+          "geomean_ms": {
+            "analyze_ms": 33.91929749179523,
+            "factor_ms": 13.25036361186741,
+            "refactor_ms": 5.315313764408157,
+            "solve_ms": 2.833447567778845,
+            "total_ms": 53.86512449343112
+          }
+        },
+        "native_lu_1t": {
+          "pass": 25,
+          "gold": 25,
+          "geomean_ms": {
+            "analyze_ms": 49.27701365251472,
+            "factor_ms": 23.22695326893775,
+            "refactor_ms": 16.84796827786826,
+            "solve_ms": 1.658629718485924,
+            "total_ms": 82.25785125685678
+          }
+        },
+        "mkl_pardiso_8t": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 35.435251420948674,
+            "factor_ms": 12.661051092703191,
+            "refactor_ms": 12.069400293984646,
+            "solve_ms": 2.7825797666463132,
+            "total_ms": 56.746712099728434
+          }
+        },
+        "umfpack": {
+          "pass": 24,
+          "gold": 24,
+          "geomean_ms": {
+            "analyze_ms": 15.452988497064243,
+            "factor_ms": 87.75810514332382,
+            "refactor_ms": 79.98598837331235,
+            "solve_ms": 10.592994315631268,
+            "total_ms": 117.67365524296056
+          }
+        },
+        "klu": {
+          "pass": 17,
+          "gold": 15,
+          "geomean_ms": {
+            "analyze_ms": 5.2030366008967714,
+            "factor_ms": 94.62247719248255,
+            "refactor_ms": 91.70493004813437,
+            "solve_ms": 2.3223281625187524,
+            "total_ms": 112.97586683866754
+          }
+        },
+        "faer_8t": {
+          "pass": 23,
+          "gold": 23,
+          "geomean_ms": {
+            "analyze_ms": 23.349391664868737,
+            "factor_ms": 118.0900576767377,
+            "refactor_ms": 90.71700618931838,
+            "solve_ms": 2.2997477054795255,
+            "total_ms": 153.08079101000195
+          }
+        },
+        "scipy_superlu": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": null,
+            "factor_ms": 138.0790364689434,
+            "refactor_ms": null,
+            "solve_ms": 2.6434910345933575,
+            "total_ms": 141.573816823314
+          }
+        },
+        "cudss": {
+          "pass": 20,
+          "gold": 20,
+          "geomean_ms": {
+            "analyze_ms": 138.16470218993408,
+            "factor_ms": 27.079755396979934,
+            "refactor_ms": 21.319875972598123,
+            "solve_ms": 3.8638634906283684,
+            "total_ms": 198.036171739208
+          }
+        }
+      },
+      "vs_mkl_8t": {
+        "analyze_ms": {
+          "geomean_speedup": 1.0947175231656205,
+          "wins": 11,
+          "n": 22
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.1333672597791424,
+          "wins": 14,
+          "n": 22
+        },
+        "refactor_ms": {
+          "geomean_speedup": 1.5241230620035662,
+          "wins": 18,
+          "n": 22
+        },
+        "solve_ms": {
+          "geomean_speedup": 1.5278166730949772,
+          "wins": 17,
+          "n": 22
+        },
+        "total_ms": {
+          "geomean_speedup": 1.1441774013115051,
+          "wins": 15,
+          "n": 22
+        }
+      }
+    },
+    "circuits": {
+      "n_matrices": 30,
+      "solvers": {
+        "native_lu_8t": {
+          "pass": 30,
+          "gold": 30,
+          "geomean_ms": {
+            "analyze_ms": 37.07665722032298,
+            "factor_ms": 7.01910088752191,
+            "refactor_ms": 4.058065723397082,
+            "solve_ms": 2.618925543204362,
+            "total_ms": 48.859418552342795
+          }
+        },
+        "native_lu_8t_fp32": {
+          "pass": 29,
+          "gold": 29,
+          "geomean_ms": {
+            "analyze_ms": 33.83762061151428,
+            "factor_ms": 11.251778362811237,
+            "refactor_ms": 3.257037509886287,
+            "solve_ms": 2.671399554514323,
+            "total_ms": 49.0207554028585
+          }
+        },
+        "native_lu_1t": {
+          "pass": 30,
+          "gold": 30,
+          "geomean_ms": {
+            "analyze_ms": 53.25604069215513,
+            "factor_ms": 14.574073610081305,
+            "refactor_ms": 8.965686609164058,
+            "solve_ms": 2.600788968008446,
+            "total_ms": 73.00769279353571
+          }
+        },
+        "mkl_pardiso_8t": {
+          "pass": 29,
+          "gold": 29,
+          "geomean_ms": {
+            "analyze_ms": 63.88978295710255,
+            "factor_ms": 13.5539772764074,
+            "refactor_ms": 8.946736952865614,
+            "solve_ms": 4.47300575793513,
+            "total_ms": 88.166258813392
+          }
+        },
+        "umfpack": {
+          "pass": 24,
+          "gold": 24,
+          "geomean_ms": {
+            "analyze_ms": 21.69876770169114,
+            "factor_ms": 27.82039679113149,
+            "refactor_ms": 28.081362162581986,
+            "solve_ms": 3.7256712467157818,
+            "total_ms": 66.41436945009886
+          }
+        },
+        "klu": {
+          "pass": 24,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 8.56130087183541,
+            "factor_ms": 16.008751921842297,
+            "refactor_ms": 14.681407685388583,
+            "solve_ms": 1.379033423342066,
+            "total_ms": 31.01901644481953
+          }
+        },
+        "faer_8t": {
+          "pass": 21,
+          "gold": 21,
+          "geomean_ms": {
+            "analyze_ms": 23.923670165970506,
+            "factor_ms": 93.03974342496517,
+            "refactor_ms": 73.13802375385364,
+            "solve_ms": 1.9253123849888725,
+            "total_ms": 129.34405485699563
+          }
+        },
+        "scipy_superlu": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": null,
+            "factor_ms": 82.36209723361574,
+            "refactor_ms": null,
+            "solve_ms": 1.8204908178131798,
+            "total_ms": 85.83047492749746
+          }
+        },
+        "cudss": {
+          "pass": 29,
+          "gold": 29,
+          "geomean_ms": {
+            "analyze_ms": 274.80082199845504,
+            "factor_ms": 10.528065016526346,
+            "refactor_ms": 7.3126838890056955,
+            "solve_ms": 4.386038306924369,
+            "total_ms": 295.7149601094158
+          }
+        }
+      },
+      "vs_mkl_8t": {
+        "analyze_ms": {
+          "geomean_speedup": 1.6442344098455877,
+          "wins": 21,
+          "n": 29
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.8080868040182645,
+          "wins": 22,
+          "n": 29
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.0412828395082783,
+          "wins": 24,
+          "n": 29
+        },
+        "solve_ms": {
+          "geomean_speedup": 1.5678877236088289,
+          "wins": 19,
+          "n": 29
+        },
+        "total_ms": {
+          "geomean_speedup": 1.7128443409839662,
+          "wins": 24,
+          "n": 29
+        }
+      }
+    },
+    "tcad": {
+      "n_matrices": 17,
+      "solvers": {
+        "native_lu_8t": {
+          "pass": 17,
+          "gold": 17,
+          "geomean_ms": {
+            "analyze_ms": 92.6023175129965,
+            "factor_ms": 56.023160103048305,
+            "refactor_ms": 47.53510192480699,
+            "solve_ms": 7.785019136192357,
+            "total_ms": 177.39478868826558
+          }
+        },
+        "native_lu_8t_fp32": {
+          "pass": 17,
+          "gold": 17,
+          "geomean_ms": {
+            "analyze_ms": 97.34087831286736,
+            "factor_ms": 89.56287013251655,
+            "refactor_ms": 41.271154656409486,
+            "solve_ms": 10.41961646477351,
+            "total_ms": 215.9484980517251
+          }
+        },
+        "native_lu_1t": {
+          "pass": 17,
+          "gold": 17,
+          "geomean_ms": {
+            "analyze_ms": 142.80394615408198,
+            "factor_ms": 158.7850995378071,
+            "refactor_ms": 127.56445149155927,
+            "solve_ms": 7.120009342029994,
+            "total_ms": 341.0961426312725
+          }
+        },
+        "mkl_pardiso_8t": {
+          "pass": 16,
+          "gold": 16,
+          "geomean_ms": {
+            "analyze_ms": 94.5477958553954,
+            "factor_ms": 87.8237635507688,
+            "refactor_ms": 56.72192675135176,
+            "solve_ms": 14.973388030118235,
+            "total_ms": 231.767868333082
+          }
+        },
+        "umfpack": {
+          "pass": 16,
+          "gold": 16,
+          "geomean_ms": {
+            "analyze_ms": 40.420437649687926,
+            "factor_ms": 449.41907276041184,
+            "refactor_ms": 453.514624916527,
+            "solve_ms": 32.10197969068181,
+            "total_ms": 545.1008860604015
+          }
+        },
+        "klu": {
+          "pass": 7,
+          "gold": 7,
+          "geomean_ms": {
+            "analyze_ms": 6.375639125272034,
+            "factor_ms": 123.72283800841643,
+            "refactor_ms": 117.92465502051424,
+            "solve_ms": 3.6172761653741166,
+            "total_ms": 138.61495278230637
+          }
+        },
+        "faer_8t": {
+          "pass": 12,
+          "gold": 12,
+          "geomean_ms": {
+            "analyze_ms": 34.023174872795,
+            "factor_ms": 390.2118255339773,
+            "refactor_ms": 333.5029142235337,
+            "solve_ms": 7.571440227056998,
+            "total_ms": 454.24617020997846
+          }
+        },
+        "scipy_superlu": {
+          "pass": 12,
+          "gold": 12,
+          "geomean_ms": {
+            "analyze_ms": null,
+            "factor_ms": 658.2199296672803,
+            "refactor_ms": null,
+            "solve_ms": 8.325749351894352,
+            "total_ms": 671.0352969602213
+          }
+        },
+        "cudss": {
+          "pass": 16,
+          "gold": 16,
+          "geomean_ms": {
+            "analyze_ms": 241.5112960880307,
+            "factor_ms": 58.20517655399518,
+            "refactor_ms": 49.49759620184575,
+            "solve_ms": 4.306399342909265,
+            "total_ms": 341.29310467602795
+          }
+        }
+      },
+      "vs_mkl_8t": {
+        "analyze_ms": {
+          "geomean_speedup": 1.0620348817913754,
+          "wins": 7,
+          "n": 16
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.6849339744176866,
+          "wins": 11,
+          "n": 16
+        },
+        "refactor_ms": {
+          "geomean_speedup": 1.3037585781309653,
+          "wins": 8,
+          "n": 16
+        },
+        "solve_ms": {
+          "geomean_speedup": 1.9083870492469202,
+          "wins": 11,
+          "n": 16
+        },
+        "total_ms": {
+          "geomean_speedup": 1.3652492264003677,
+          "wins": 9,
+          "n": 16
+        }
+      }
+    },
+    "chem": {
+      "n_matrices": 22,
+      "solvers": {
+        "native_lu_8t": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 30.190296621544615,
+            "factor_ms": 6.599663378898937,
+            "refactor_ms": 4.267689385797532,
+            "solve_ms": 1.3682471160222334,
+            "total_ms": 40.15888256684161
+          }
+        },
+        "native_lu_8t_fp32": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 30.90556739386521,
+            "factor_ms": 7.628482028623093,
+            "refactor_ms": 3.957721577456236,
+            "solve_ms": 2.0176965445122326,
+            "total_ms": 42.746721800870056
+          }
+        },
+        "native_lu_1t": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 43.60584266813505,
+            "factor_ms": 11.493182362772469,
+            "refactor_ms": 7.455318597584476,
+            "solve_ms": 1.2731117994223307,
+            "total_ms": 59.90751293248488
+          }
+        },
+        "mkl_pardiso_8t": {
+          "pass": 17,
+          "gold": 16,
+          "geomean_ms": {
+            "analyze_ms": 33.28014923030895,
+            "factor_ms": 11.086480726827894,
+            "refactor_ms": 6.407352295476004,
+            "solve_ms": 2.001258238769067,
+            "total_ms": 53.692195133922006
+          }
+        },
+        "umfpack": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 11.244481404904963,
+            "factor_ms": 39.840106706772595,
+            "refactor_ms": 39.75925642961563,
+            "solve_ms": 4.456203872859958,
+            "total_ms": 59.05852207262199
+          }
+        },
+        "klu": {
+          "pass": 17,
+          "gold": 14,
+          "geomean_ms": {
+            "analyze_ms": 5.568261270021655,
+            "factor_ms": 15.450426291808672,
+            "refactor_ms": 14.1249302357994,
+            "solve_ms": 0.8900535616148615,
+            "total_ms": 26.182380108132282
+          }
+        },
+        "faer_8t": {
+          "pass": 22,
+          "gold": 22,
+          "geomean_ms": {
+            "analyze_ms": 18.765819270352573,
+            "factor_ms": 49.84552669195567,
+            "refactor_ms": 35.59205193511836,
+            "solve_ms": 1.1286481717824195,
+            "total_ms": 79.99171643234205
+          }
+        },
+        "scipy_superlu": {
+          "pass": 21,
+          "gold": 21,
+          "geomean_ms": {
+            "analyze_ms": null,
+            "factor_ms": 68.33720461740968,
+            "refactor_ms": null,
+            "solve_ms": 1.5435665091762252,
+            "total_ms": 70.44270270264131
+          }
+        },
+        "cudss": {
+          "pass": 20,
+          "gold": 20,
+          "geomean_ms": {
+            "analyze_ms": 124.70862785224968,
+            "factor_ms": 8.914292583392612,
+            "refactor_ms": 6.125531434685596,
+            "solve_ms": 2.481037269591977,
+            "total_ms": 140.1243717805939
+          }
+        }
+      },
+      "vs_mkl_8t": {
+        "analyze_ms": {
+          "geomean_speedup": 1.6096861711214683,
+          "wins": 13,
+          "n": 17
+        },
+        "factor_ms": {
+          "geomean_speedup": 2.252450472642028,
+          "wins": 13,
+          "n": 17
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.0680355842450626,
+          "wins": 13,
+          "n": 17
+        },
+        "solve_ms": {
+          "geomean_speedup": 2.3721464507681524,
+          "wins": 13,
+          "n": 17
+        },
+        "total_ms": {
+          "geomean_speedup": 1.9146491355556037,
+          "wins": 13,
+          "n": 17
+        }
+      }
+    },
+    "power_em_struct": {
+      "n_matrices": 21,
+      "solvers": {
+        "native_lu_8t": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 55.77456333551706,
+            "factor_ms": 10.54949603407593,
+            "refactor_ms": 7.85529390755012,
+            "solve_ms": 3.8316933545993446,
+            "total_ms": 71.87248223072346
+          }
+        },
+        "native_lu_8t_fp32": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 57.8874412464253,
+            "factor_ms": 15.26004678817319,
+            "refactor_ms": 6.230368747620743,
+            "solve_ms": 5.587009038292881,
+            "total_ms": 84.0754735912415
+          }
+        },
+        "native_lu_1t": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 94.43705491501247,
+            "factor_ms": 28.57275696507578,
+            "refactor_ms": 18.878315844131098,
+            "solve_ms": 3.615501342702232,
+            "total_ms": 129.33560698799909
+          }
+        },
+        "mkl_pardiso_8t": {
+          "pass": 20,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 78.03758803963679,
+            "factor_ms": 20.566790119779384,
+            "refactor_ms": 15.237180844881843,
+            "solve_ms": 5.256767683678724,
+            "total_ms": 113.99980100601753
+          }
+        },
+        "umfpack": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 37.780605522282364,
+            "factor_ms": 126.65619437054289,
+            "refactor_ms": 117.61363090775522,
+            "solve_ms": 17.202959683464176,
+            "total_ms": 191.1328872007301
+          }
+        },
+        "klu": {
+          "pass": 16,
+          "gold": 15,
+          "geomean_ms": {
+            "analyze_ms": 8.480006478613857,
+            "factor_ms": 66.55425382395141,
+            "refactor_ms": 56.68228626460196,
+            "solve_ms": 3.2800766835721866,
+            "total_ms": 89.311996716838
+          }
+        },
+        "faer_8t": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": 65.16519430653968,
+            "factor_ms": 174.74091265421347,
+            "refactor_ms": 144.6198675323171,
+            "solve_ms": 3.8320575428179575,
+            "total_ms": 298.2690214658466
+          }
+        },
+        "scipy_superlu": {
+          "pass": 19,
+          "gold": 19,
+          "geomean_ms": {
+            "analyze_ms": null,
+            "factor_ms": 214.62891341630777,
+            "refactor_ms": null,
+            "solve_ms": 4.98589428789912,
+            "total_ms": 221.2042753035319
+          }
+        },
+        "cudss": {
+          "pass": 20,
+          "gold": 20,
+          "geomean_ms": {
+            "analyze_ms": 198.40679985690863,
+            "factor_ms": 14.934592401128594,
+            "refactor_ms": 11.856623543326911,
+            "solve_ms": 4.472209255297642,
+            "total_ms": 222.57148122917218
+          }
+        }
+      },
+      "vs_mkl_8t": {
+        "analyze_ms": {
+          "geomean_speedup": 1.8766677914838306,
+          "wins": 15,
+          "n": 18
+        },
+        "factor_ms": {
+          "geomean_speedup": 2.797172129121726,
+          "wins": 15,
+          "n": 18
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.7698871190381804,
+          "wins": 17,
+          "n": 18
+        },
+        "solve_ms": {
+          "geomean_speedup": 1.8781148321821106,
+          "wins": 14,
+          "n": 18
+        },
+        "total_ms": {
+          "geomean_speedup": 2.170957657065366,
+          "wins": 16,
+          "n": 18
+        }
+      }
+    }
+  },
+  "roofline_fig1": {
+    "plotted_points": 5,
+    "utilization_bars": 7
+  },
+  "intel_xeon_8581c_116": {
+    "n_matrices": 116,
+    "n_large_hard": 51,
+    "large_hard_matrices": [
+      "2D_54019_highK",
+      "3D_28984_Tetra",
+      "ASIC_100k",
+      "ASIC_320ks",
+      "FEM_3D_thermal2",
+      "TSOPF_RS_b300_c1",
+      "av41092",
+      "barrier2-1",
+      "bayer01",
+      "bbmat",
+      "bcircuit",
+      "cage11",
+      "cage12",
+      "circuit_4",
+      "crashbasis",
+      "dc1",
+      "ecl32",
+      "epb3",
+      "g7jac100",
+      "g7jac160",
+      "g7jac200",
+      "hcircuit",
+      "hvdc2",
+      "lhr71",
+      "lung2",
+      "mac_econ_fwd500",
+      "mark3jac120",
+      "mosfet2",
+      "ns3Da",
+      "para-4",
+      "poisson3Db",
+      "pre2",
+      "rajat20",
+      "rajat21",
+      "rajat24",
+      "rajat29",
+      "scircuit",
+      "shyy161",
+      "sinc15",
+      "sme3Dc",
+      "ss1",
+      "stomach",
+      "thermomech_dK",
+      "tmt_unsym",
+      "torso2",
+      "trans4",
+      "transient",
+      "twotone",
+      "venkat01",
+      "xenon1",
+      "xenon2"
+    ],
+    "source_csvs": [
+      "lu_116_intel.csv"
+    ],
+    "run_tags": [
+      "intel_avx512"
+    ],
+    "solvers": {
+      "native_lu_8t": {
+        "count": 116,
+        "pass": 112,
+        "gold": 112,
+        "timeout": 1,
+        "fail": 4,
+        "median_berr": 2.1985000000000001e-16,
+        "max_berr": 9.994e-13,
+        "geomean_ms": {
+          "analyze_ms": 56.80352103282141,
+          "factor_ms": 13.257395538378661,
+          "refactor_ms": 10.871661653432502,
+          "solve_ms": 4.591646034254772,
+          "total_ms": 81.98312181559902
+        },
+        "large_hard_pass": 50,
+        "large_hard_geomean_ms": {
+          "analyze_ms": 233.96632934838635,
+          "factor_ms": 73.56318168827973,
+          "refactor_ms": 65.6492990884387,
+          "solve_ms": 24.719258683698023,
+          "total_ms": 380.6973388663746
+        }
+      },
+      "mkl_pardiso_8t": {
+        "count": 116,
+        "pass": 104,
+        "gold": 102,
+        "timeout": 1,
+        "fail": 12,
+        "median_berr": 9.107999999999999e-17,
+        "max_berr": 1.085e-11,
+        "geomean_ms": {
+          "analyze_ms": 58.318612134036634,
+          "factor_ms": 14.465858992409423,
+          "refactor_ms": 12.266941056346147,
+          "solve_ms": 3.478997570320774,
+          "total_ms": 82.48339364197773
+        },
+        "large_hard_pass": 44,
+        "large_hard_geomean_ms": {
+          "analyze_ms": 197.07351151495772,
+          "factor_ms": 84.52891783180684,
+          "refactor_ms": 73.78854040101122,
+          "solve_ms": 15.161907341705943,
+          "total_ms": 330.466046519847
+        }
+      }
+    },
+    "head_to_head_vs_native_8t": {
+      "mkl_pardiso_8t": {
+        "common_pass": 102,
+        "analyze_ms": {
+          "geomean_speedup": 1.1537207269695076,
+          "wins": 52,
+          "n": 102
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.1688513441709507,
+          "wins": 62,
+          "n": 102
+        },
+        "refactor_ms": {
+          "geomean_speedup": 1.209720601028506,
+          "wins": 62,
+          "n": 102
+        },
+        "solve_ms": {
+          "geomean_speedup": 0.7986806653621256,
+          "wins": 29,
+          "n": 102
+        },
+        "total_ms": {
+          "geomean_speedup": 1.1163867684291808,
+          "wins": 46,
+          "n": 102
+        }
+      }
+    },
+    "head_to_head_large_hard": {
+      "mkl_pardiso_8t": {
+        "common_pass": 44,
+        "analyze_ms": {
+          "geomean_speedup": 0.9250546069052585,
+          "wins": 18,
+          "n": 44
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.1242243222660329,
+          "wins": 25,
+          "n": 44
+        },
+        "refactor_ms": {
+          "geomean_speedup": 1.108262896779574,
+          "wins": 21,
+          "n": 44
+        },
+        "solve_ms": {
+          "geomean_speedup": 0.6023327135339348,
+          "wins": 3,
+          "n": 44
+        },
+        "total_ms": {
+          "geomean_speedup": 0.9208548934305932,
+          "wins": 15,
+          "n": 44
+        }
+      }
+    },
+    "domains": {
+      "cfd": {
+        "n_matrices": 26,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 24,
+            "gold": 24,
+            "geomean_ms": {
+              "analyze_ms": 46.366196426090255,
+              "factor_ms": 13.876117417613138,
+              "refactor_ms": 11.935249938207326,
+              "solve_ms": 3.7737965794574686,
+              "total_ms": 73.82997015810854
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 22,
+            "gold": 22,
+            "geomean_ms": {
+              "analyze_ms": 47.73568050719843,
+              "factor_ms": 14.701433576446492,
+              "refactor_ms": 11.959909957550307,
+              "solve_ms": 3.047359156754991,
+              "total_ms": 72.10784804157036
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.1479392857402702,
+            "wins": 11,
+            "n": 22
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.013818184186147,
+            "wins": 14,
+            "n": 22
+          },
+          "refactor_ms": {
+            "geomean_speedup": 0.9565213542446466,
+            "wins": 12,
+            "n": 22
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.7978478715898297,
+            "wins": 6,
+            "n": 22
+          },
+          "total_ms": {
+            "geomean_speedup": 1.051123917613985,
+            "wins": 8,
+            "n": 22
+          }
+        }
+      },
+      "circuits": {
+        "n_matrices": 30,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 30,
+            "gold": 30,
+            "geomean_ms": {
+              "analyze_ms": 47.20515510040208,
+              "factor_ms": 7.874414919192617,
+              "refactor_ms": 5.999347923917793,
+              "solve_ms": 3.6083236340731437,
+              "total_ms": 61.715292317041104
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 29,
+            "gold": 29,
+            "geomean_ms": {
+              "analyze_ms": 65.74158778388286,
+              "factor_ms": 11.075726614487756,
+              "refactor_ms": 9.540324274396506,
+              "solve_ms": 3.691587155687294,
+              "total_ms": 83.11708875878976
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.3412133103311252,
+            "wins": 18,
+            "n": 29
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.3168519591136063,
+            "wins": 21,
+            "n": 29
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.4773309067971665,
+            "wins": 22,
+            "n": 29
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.9485120125086625,
+            "wins": 9,
+            "n": 29
+          },
+          "total_ms": {
+            "geomean_speedup": 1.2892686851103003,
+            "wins": 17,
+            "n": 29
+          }
+        }
+      },
+      "tcad": {
+        "n_matrices": 17,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 17,
+            "gold": 17,
+            "geomean_ms": {
+              "analyze_ms": 111.57638148947498,
+              "factor_ms": 65.26013669937323,
+              "refactor_ms": 59.820617378100266,
+              "solve_ms": 14.008076112616664,
+              "total_ms": 217.4571091824304
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 16,
+            "gold": 16,
+            "geomean_ms": {
+              "analyze_ms": 83.9231750736143,
+              "factor_ms": 56.79948693146549,
+              "refactor_ms": 49.1274048450214,
+              "solve_ms": 7.268854997071933,
+              "total_ms": 163.61246905985442
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 0.7819361859448585,
+            "wins": 4,
+            "n": 16
+          },
+          "factor_ms": {
+            "geomean_speedup": 0.9321601152484192,
+            "wins": 5,
+            "n": 16
+          },
+          "refactor_ms": {
+            "geomean_speedup": 0.8866529606608706,
+            "wins": 4,
+            "n": 16
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.5205103944897167,
+            "wins": 2,
+            "n": 16
+          },
+          "total_ms": {
+            "geomean_speedup": 0.7837521890030118,
+            "wins": 1,
+            "n": 16
+          }
+        }
+      },
+      "chem": {
+        "n_matrices": 22,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 22,
+            "gold": 22,
+            "geomean_ms": {
+              "analyze_ms": 44.601176216994,
+              "factor_ms": 8.030537566442948,
+              "refactor_ms": 6.329994825338161,
+              "solve_ms": 2.58270639334454,
+              "total_ms": 57.95437053607699
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 17,
+            "gold": 16,
+            "geomean_ms": {
+              "analyze_ms": 42.614096146907535,
+              "factor_ms": 6.619420945453493,
+              "refactor_ms": 5.764722677737107,
+              "solve_ms": 1.394619314189486,
+              "total_ms": 52.78348995950198
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.4158202548701189,
+            "wins": 12,
+            "n": 17
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.110426612734937,
+            "wins": 10,
+            "n": 17
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.2438874323346387,
+            "wins": 11,
+            "n": 17
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.8014753963154272,
+            "wins": 6,
+            "n": 17
+          },
+          "total_ms": {
+            "geomean_speedup": 1.3206506925681158,
+            "wins": 12,
+            "n": 17
+          }
+        }
+      },
+      "power_em_struct": {
+        "n_matrices": 21,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 19,
+            "gold": 19,
+            "geomean_ms": {
+              "analyze_ms": 71.1141383543913,
+              "factor_ms": 12.229762833979276,
+              "refactor_ms": 10.049478599787614,
+              "solve_ms": 6.176815217996389,
+              "total_ms": 91.47252434886411
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 20,
+            "gold": 19,
+            "geomean_ms": {
+              "analyze_ms": 59.6177825255675,
+              "factor_ms": 13.62015557557174,
+              "refactor_ms": 11.372100361177761,
+              "solve_ms": 4.454780234021888,
+              "total_ms": 79.90935893593776
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.060709714650345,
+            "wins": 7,
+            "n": 18
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.4731748544821262,
+            "wins": 12,
+            "n": 18
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.499762012698222,
+            "wins": 13,
+            "n": 18
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.8840491506517838,
+            "wins": 6,
+            "n": 18
+          },
+          "total_ms": {
+            "geomean_speedup": 1.1135102537286758,
+            "wins": 8,
+            "n": 18
+          }
+        }
+      }
+    }
+  },
+  "intel_xeon_8581c_smoke20": {
+    "n_matrices": 20,
+    "n_large_hard": 4,
+    "large_hard_matrices": [
+      "circuit_4",
+      "ecl32",
+      "g7jac100",
+      "venkat01"
+    ],
+    "source_csvs": [
+      "lu_smoke20_intel.csv"
+    ],
+    "run_tags": [
+      "intel_avx512"
+    ],
+    "solvers": {
+      "native_lu_8t": {
+        "count": 20,
+        "pass": 20,
+        "gold": 20,
+        "timeout": 0,
+        "fail": 0,
+        "median_berr": 1.4785e-16,
+        "max_berr": 6.324e-13,
+        "geomean_ms": {
+          "analyze_ms": 17.266796337980484,
+          "factor_ms": 4.735581114605557,
+          "refactor_ms": 3.176089051149481,
+          "solve_ms": 1.3779187199387903,
+          "total_ms": 25.00297458185629
+        },
+        "large_hard_pass": 4,
+        "large_hard_geomean_ms": {
+          "analyze_ms": 102.60684412985528,
+          "factor_ms": 45.0867384878362,
+          "refactor_ms": 41.081247310289015,
+          "solve_ms": 11.735839517692797,
+          "total_ms": 167.86790717885475
+        }
+      },
+      "native_lu_1t": {
+        "count": 20,
+        "pass": 20,
+        "gold": 20,
+        "timeout": 0,
+        "fail": 0,
+        "median_berr": 1.4785e-16,
+        "max_berr": 2.894e-13,
+        "geomean_ms": {
+          "analyze_ms": 22.92984029457318,
+          "factor_ms": 8.944842951843412,
+          "refactor_ms": 7.343919325554984,
+          "solve_ms": 1.307179967620494,
+          "total_ms": 35.461166397454484
+        },
+        "large_hard_pass": 4,
+        "large_hard_geomean_ms": {
+          "analyze_ms": 164.3262020835485,
+          "factor_ms": 127.36962985958436,
+          "refactor_ms": 119.07215558746451,
+          "solve_ms": 11.846071837833266,
+          "total_ms": 329.20307414878965
+        }
+      },
+      "mkl_pardiso_8t": {
+        "count": 20,
+        "pass": 20,
+        "gold": 20,
+        "timeout": 0,
+        "fail": 0,
+        "median_berr": 7.4825e-17,
+        "max_berr": 5.355e-16,
+        "geomean_ms": {
+          "analyze_ms": 24.236233135094295,
+          "factor_ms": 5.231249353044242,
+          "refactor_ms": 4.387662778492081,
+          "solve_ms": 1.2723172603058024,
+          "total_ms": 32.126079402304775
+        },
+        "large_hard_pass": 4,
+        "large_hard_geomean_ms": {
+          "analyze_ms": 94.99961589048675,
+          "factor_ms": 42.722440479643105,
+          "refactor_ms": 36.003146182507926,
+          "solve_ms": 6.795006248218975,
+          "total_ms": 153.95694664007357
+        }
+      }
+    },
+    "head_to_head_vs_native_8t": {
+      "native_lu_1t": {
+        "common_pass": 20,
+        "analyze_ms": {
+          "geomean_speedup": 1.3279730556696345,
+          "wins": 14,
+          "n": 20
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.888858565690191,
+          "wins": 16,
+          "n": 20
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.3122523352728717,
+          "wins": 19,
+          "n": 20
+        },
+        "solve_ms": {
+          "geomean_speedup": 0.9486626088355643,
+          "wins": 6,
+          "n": 20
+        },
+        "total_ms": {
+          "geomean_speedup": 1.4182779045492966,
+          "wins": 18,
+          "n": 20
+        }
+      },
+      "mkl_pardiso_8t": {
+        "common_pass": 20,
+        "analyze_ms": {
+          "geomean_speedup": 1.4036323044932006,
+          "wins": 12,
+          "n": 20
+        },
+        "factor_ms": {
+          "geomean_speedup": 1.1046689363866953,
+          "wins": 12,
+          "n": 20
+        },
+        "refactor_ms": {
+          "geomean_speedup": 1.381467177976043,
+          "wins": 14,
+          "n": 20
+        },
+        "solve_ms": {
+          "geomean_speedup": 0.9233616191543729,
+          "wins": 8,
+          "n": 20
+        },
+        "total_ms": {
+          "geomean_speedup": 1.2848902956377615,
+          "wins": 10,
+          "n": 20
+        }
+      }
+    },
+    "head_to_head_large_hard": {
+      "native_lu_1t": {
+        "common_pass": 4,
+        "analyze_ms": {
+          "geomean_speedup": 1.6015130713462309,
+          "wins": 3,
+          "n": 4
+        },
+        "factor_ms": {
+          "geomean_speedup": 2.8249909869605436,
+          "wins": 4,
+          "n": 4
+        },
+        "refactor_ms": {
+          "geomean_speedup": 2.898455217002193,
+          "wins": 4,
+          "n": 4
+        },
+        "solve_ms": {
+          "geomean_speedup": 1.0093927937557665,
+          "wins": 1,
+          "n": 4
+        },
+        "total_ms": {
+          "geomean_speedup": 1.9610840432891135,
+          "wins": 3,
+          "n": 4
+        }
+      },
+      "mkl_pardiso_8t": {
+        "common_pass": 4,
+        "analyze_ms": {
+          "geomean_speedup": 0.9258604208726949,
+          "wins": 1,
+          "n": 4
+        },
+        "factor_ms": {
+          "geomean_speedup": 0.9475611213521034,
+          "wins": 1,
+          "n": 4
+        },
+        "refactor_ms": {
+          "geomean_speedup": 0.8763888279869911,
+          "wins": 1,
+          "n": 4
+        },
+        "solve_ms": {
+          "geomean_speedup": 0.5789961798621147,
+          "wins": 0,
+          "n": 4
+        },
+        "total_ms": {
+          "geomean_speedup": 0.9171315067152196,
+          "wins": 1,
+          "n": 4
+        }
+      }
+    },
+    "domains": {
+      "cfd": {
+        "n_matrices": 4,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 11.609488819216251,
+              "factor_ms": 5.006136209822783,
+              "refactor_ms": 2.5083356000007235,
+              "solve_ms": 1.084868579526841,
+              "total_ms": 19.922492971679336
+            }
+          },
+          "native_lu_1t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 14.271973576372801,
+              "factor_ms": 7.015898483823974,
+              "refactor_ms": 6.376061999066966,
+              "solve_ms": 1.0506962552250854,
+              "total_ms": 22.575919119757472
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 15.816428307956535,
+              "factor_ms": 3.7750027822606507,
+              "refactor_ms": 3.0134776829869847,
+              "solve_ms": 1.0971785633160929,
+              "total_ms": 20.960202237451274
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.3623707774089826,
+            "wins": 2,
+            "n": 4
+          },
+          "factor_ms": {
+            "geomean_speedup": 0.7540751238157554,
+            "wins": 3,
+            "n": 4
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.2013853660515426,
+            "wins": 4,
+            "n": 4
+          },
+          "solve_ms": {
+            "geomean_speedup": 1.01134698158059,
+            "wins": 2,
+            "n": 4
+          },
+          "total_ms": {
+            "geomean_speedup": 1.0520873199577523,
+            "wins": 1,
+            "n": 4
+          }
+        }
+      },
+      "circuits": {
+        "n_matrices": 4,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 7.127337891211566,
+              "factor_ms": 1.3060500323190443,
+              "refactor_ms": 0.7914336993227173,
+              "solve_ms": 0.526687652628997,
+              "total_ms": 9.050311112643646
+            }
+          },
+          "native_lu_1t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 7.574115627861844,
+              "factor_ms": 1.6186466309778442,
+              "refactor_ms": 1.0677913288212415,
+              "solve_ms": 0.48587946353727307,
+              "total_ms": 9.691155965941443
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 13.366822755024238,
+              "factor_ms": 1.8248459650119844,
+              "refactor_ms": 1.476481561773046,
+              "solve_ms": 0.8520622456045697,
+              "total_ms": 16.059532734482808
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.875429923352776,
+            "wins": 3,
+            "n": 4
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.3972251597220644,
+            "wins": 3,
+            "n": 4
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.8655783333923865,
+            "wins": 3,
+            "n": 4
+          },
+          "solve_ms": {
+            "geomean_speedup": 1.61777524373591,
+            "wins": 2,
+            "n": 4
+          },
+          "total_ms": {
+            "geomean_speedup": 1.7744730025962308,
+            "wins": 3,
+            "n": 4
+          }
+        }
+      },
+      "tcad": {
+        "n_matrices": 4,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 36.003830309234054,
+              "factor_ms": 19.798570522619112,
+              "refactor_ms": 18.10795730993253,
+              "solve_ms": 4.153589097057997,
+              "total_ms": 62.95770455115597
+            }
+          },
+          "native_lu_1t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 63.685560962767724,
+              "factor_ms": 68.1260603343541,
+              "refactor_ms": 64.22776974864449,
+              "solve_ms": 3.989005927034076,
+              "total_ms": 138.83017201927603
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 42.11295798582077,
+              "factor_ms": 19.399748133340236,
+              "refactor_ms": 17.65397582378096,
+              "solve_ms": 2.1415971894975545,
+              "total_ms": 67.9838139479257
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.169679937498758,
+            "wins": 2,
+            "n": 4
+          },
+          "factor_ms": {
+            "geomean_speedup": 0.9798560007742356,
+            "wins": 1,
+            "n": 4
+          },
+          "refactor_ms": {
+            "geomean_speedup": 0.9749291718341665,
+            "wins": 1,
+            "n": 4
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.5156016012788687,
+            "wins": 1,
+            "n": 4
+          },
+          "total_ms": {
+            "geomean_speedup": 1.0798331106987198,
+            "wins": 1,
+            "n": 4
+          }
+        }
+      },
+      "chem": {
+        "n_matrices": 4,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 28.689224242180533,
+              "factor_ms": 6.6697983313642935,
+              "refactor_ms": 4.383154272268871,
+              "solve_ms": 1.3781693251845926,
+              "total_ms": 38.2236598606139
+            }
+          },
+          "native_lu_1t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 40.95911595037549,
+              "factor_ms": 10.34395010877637,
+              "refactor_ms": 7.467006969352144,
+              "solve_ms": 1.2971494957253862,
+              "total_ms": 58.52382572129765
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 39.63997428329563,
+              "factor_ms": 5.859692864161472,
+              "refactor_ms": 5.439720989354895,
+              "solve_ms": 1.1526640732720759,
+              "total_ms": 49.029207012443315
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.3817025496637403,
+            "wins": 3,
+            "n": 4
+          },
+          "factor_ms": {
+            "geomean_speedup": 0.8785412351384969,
+            "wins": 1,
+            "n": 4
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.2410516836632148,
+            "wins": 2,
+            "n": 4
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.8363733339643789,
+            "wins": 1,
+            "n": 4
+          },
+          "total_ms": {
+            "geomean_speedup": 1.2826926356929935,
+            "wins": 3,
+            "n": 4
+          }
+        }
+      },
+      "power_em_struct": {
+        "n_matrices": 4,
+        "solvers": {
+          "native_lu_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 17.95770676548367,
+              "factor_ms": 2.758400899843751,
+              "refactor_ms": 2.0511950233092624,
+              "solve_ms": 1.5186637388742044,
+              "total_ms": 22.52008642682423
+            }
+          },
+          "native_lu_1t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 22.480068627062494,
+              "factor_ms": 7.155311800816727,
+              "refactor_ms": 6.542310731911453,
+              "solve_ms": 1.4448290936182702,
+              "total_ms": 31.544778951789077
+            }
+          },
+          "mkl_pardiso_8t": {
+            "pass": 4,
+            "gold": 4,
+            "geomean_ms": {
+              "analyze_ms": 23.694082138942264,
+              "factor_ms": 5.002794640215738,
+              "refactor_ms": 3.80584458003963,
+              "solve_ms": 1.4447340645557247,
+              "total_ms": 30.5000024422478
+            }
+          }
+        },
+        "vs_mkl_8t": {
+          "analyze_ms": {
+            "geomean_speedup": 1.3194380801720422,
+            "wins": 2,
+            "n": 4
+          },
+          "factor_ms": {
+            "geomean_speedup": 1.8136575580797991,
+            "wins": 4,
+            "n": 4
+          },
+          "refactor_ms": {
+            "geomean_speedup": 1.8554279514092877,
+            "wins": 4,
+            "n": 4
+          },
+          "solve_ms": {
+            "geomean_speedup": 0.9513192601982554,
+            "wins": 2,
+            "n": 4
+          },
+          "total_ms": {
+            "geomean_speedup": 1.3543465981515281,
+            "wins": 2,
+            "n": 4
+          }
+        }
+      }
+    }
+  }
+}

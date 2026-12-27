@@ -1,0 +1,28 @@
+[package]
+name = "native-lu"
+version = "1.0.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Pure-Rust, zero-dependency, AVX-512 + multi-threaded general unsymmetric sparse direct LU solver (PAQ = LU)."
+
+[lib]
+name = "native_lu"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "native-lu-bench"
+path = "src/bin/bench_cli.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = false
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

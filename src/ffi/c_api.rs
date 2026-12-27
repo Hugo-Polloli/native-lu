@@ -1,0 +1,1521 @@
+//! Safe C-ABI for `native-lu` (`PAQ = LU` general unsymmetric sparse direct solver).
+//!
+//! Every exported `extern "C"` entry point:
+//! - validates null pointers, dimensions, index bounds, and finite values,
+//! - catches Rust panics via `std::panic::catch_unwind` (never unwinds across C),
+//! - stores thread-local diagnostic messages retrievable via `native_lu_last_error()`,
+//! - uses per-handle synchronization with zero global mutable state, so independent
+//!   `NativeLuHandle` instances can be analyzed, factored, solved, and freed concurrently
+//!   from arbitrary threads with zero contention.
+
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::cell::RefCell;
+use std::ffi::{CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Mutex, RwLock};
+use std::time::Instant;
+
+use crate::kernel::{SimdLevel, active_simd_level};
+use crate::{
+    BtfMode, CscMatrix, LuError, LuOptions, LuSolver, LuStats, OrderingStrategy, PrecisionMode,
+    ScalingMode,
+};
+
+pub const NATIVE_LU_OK: i32 = 0;
+pub const NATIVE_LU_ERR_INVALID_ARGS: i32 = -1;
+pub const NATIVE_LU_ERR_SINGULAR: i32 = -2;
+pub const NATIVE_LU_ERR_STRUCTURALLY_SINGULAR: i32 = -3;
+pub const NATIVE_LU_ERR_NUMERIC: i32 = -4;
+pub const NATIVE_LU_ERR_OOM: i32 = -5;
+pub const NATIVE_LU_ERR_NOT_FACTORED: i32 = -6;
+pub const NATIVE_LU_ERR_NOT_SUPPORTED: i32 = -7;
+pub const NATIVE_LU_ERR_PANIC: i32 = -99;
+
+pub const NATIVE_LU_ORDERING_AUTO: i32 = 0;
+pub const NATIVE_LU_ORDERING_COLAMD: i32 = 1;
+pub const NATIVE_LU_ORDERING_AMD_AAT: i32 = 2;
+pub const NATIVE_LU_ORDERING_ND: i32 = 3;
+pub const NATIVE_LU_ORDERING_NATURAL: i32 = 4;
+
+pub const NATIVE_LU_SCALING_AUTO: i32 = 0;
+pub const NATIVE_LU_SCALING_MC64: i32 = 1;
+pub const NATIVE_LU_SCALING_RUIZ: i32 = 2;
+pub const NATIVE_LU_SCALING_MC64_RUIZ: i32 = 3;
+pub const NATIVE_LU_SCALING_NONE: i32 = 4;
+
+pub const NATIVE_LU_BTF_AUTO: i32 = 0;
+pub const NATIVE_LU_BTF_FORCE: i32 = 1;
+pub const NATIVE_LU_BTF_OFF: i32 = 2;
+
+pub const NATIVE_LU_PRECISION_FP64: i32 = 0;
+pub const NATIVE_LU_PRECISION_FP32_IR: i32 = 1;
+
+pub const NATIVE_LU_SIMD_SCALAR: i32 = 0;
+pub const NATIVE_LU_SIMD_AVX2: i32 = 1;
+pub const NATIVE_LU_SIMD_AVX512: i32 = 2;
+
+/// Upper bound on `num_threads` accepted across FFI to prevent OS thread exhaustion.
+pub const NATIVE_LU_MAX_THREADS: i32 = 1024;
+
+static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+static EMPTY_CSTR: &[u8] = b"\0";
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+type FfiResult<T = ()> = Result<T, (i32, String)>;
+
+fn set_last_error(msg: impl Into<String>) {
+    let raw = msg.into();
+    let sanitized = if raw.as_bytes().contains(&0) {
+        raw.replace('\0', " ")
+    } else {
+        raw
+    };
+    let cstr = CString::new(sanitized).unwrap_or_default();
+    let _ = LAST_ERROR.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = cstr;
+        }
+    });
+}
+
+fn clear_last_error() {
+    let _ = LAST_ERROR.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && !guard.as_bytes().is_empty()
+        {
+            *guard = CString::default();
+        }
+    });
+}
+
+#[inline]
+fn err_args(msg: impl Into<String>) -> (i32, String) {
+    (NATIVE_LU_ERR_INVALID_ARGS, msg.into())
+}
+
+#[inline]
+fn err_oom(msg: impl Into<String>) -> (i32, String) {
+    (NATIVE_LU_ERR_OOM, msg.into())
+}
+
+#[inline]
+fn err_not_factored(msg: impl Into<String>) -> (i32, String) {
+    (NATIVE_LU_ERR_NOT_FACTORED, msg.into())
+}
+
+#[inline]
+fn err_numeric(msg: impl Into<String>) -> (i32, String) {
+    (NATIVE_LU_ERR_NUMERIC, msg.into())
+}
+
+fn map_lu_error(err: &LuError) -> i32 {
+    match err {
+        LuError::InvalidMatrix(_) | LuError::DimensionMismatch(_) | LuError::InvalidOption(_) => {
+            NATIVE_LU_ERR_INVALID_ARGS
+        }
+        LuError::Singular(_) => NATIVE_LU_ERR_SINGULAR,
+        LuError::StructurallySingular { .. } => NATIVE_LU_ERR_STRUCTURALLY_SINGULAR,
+        LuError::AllocationFailed(_) => NATIVE_LU_ERR_OOM,
+        LuError::NumericalBreakdown(_) | LuError::IoError(_) => NATIVE_LU_ERR_NUMERIC,
+    }
+}
+
+fn ffi_guard<F: FnOnce() -> FfiResult>(f: F) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => {
+            clear_last_error();
+            NATIVE_LU_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_last_error(msg);
+            code
+        }
+        Err(payload) => {
+            let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown Rust panic".to_string()
+            };
+            set_last_error(format!("panic: {panic_msg}"));
+            NATIVE_LU_ERR_PANIC
+        }
+    }
+}
+
+/// Detect runtime CPU SIMD level (`0 = Scalar`, `1 = AVX2`, `2 = AVX-512`),
+/// delegating directly to `crate::kernel::active_simd_level()` so reported SIMD
+/// matches actual kernel dispatch.
+pub fn detect_simd_level() -> i32 {
+    match active_simd_level() {
+        SimdLevel::Avx512 => NATIVE_LU_SIMD_AVX512,
+        SimdLevel::Avx2 => NATIVE_LU_SIMD_AVX2,
+        SimdLevel::Scalar => NATIVE_LU_SIMD_SCALAR,
+    }
+}
+
+/// C-compatible solver configuration (64 bytes, zero internal padding on 64-bit platforms).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeLuOptions {
+    /// Ordering strategy: 0=Auto, 1=Colamd, 2=AmdAat, 3=ND, 4=Natural.
+    pub ordering: i32,
+    /// Scaling/matching mode: 0=Auto, 1=Mc64, 2=Ruiz, 3=Mc64ThenRuiz, 4=None.
+    pub scaling: i32,
+    /// Block Triangular Form mode: 0=Auto, 1=Force, 2=Off.
+    pub btf: i32,
+    /// Arithmetic precision: 0=Fp64, 1=Fp32Ir.
+    pub precision: i32,
+    /// Worker threads: 0=auto, 1..=1024.
+    pub num_threads: i32,
+    /// Maximum iterative refinement iterations (>= 0, default 5).
+    pub ir_max_iters: i32,
+    /// Supernode amalgamation relaxation threshold (>= 1, default 16).
+    pub supernode_relax: i32,
+    /// Small BTF block dense LU limit (>= 0, default 64).
+    pub btf_small_block_limit: i32,
+    /// Enable right-preconditioned GMRES-IR fallback: 0=off, non-zero=on (default 1).
+    pub use_gmres_ir: i32,
+    /// Reserved for ABI alignment (must be 0).
+    pub reserved: i32,
+    /// Threshold partial pivoting tolerance u in (0.0, 1.0] (default 0.1).
+    pub pivot_tol: f64,
+    /// Small-pivot perturbation tolerance >= 0.0 (default 0.0 = strict singular rejection).
+    pub small_pivot_tol: f64,
+    /// Target normwise backward error tolerance >= 0.0 (default 1e-12).
+    pub ir_tol: f64,
+}
+
+impl Default for NativeLuOptions {
+    fn default() -> Self {
+        let d = LuOptions::default();
+        Self {
+            ordering: ordering_to_c(d.ordering),
+            scaling: scaling_to_c(d.scaling),
+            btf: btf_to_c(d.btf),
+            precision: precision_to_c(d.precision),
+            num_threads: d.num_threads as i32,
+            ir_max_iters: d.ir_max_iters as i32,
+            supernode_relax: d.supernode_relax as i32,
+            btf_small_block_limit: d.btf_small_block_limit as i32,
+            use_gmres_ir: if d.use_gmres_ir { 1 } else { 0 },
+            reserved: 0,
+            pivot_tol: d.pivot_tol,
+            small_pivot_tol: d.small_pivot_tol,
+            ir_tol: d.ir_tol,
+        }
+    }
+}
+
+/// C-compatible solver statistics (136 bytes, all 8-byte aligned, zero internal padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeLuStats {
+    pub n: i64,
+    pub nnz_a: i64,
+    pub nnz_l: i64,
+    pub nnz_u: i64,
+    pub num_btf_blocks: i64,
+    pub max_btf_block: i64,
+    pub num_singletons: i64,
+    pub num_supernodes: i64,
+    pub delayed_pivots: i64,
+    pub tiny_pivots: i64,
+    pub ir_iters: i64,
+    pub ordering_used: i64,
+    pub analyze_ms: f64,
+    pub factor_ms: f64,
+    pub solve_ms: f64,
+    pub flops_factor: f64,
+    pub backward_err: f64,
+}
+
+#[inline]
+fn usize_to_i64_sat(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn ordering_to_c(o: OrderingStrategy) -> i32 {
+    match o {
+        OrderingStrategy::Auto => NATIVE_LU_ORDERING_AUTO,
+        OrderingStrategy::Colamd => NATIVE_LU_ORDERING_COLAMD,
+        OrderingStrategy::AmdAat => NATIVE_LU_ORDERING_AMD_AAT,
+        OrderingStrategy::NestedDissection => NATIVE_LU_ORDERING_ND,
+        OrderingStrategy::Natural => NATIVE_LU_ORDERING_NATURAL,
+    }
+}
+
+fn scaling_to_c(s: ScalingMode) -> i32 {
+    match s {
+        ScalingMode::Auto => NATIVE_LU_SCALING_AUTO,
+        ScalingMode::Mc64 => NATIVE_LU_SCALING_MC64,
+        ScalingMode::Ruiz => NATIVE_LU_SCALING_RUIZ,
+        ScalingMode::Mc64ThenRuiz => NATIVE_LU_SCALING_MC64_RUIZ,
+        ScalingMode::None => NATIVE_LU_SCALING_NONE,
+    }
+}
+
+fn btf_to_c(b: BtfMode) -> i32 {
+    match b {
+        BtfMode::Auto => NATIVE_LU_BTF_AUTO,
+        BtfMode::Force => NATIVE_LU_BTF_FORCE,
+        BtfMode::Off => NATIVE_LU_BTF_OFF,
+    }
+}
+
+fn precision_to_c(p: PrecisionMode) -> i32 {
+    match p {
+        PrecisionMode::Fp64 => NATIVE_LU_PRECISION_FP64,
+        PrecisionMode::Fp32Ir => NATIVE_LU_PRECISION_FP32_IR,
+    }
+}
+
+fn options_from_c(c: &NativeLuOptions) -> FfiResult<LuOptions> {
+    let ordering = match c.ordering {
+        NATIVE_LU_ORDERING_AUTO => OrderingStrategy::Auto,
+        NATIVE_LU_ORDERING_COLAMD => OrderingStrategy::Colamd,
+        NATIVE_LU_ORDERING_AMD_AAT => OrderingStrategy::AmdAat,
+        NATIVE_LU_ORDERING_ND => OrderingStrategy::NestedDissection,
+        NATIVE_LU_ORDERING_NATURAL => OrderingStrategy::Natural,
+        other => return Err(err_args(format!("invalid ordering enum value: {other}"))),
+    };
+    let scaling = match c.scaling {
+        NATIVE_LU_SCALING_AUTO => ScalingMode::Auto,
+        NATIVE_LU_SCALING_MC64 => ScalingMode::Mc64,
+        NATIVE_LU_SCALING_RUIZ => ScalingMode::Ruiz,
+        NATIVE_LU_SCALING_MC64_RUIZ => ScalingMode::Mc64ThenRuiz,
+        NATIVE_LU_SCALING_NONE => ScalingMode::None,
+        other => return Err(err_args(format!("invalid scaling enum value: {other}"))),
+    };
+    let btf = match c.btf {
+        NATIVE_LU_BTF_AUTO => BtfMode::Auto,
+        NATIVE_LU_BTF_FORCE => BtfMode::Force,
+        NATIVE_LU_BTF_OFF => BtfMode::Off,
+        other => return Err(err_args(format!("invalid btf enum value: {other}"))),
+    };
+    let precision = match c.precision {
+        NATIVE_LU_PRECISION_FP64 => PrecisionMode::Fp64,
+        NATIVE_LU_PRECISION_FP32_IR => PrecisionMode::Fp32Ir,
+        other => return Err(err_args(format!("invalid precision enum value: {other}"))),
+    };
+    if c.num_threads < 0 || c.num_threads > NATIVE_LU_MAX_THREADS {
+        return Err(err_args(format!(
+            "num_threads must be in 0..={NATIVE_LU_MAX_THREADS}, got {}",
+            c.num_threads
+        )));
+    }
+    if c.ir_max_iters < 0 {
+        return Err(err_args(format!(
+            "ir_max_iters must be >= 0, got {}",
+            c.ir_max_iters
+        )));
+    }
+    if c.supernode_relax < 1 {
+        return Err(err_args(format!(
+            "supernode_relax must be >= 1, got {}",
+            c.supernode_relax
+        )));
+    }
+    if c.btf_small_block_limit < 0 {
+        return Err(err_args(format!(
+            "btf_small_block_limit must be >= 0, got {}",
+            c.btf_small_block_limit
+        )));
+    }
+
+    let opts = LuOptions {
+        pivot_tol: c.pivot_tol,
+        small_pivot_tol: c.small_pivot_tol,
+        ordering,
+        scaling,
+        btf,
+        precision,
+        num_threads: c.num_threads as usize,
+        ir_max_iters: c.ir_max_iters as usize,
+        ir_tol: c.ir_tol,
+        supernode_relax: c.supernode_relax as usize,
+        btf_small_block_limit: c.btf_small_block_limit as usize,
+        use_gmres_ir: c.use_gmres_ir != 0,
+    };
+    opts.validate().map_err(|e| (map_lu_error(&e), e.to_string()))?;
+    Ok(opts)
+}
+
+fn stats_to_c(
+    s: &LuStats,
+    fallback_n: usize,
+    fallback_nnz_a: usize,
+    fallback_analyze_ms: f64,
+    fallback_factor_ms: f64,
+    fallback_solve_ms: f64,
+) -> NativeLuStats {
+    let analyze_ms = if s.analyze_ms > 0.0 && s.analyze_ms.is_finite() {
+        s.analyze_ms
+    } else {
+        fallback_analyze_ms
+    };
+    let factor_ms = if s.factor_ms > 0.0 && s.factor_ms.is_finite() {
+        s.factor_ms
+    } else {
+        fallback_factor_ms
+    };
+    let solve_ms = if s.solve_ms > 0.0 && s.solve_ms.is_finite() {
+        s.solve_ms
+    } else {
+        fallback_solve_ms
+    };
+    NativeLuStats {
+        n: usize_to_i64_sat(if s.n > 0 { s.n } else { fallback_n }),
+        nnz_a: usize_to_i64_sat(if s.nnz_a > 0 { s.nnz_a } else { fallback_nnz_a }),
+        nnz_l: usize_to_i64_sat(s.nnz_l),
+        nnz_u: usize_to_i64_sat(s.nnz_u),
+        num_btf_blocks: usize_to_i64_sat(s.num_btf_blocks),
+        max_btf_block: usize_to_i64_sat(s.max_btf_block),
+        num_singletons: usize_to_i64_sat(s.num_singletons),
+        num_supernodes: usize_to_i64_sat(s.num_supernodes),
+        delayed_pivots: usize_to_i64_sat(s.delayed_pivots),
+        tiny_pivots: usize_to_i64_sat(s.tiny_pivots),
+        ir_iters: usize_to_i64_sat(s.ir_iters),
+        ordering_used: ordering_to_c(s.ordering_used) as i64,
+        analyze_ms,
+        factor_ms,
+        solve_ms,
+        flops_factor: s.flops_factor,
+        backward_err: s.backward_err,
+    }
+}
+
+/// Optional mapping from raw caller `vals[0..raw_nnz]` into canonical sorted/deduplicated CSC values.
+///
+/// When the input CSC was already strictly sorted with no duplicate rows (the fast path for
+/// SciPy/Julia/SPICE), this is `None` and `factor`/`refactor` pass the caller's slice straight
+/// through with zero copies and zero allocations.
+enum ValueMap {
+    /// Input had unsorted rows with no duplicates: `canon_vals[k] = raw_vals[src_idx[k]]`.
+    Permute(Vec<usize>),
+    /// Input had duplicate rows summed per canonical entry:
+    /// `canon_vals[k] = sum(raw_vals[src_idx[p]] for p in dst_ptr[k]..dst_ptr[k+1])`.
+    Accumulate {
+        dst_ptr: Vec<usize>,
+        src_idx: Vec<usize>,
+    },
+}
+
+struct HandleInner {
+    solver: LuSolver,
+    n: usize,
+    raw_nnz: usize,
+    canon_nnz: usize,
+    value_map: Option<ValueMap>,
+    /// Reusable buffer for mapping non-canonical raw values (zero-alloc across refactor calls).
+    val_scratch: Vec<f64>,
+    /// Reusable RHS/solution scratch buffers (zero-alloc across repeated single-RHS solves).
+    rhs_scratch: Vec<f64>,
+    sol_scratch: Vec<f64>,
+    last_analyze_ms: f64,
+    last_factor_ms: f64,
+    last_solve_ms: f64,
+}
+
+/// Opaque solver handle owned across the C FFI boundary.
+///
+/// Multiple independent handles may be analyzed, factored, refactored, solved, and freed
+/// concurrently across arbitrary C/Python/Julia/Rust threads with zero shared global state.
+pub struct NativeLuHandle {
+    inner: Mutex<HandleInner>,
+    last_stats: RwLock<NativeLuStats>,
+}
+
+/// Build a canonical `CscMatrix` and optional `ValueMap` from validated `usize` CSC arrays.
+fn build_csc_and_map(
+    n: usize,
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    vals_ptr: *const f64,
+) -> FfiResult<(CscMatrix, Option<ValueMap>)> {
+    let raw_nnz = row_idx.len();
+    let raw_vals: Option<&[f64]> = if vals_ptr.is_null() {
+        None
+    } else if raw_nnz == 0 {
+        Some(&[])
+    } else {
+        let s = unsafe { std::slice::from_raw_parts(vals_ptr, raw_nnz) };
+        if let Some((idx, &v)) = s.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(err_args(format!("non-finite matrix value {v} at index {idx}")));
+        }
+        Some(s)
+    };
+
+    let mut already_sorted = true;
+    for j in 0..n {
+        let mut prev: Option<usize> = None;
+        for &r in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            if r >= n {
+                return Err(err_args(format!(
+                    "row index {r} out of bounds for n={n} in col {j}"
+                )));
+            }
+            if let Some(pr) = prev
+                && r <= pr
+            {
+                already_sorted = false;
+            }
+            prev = Some(r);
+        }
+    }
+
+    if already_sorted {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(raw_nnz)
+            .map_err(|_| err_oom(format!("failed to allocate values of len {raw_nnz}")))?;
+        match raw_vals {
+            Some(s) => values.extend_from_slice(s),
+            None => values.resize(raw_nnz, 1.0f64),
+        }
+        return Ok((
+            CscMatrix {
+                n_rows: n,
+                n_cols: n,
+                col_ptr,
+                row_idx,
+                values,
+            },
+            None,
+        ));
+    }
+
+    // Slow path: sort each column and merge duplicates while recording exact ValueMap.
+    let mut out_ptr = Vec::new();
+    out_ptr
+        .try_reserve_exact(n + 1)
+        .map_err(|_| err_oom("failed to allocate canonical col_ptr"))?;
+    out_ptr.resize(n + 1, 0usize);
+
+    let mut out_row = Vec::new();
+    out_row
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom("failed to allocate canonical row_idx"))?;
+    let mut out_val = Vec::new();
+    out_val
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom("failed to allocate canonical values"))?;
+
+    let mut dst_ptr = Vec::new();
+    dst_ptr
+        .try_reserve_exact(raw_nnz + 1)
+        .map_err(|_| err_oom("failed to allocate value map ptr"))?;
+    dst_ptr.push(0usize);
+    let mut src_idx = Vec::new();
+    src_idx
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom("failed to allocate value map idx"))?;
+
+    let mut has_duplicates = false;
+    let mut col_buf: Vec<(usize, usize)> = Vec::new();
+
+    for j in 0..n {
+        let start = col_ptr[j];
+        let end = col_ptr[j + 1];
+        col_buf.clear();
+        for k in start..end {
+            col_buf.push((row_idx[k], k));
+        }
+        col_buf.sort_unstable_by_key(|&(r, k)| (r, k));
+
+        let mut pos = 0;
+        while pos < col_buf.len() {
+            let r = col_buf[pos].0;
+            let k0 = col_buf[pos].1;
+            src_idx.push(k0);
+            let mut sum = raw_vals.map_or(1.0, |s| s[k0]);
+            pos += 1;
+            let mut count = 1usize;
+            while pos < col_buf.len() && col_buf[pos].0 == r {
+                let ki = col_buf[pos].1;
+                src_idx.push(ki);
+                if let Some(s) = raw_vals {
+                    sum += s[ki];
+                }
+                pos += 1;
+                count += 1;
+            }
+            if count > 1 {
+                has_duplicates = true;
+            }
+            if !sum.is_finite() {
+                return Err(err_numeric(format!(
+                    "summed duplicate matrix entry at ({r}, {j}) overflowed to {sum}"
+                )));
+            }
+            out_row.push(r);
+            out_val.push(sum);
+            dst_ptr.push(src_idx.len());
+        }
+        out_ptr[j + 1] = out_row.len();
+    }
+
+    let value_map = if has_duplicates {
+        Some(ValueMap::Accumulate { dst_ptr, src_idx })
+    } else {
+        Some(ValueMap::Permute(src_idx))
+    };
+
+    Ok((
+        CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: out_ptr,
+            row_idx: out_row,
+            values: out_val,
+        },
+        value_map,
+    ))
+}
+
+fn parse_csc_i32(
+    n_i32: i32,
+    nnz_i32: i32,
+    col_ptr_raw: *const i32,
+    row_idx_raw: *const i32,
+    vals_raw: *const f64,
+) -> FfiResult<(CscMatrix, Option<ValueMap>, usize)> {
+    if n_i32 <= 0 || nnz_i32 < 0 || col_ptr_raw.is_null() {
+        return Err(err_args("invalid n <= 0, nnz < 0, or null col_ptr"));
+    }
+    let n = n_i32 as usize;
+    let raw_nnz = nnz_i32 as usize;
+    let col_ptr_len = n
+        .checked_add(1)
+        .ok_or_else(|| err_args("n + 1 overflows usize"))?;
+
+    let cp_slice = unsafe { std::slice::from_raw_parts(col_ptr_raw, col_ptr_len) };
+    if cp_slice[0] != 0 {
+        return Err(err_args(format!(
+            "col_ptr[0] must be 0, got {}",
+            cp_slice[0]
+        )));
+    }
+    let mut col_ptr = Vec::new();
+    col_ptr
+        .try_reserve_exact(col_ptr_len)
+        .map_err(|_| err_oom(format!("failed to allocate col_ptr of len {col_ptr_len}")))?;
+    let mut prev = 0usize;
+    for (j, &p_i32) in cp_slice.iter().enumerate() {
+        if p_i32 < 0 {
+            return Err(err_args(format!("negative col_ptr[{j}] = {p_i32}")));
+        }
+        let p = p_i32 as usize;
+        if p < prev {
+            return Err(err_args(format!(
+                "non-monotonic col_ptr at col {j}: {p} < {prev}"
+            )));
+        }
+        prev = p;
+        col_ptr.push(p);
+    }
+    if prev != raw_nnz {
+        return Err(err_args(format!(
+            "col_ptr[n] = {prev} does not match nnz = {raw_nnz}"
+        )));
+    }
+
+    if raw_nnz > 0 && row_idx_raw.is_null() {
+        return Err(err_args("null row_idx with nnz > 0"));
+    }
+    let mut row_idx = Vec::new();
+    row_idx
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom(format!("failed to allocate row_idx of len {raw_nnz}")))?;
+    if raw_nnz > 0 {
+        let ri_slice = unsafe { std::slice::from_raw_parts(row_idx_raw, raw_nnz) };
+        for (k, &r_i32) in ri_slice.iter().enumerate() {
+            if r_i32 < 0 {
+                return Err(err_args(format!("negative row_idx[{k}] = {r_i32}")));
+            }
+            row_idx.push(r_i32 as usize);
+        }
+    }
+
+    let (mat, map) = build_csc_and_map(n, col_ptr, row_idx, vals_raw)?;
+    Ok((mat, map, raw_nnz))
+}
+
+fn parse_csc_i64(
+    n_i64: i64,
+    nnz_i64: i64,
+    col_ptr_raw: *const i64,
+    row_idx_raw: *const i64,
+    vals_raw: *const f64,
+) -> FfiResult<(CscMatrix, Option<ValueMap>, usize)> {
+    if n_i64 <= 0 || nnz_i64 < 0 || col_ptr_raw.is_null() {
+        return Err(err_args("invalid n <= 0, nnz < 0, or null col_ptr"));
+    }
+    let n = usize::try_from(n_i64).map_err(|_| err_args("n overflows usize"))?;
+    let raw_nnz = usize::try_from(nnz_i64).map_err(|_| err_args("nnz overflows usize"))?;
+    let col_ptr_len = n
+        .checked_add(1)
+        .ok_or_else(|| err_args("n + 1 overflows usize"))?;
+
+    let cp_slice = unsafe { std::slice::from_raw_parts(col_ptr_raw, col_ptr_len) };
+    if cp_slice[0] != 0 {
+        return Err(err_args(format!(
+            "col_ptr[0] must be 0, got {}",
+            cp_slice[0]
+        )));
+    }
+    let mut col_ptr = Vec::new();
+    col_ptr
+        .try_reserve_exact(col_ptr_len)
+        .map_err(|_| err_oom(format!("failed to allocate col_ptr of len {col_ptr_len}")))?;
+    let mut prev = 0usize;
+    for (j, &p_i64) in cp_slice.iter().enumerate() {
+        if p_i64 < 0 {
+            return Err(err_args(format!("negative col_ptr[{j}] = {p_i64}")));
+        }
+        let p = usize::try_from(p_i64).map_err(|_| err_args("col_ptr entry overflows usize"))?;
+        if p < prev {
+            return Err(err_args(format!(
+                "non-monotonic col_ptr at col {j}: {p} < {prev}"
+            )));
+        }
+        prev = p;
+        col_ptr.push(p);
+    }
+    if prev != raw_nnz {
+        return Err(err_args(format!(
+            "col_ptr[n] = {prev} does not match nnz = {raw_nnz}"
+        )));
+    }
+
+    if raw_nnz > 0 && row_idx_raw.is_null() {
+        return Err(err_args("null row_idx with nnz > 0"));
+    }
+    let mut row_idx = Vec::new();
+    row_idx
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom(format!("failed to allocate row_idx of len {raw_nnz}")))?;
+    if raw_nnz > 0 {
+        let ri_slice = unsafe { std::slice::from_raw_parts(row_idx_raw, raw_nnz) };
+        for (k, &r_i64) in ri_slice.iter().enumerate() {
+            if r_i64 < 0 {
+                return Err(err_args(format!("negative row_idx[{k}] = {r_i64}")));
+            }
+            let r = usize::try_from(r_i64).map_err(|_| err_args("row_idx entry overflows usize"))?;
+            row_idx.push(r);
+        }
+    }
+
+    let (mat, map) = build_csc_and_map(n, col_ptr, row_idx, vals_raw)?;
+    Ok((mat, map, raw_nnz))
+}
+
+fn create_analyzed_handle(
+    mat: CscMatrix,
+    value_map: Option<ValueMap>,
+    raw_nnz: usize,
+    opts_ptr: *const NativeLuOptions,
+    out: *mut *mut NativeLuHandle,
+) -> FfiResult {
+    let rust_opts = if opts_ptr.is_null() {
+        LuOptions::default()
+    } else {
+        options_from_c(unsafe { &*opts_ptr })?
+    };
+
+    let n = mat.n_cols;
+    let canon_nnz = mat.nnz();
+    let mut solver = LuSolver::new(rust_opts);
+
+    let t0 = Instant::now();
+    solver
+        .analyze(&mat)
+        .map_err(|e| (map_lu_error(&e), e.to_string()))?;
+    let analyze_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let mut rhs_scratch = Vec::new();
+    rhs_scratch
+        .try_reserve_exact(n)
+        .map_err(|_| err_oom(format!("failed to allocate rhs scratch of len {n}")))?;
+    rhs_scratch.resize(n, 0.0);
+
+    let mut sol_scratch = Vec::new();
+    sol_scratch
+        .try_reserve_exact(n)
+        .map_err(|_| err_oom(format!("failed to allocate sol scratch of len {n}")))?;
+    sol_scratch.resize(n, 0.0);
+
+    let val_scratch = if value_map.is_some() {
+        let mut v = Vec::new();
+        v.try_reserve_exact(canon_nnz)
+            .map_err(|_| err_oom(format!("failed to allocate val scratch of len {canon_nnz}")))?;
+        v.resize(canon_nnz, 0.0);
+        v
+    } else {
+        Vec::new()
+    };
+
+    let c_stats = stats_to_c(solver.stats(), n, canon_nnz, analyze_ms, 0.0, 0.0);
+
+    let handle = Box::new(NativeLuHandle {
+        inner: Mutex::new(HandleInner {
+            solver,
+            n,
+            raw_nnz,
+            canon_nnz,
+            value_map,
+            val_scratch,
+            rhs_scratch,
+            sol_scratch,
+            last_analyze_ms: analyze_ms,
+            last_factor_ms: 0.0,
+            last_solve_ms: 0.0,
+        }),
+        last_stats: RwLock::new(c_stats),
+    });
+
+    unsafe {
+        *out = Box::into_raw(handle);
+    }
+    Ok(())
+}
+
+fn factor_or_refactor_impl(
+    h_ptr: *mut NativeLuHandle,
+    vals_ptr: *const f64,
+    is_refactor: bool,
+) -> FfiResult {
+    if h_ptr.is_null() {
+        return Err(err_args("handle is null"));
+    }
+    let h = unsafe { &*h_ptr };
+    let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = &mut *guard;
+    let raw_nnz = inner.raw_nnz;
+    if raw_nnz > 0 && vals_ptr.is_null() {
+        return Err(err_args("null vals pointer with nnz > 0"));
+    }
+    let raw_vals: &[f64] = if raw_nnz == 0 {
+        &[]
+    } else {
+        let s = unsafe { std::slice::from_raw_parts(vals_ptr, raw_nnz) };
+        if let Some((idx, &v)) = s.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(err_args(format!("non-finite matrix value {v} at index {idx}")));
+        }
+        s
+    };
+
+    let t0 = Instant::now();
+    let res = match &inner.value_map {
+        None => {
+            if is_refactor {
+                inner.solver.refactor_values(raw_vals)
+            } else {
+                inner.solver.factor_values(raw_vals)
+            }
+        }
+        Some(ValueMap::Permute(src_idx)) => {
+            let scratch = &mut inner.val_scratch;
+            scratch.resize(src_idx.len(), 0.0);
+            for (dst, &src) in src_idx.iter().enumerate() {
+                scratch[dst] = raw_vals[src];
+            }
+            if is_refactor {
+                inner.solver.refactor_values(scratch)
+            } else {
+                inner.solver.factor_values(scratch)
+            }
+        }
+        Some(ValueMap::Accumulate { dst_ptr, src_idx }) => {
+            let scratch = &mut inner.val_scratch;
+            let canon_nnz = dst_ptr.len().saturating_sub(1);
+            scratch.resize(canon_nnz, 0.0);
+            for dst in 0..canon_nnz {
+                let mut sum = 0.0;
+                for &src in &src_idx[dst_ptr[dst]..dst_ptr[dst + 1]] {
+                    sum += raw_vals[src];
+                }
+                if !sum.is_finite() {
+                    return Err(err_numeric(format!(
+                        "summed duplicate value overflowed at canonical index {dst}"
+                    )));
+                }
+                scratch[dst] = sum;
+            }
+            if is_refactor {
+                inner.solver.refactor_values(scratch)
+            } else {
+                inner.solver.factor_values(scratch)
+            }
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    match res {
+        Ok(()) => {
+            inner.last_factor_ms = elapsed_ms;
+            let c_stats = stats_to_c(
+                inner.solver.stats(),
+                inner.n,
+                inner.canon_nnz,
+                inner.last_analyze_ms,
+                elapsed_ms,
+                inner.last_solve_ms,
+            );
+            *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+            Ok(())
+        }
+        Err(ref e) => {
+            let c_stats = stats_to_c(
+                inner.solver.stats(),
+                inner.n,
+                inner.canon_nnz,
+                inner.last_analyze_ms,
+                elapsed_ms,
+                inner.last_solve_ms,
+            );
+            *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+            Err((map_lu_error(e), e.to_string()))
+        }
+    }
+}
+
+fn solve_single_impl(
+    h_ptr: *mut NativeLuHandle,
+    b_ptr: *const f64,
+    x_ptr: *mut f64,
+    transpose: bool,
+) -> FfiResult {
+    if h_ptr.is_null() || b_ptr.is_null() || x_ptr.is_null() {
+        return Err(err_args("null handle, b, or x pointer in solve"));
+    }
+    let h = unsafe { &*h_ptr };
+    let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.solver.is_factored() {
+        return Err(err_not_factored("solve called before successful factor"));
+    }
+    let n = guard.n;
+
+    // Copy b into preallocated scratch first so b == x (or partial overlap) is 100% UB-free.
+    let mut rhs = std::mem::take(&mut guard.rhs_scratch);
+    let mut sol = std::mem::take(&mut guard.sol_scratch);
+    rhs.resize(n, 0.0);
+    sol.resize(n, 0.0);
+    rhs.copy_from_slice(unsafe { std::slice::from_raw_parts(b_ptr, n) });
+
+    if let Some((idx, &v)) = rhs.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        guard.rhs_scratch = rhs;
+        guard.sol_scratch = sol;
+        return Err(err_args(format!("non-finite RHS value {v} at index {idx}")));
+    }
+
+    let t0 = Instant::now();
+    let res = if transpose {
+        guard.solver.solve_transpose_into(&rhs, &mut sol)
+    } else {
+        guard.solver.solve_into(&rhs, &mut sol)
+    };
+    let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    if let Err(e) = res {
+        guard.rhs_scratch = rhs;
+        guard.sol_scratch = sol;
+        return Err((map_lu_error(&e), e.to_string()));
+    }
+
+    if sol.iter().any(|v| !v.is_finite()) {
+        guard.rhs_scratch = rhs;
+        guard.sol_scratch = sol;
+        return Err(err_numeric("solve produced non-finite solution"));
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(sol.as_ptr(), x_ptr, n);
+    }
+
+    guard.rhs_scratch = rhs;
+    guard.sol_scratch = sol;
+    guard.last_solve_ms = solve_ms;
+
+    let c_stats = stats_to_c(
+        guard.solver.stats(),
+        guard.n,
+        guard.canon_nnz,
+        guard.last_analyze_ms,
+        guard.last_factor_ms,
+        solve_ms,
+    );
+    *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+    Ok(())
+}
+
+// =========================================================================
+// Version, Diagnostics & SIMD Info
+// =========================================================================
+
+/// Return static, NUL-terminated UTF-8 SemVer string (`"1.0.0"`). Never returns NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_version() -> *const c_char {
+    VERSION_CSTR.as_ptr() as *const c_char
+}
+
+/// Return thread-local, NUL-terminated UTF-8 diagnostic message for the last failed
+/// `native_lu_*` call on the calling thread (`""` after `NATIVE_LU_OK`, never NULL).
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_last_error() -> *const c_char {
+    LAST_ERROR
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map(|guard| guard.as_ptr())
+                .unwrap_or(EMPTY_CSTR.as_ptr() as *const c_char)
+        })
+        .unwrap_or(EMPTY_CSTR.as_ptr() as *const c_char)
+}
+
+/// Return runtime-detected CPU SIMD level: `0 = Scalar`, `1 = AVX2`, `2 = AVX-512`.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_simd_level() -> i32 {
+    detect_simd_level()
+}
+
+// =========================================================================
+// Options, Analysis, Factorization, Refactorization
+// =========================================================================
+
+/// Populate `*out` with default `native-lu` options.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_default_options(out: *mut NativeLuOptions) -> i32 {
+    ffi_guard(|| {
+        if out.is_null() {
+            return Err(err_args("out is null in native_lu_default_options"));
+        }
+        unsafe {
+            *out = NativeLuOptions::default();
+        }
+        Ok(())
+    })
+}
+
+/// Create a solver handle and run symbolic analysis (plus optional MC64 matching/scaling if
+/// `vals != NULL`) on a 0-based `int32_t` CSC square matrix (`n x n`, `nnz` nonzeros).
+///
+/// - `vals` may be `NULL` for pattern-only analysis (e.g. SPICE topology setup).
+/// - `opts` may be `NULL` to use `native_lu_default_options`.
+/// - On failure, sets `*out = NULL` (if `out != NULL`) and returns a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_analyze(
+    n: i32,
+    nnz: i32,
+    col_ptr: *const i32,
+    row_idx: *const i32,
+    vals: *const f64,
+    opts: *const NativeLuOptions,
+    out: *mut *mut NativeLuHandle,
+) -> i32 {
+    ffi_guard(|| {
+        if out.is_null() {
+            return Err(err_args("out is null in native_lu_analyze"));
+        }
+        unsafe {
+            *out = std::ptr::null_mut();
+        }
+        let (mat, value_map, raw_nnz) = parse_csc_i32(n, nnz, col_ptr, row_idx, vals)?;
+        create_analyzed_handle(mat, value_map, raw_nnz, opts, out)
+    })
+}
+
+/// 64-bit index variant of `native_lu_analyze` for matrices with `int64_t` CSC pointers/indices.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_analyze_i64(
+    n: i64,
+    nnz: i64,
+    col_ptr: *const i64,
+    row_idx: *const i64,
+    vals: *const f64,
+    opts: *const NativeLuOptions,
+    out: *mut *mut NativeLuHandle,
+) -> i32 {
+    ffi_guard(|| {
+        if out.is_null() {
+            return Err(err_args("out is null in native_lu_analyze_i64"));
+        }
+        unsafe {
+            *out = std::ptr::null_mut();
+        }
+        let (mat, value_map, raw_nnz) = parse_csc_i64(n, nnz, col_ptr, row_idx, vals)?;
+        create_analyzed_handle(mat, value_map, raw_nnz, opts, out)
+    })
+}
+
+/// Perform full numerical `PAQ = LU` factorization with pivoting using `vals` matching the
+/// analyzed CSC sparsity pattern.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_factor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
+    ffi_guard(|| factor_or_refactor_impl(h, vals, false))
+}
+
+/// Fast zero-allocation numerical refactorization reusing the cached analysis, workspace,
+/// and pivot sequence (auto-falling back to full pivoting if a pivot becomes unstable).
+/// Designed for repeated SPICE Newton-Raphson and IPM iterations.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_refactor(h: *mut NativeLuHandle, vals: *const f64) -> i32 {
+    ffi_guard(|| factor_or_refactor_impl(h, vals, true))
+}
+
+// =========================================================================
+// Solves (Single, In-Place, Transpose, Multi-RHS)
+// =========================================================================
+
+/// Solve `A x = b`. `b` and `x` each have length `n` and may alias (`b == x` is safe).
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_solve(
+    h: *mut NativeLuHandle,
+    b: *const f64,
+    x: *mut f64,
+) -> i32 {
+    ffi_guard(|| solve_single_impl(h, b, x, false))
+}
+
+/// Solve `A x = b` in place, overwriting `rhs_and_sol` (`len == n`) with `x`.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_solve_in_place(
+    h: *mut NativeLuHandle,
+    rhs_and_sol: *mut f64,
+) -> i32 {
+    ffi_guard(|| solve_single_impl(h, rhs_and_sol as *const f64, rhs_and_sol, false))
+}
+
+/// Solve `A^T x = b`. `b` and `x` each have length `n` and may alias (`b == x` is safe).
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_solve_transpose(
+    h: *mut NativeLuHandle,
+    b: *const f64,
+    x: *mut f64,
+) -> i32 {
+    ffi_guard(|| solve_single_impl(h, b, x, true))
+}
+
+/// Solve `A X = B` for `nrhs` column-major `n x nrhs` right-hand sides
+/// (`B[k * n + i]` is row `i` of right-hand side `k`). `B` and `X` may alias (`B == X` is safe).
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_solve_multi(
+    h: *mut NativeLuHandle,
+    nrhs: i32,
+    b: *const f64,
+    x: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if h.is_null() || nrhs < 0 {
+            return Err(err_args("null handle or negative nrhs in native_lu_solve_multi"));
+        }
+        let nrhs_usize = nrhs as usize;
+        let handle = unsafe { &*h };
+        let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.solver.is_factored() {
+            return Err(err_not_factored(
+                "native_lu_solve_multi called before successful factor",
+            ));
+        }
+        if nrhs_usize == 0 {
+            return Ok(());
+        }
+        if b.is_null() || x.is_null() {
+            return Err(err_args("null B or X pointer with nrhs > 0"));
+        }
+        let n = guard.n;
+        let total = n
+            .checked_mul(nrhs_usize)
+            .ok_or_else(|| err_args("n * nrhs overflows usize"))?;
+
+        // Fast path for nrhs == 1 uses preallocated scratch buffers.
+        if nrhs_usize == 1 {
+            drop(guard);
+            return solve_single_impl(h, b, x, false);
+        }
+
+        let mut rhs_buf = Vec::new();
+        rhs_buf
+            .try_reserve_exact(total)
+            .map_err(|_| err_oom(format!("failed to allocate multi-RHS buffer of len {total}")))?;
+        rhs_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(b, total) });
+        if let Some((idx, &v)) = rhs_buf.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(err_args(format!(
+                "non-finite multi-RHS value {v} at flat index {idx}"
+            )));
+        }
+
+        let mut sol_buf = Vec::new();
+        sol_buf
+            .try_reserve_exact(total)
+            .map_err(|_| err_oom(format!("failed to allocate multi-sol buffer of len {total}")))?;
+        sol_buf.resize(total, 0.0);
+
+        let t0 = Instant::now();
+        guard
+            .solver
+            .solve_multi_rhs_into(&rhs_buf, &mut sol_buf, nrhs_usize)
+            .map_err(|e| (map_lu_error(&e), e.to_string()))?;
+        let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        if sol_buf.iter().any(|v| !v.is_finite()) {
+            return Err(err_numeric("native_lu_solve_multi produced non-finite solution"));
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(sol_buf.as_ptr(), x, total);
+        }
+
+        guard.last_solve_ms = solve_ms;
+        let c_stats = stats_to_c(
+            guard.solver.stats(),
+            guard.n,
+            guard.canon_nnz,
+            guard.last_analyze_ms,
+            guard.last_factor_ms,
+            solve_ms,
+        );
+        *handle.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+        Ok(())
+    })
+}
+
+// =========================================================================
+// Optional Explicit CSC Factor Extraction (for SciPy SuperLU .L / .U)
+// =========================================================================
+
+/// Query dimensions of extracted `(L, U)` CSC factors.
+/// Returns `NATIVE_LU_ERR_NOT_SUPPORTED` (`-7`) if the active engine does not materialize CSC factors.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_extract_lu_dims(
+    h: *const NativeLuHandle,
+    out_n: *mut i64,
+    out_nnz_l: *mut i64,
+    out_nnz_u: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if h.is_null() || out_n.is_null() || out_nnz_l.is_null() || out_nnz_u.is_null() {
+            return Err(err_args("null pointer in native_lu_extract_lu_dims"));
+        }
+        let handle = unsafe { &*h };
+        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.solver.is_factored() {
+            return Err(err_not_factored(
+                "native_lu_extract_lu_dims called before successful factor",
+            ));
+        }
+        let Some((l, u)) = guard.solver.extract_lu_csc() else {
+            return Err((
+                NATIVE_LU_ERR_NOT_SUPPORTED,
+                "active LU backend does not expose explicit CSC L/U extraction".into(),
+            ));
+        };
+        unsafe {
+            *out_n = usize_to_i64_sat(guard.n);
+            *out_nnz_l = usize_to_i64_sat(l.nnz());
+            *out_nnz_u = usize_to_i64_sat(u.nnz());
+        }
+        Ok(())
+    })
+}
+
+/// Copy extracted `(L, U)` CSC buffers into caller-allocated `int64_t`/`double` arrays whose
+/// sizes were queried via `native_lu_extract_lu_dims`.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_extract_lu_csc(
+    h: *const NativeLuHandle,
+    l_col_ptr: *mut i64,
+    l_row_idx: *mut i64,
+    l_vals: *mut f64,
+    u_col_ptr: *mut i64,
+    u_row_idx: *mut i64,
+    u_vals: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if h.is_null() || l_col_ptr.is_null() || u_col_ptr.is_null() {
+            return Err(err_args("null pointer in native_lu_extract_lu_csc"));
+        }
+        let handle = unsafe { &*h };
+        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.solver.is_factored() {
+            return Err(err_not_factored(
+                "native_lu_extract_lu_csc called before successful factor",
+            ));
+        }
+        let Some((l, u)) = guard.solver.extract_lu_csc() else {
+            return Err((
+                NATIVE_LU_ERR_NOT_SUPPORTED,
+                "active LU backend does not expose explicit CSC L/U extraction".into(),
+            ));
+        };
+        if l.nnz() > 0 && (l_row_idx.is_null() || l_vals.is_null()) {
+            return Err(err_args("null L row_idx or vals buffer with nnz_l > 0"));
+        }
+        if u.nnz() > 0 && (u_row_idx.is_null() || u_vals.is_null()) {
+            return Err(err_args("null U row_idx or vals buffer with nnz_u > 0"));
+        }
+        unsafe {
+            let l_cp = std::slice::from_raw_parts_mut(l_col_ptr, l.col_ptr.len());
+            for (dst, &src) in l_cp.iter_mut().zip(l.col_ptr.iter()) {
+                *dst = usize_to_i64_sat(src);
+            }
+            if l.nnz() > 0 {
+                let l_ri = std::slice::from_raw_parts_mut(l_row_idx, l.row_idx.len());
+                for (dst, &src) in l_ri.iter_mut().zip(l.row_idx.iter()) {
+                    *dst = usize_to_i64_sat(src);
+                }
+                std::ptr::copy_nonoverlapping(l.values.as_ptr(), l_vals, l.values.len());
+            }
+
+            let u_cp = std::slice::from_raw_parts_mut(u_col_ptr, u.col_ptr.len());
+            for (dst, &src) in u_cp.iter_mut().zip(u.col_ptr.iter()) {
+                *dst = usize_to_i64_sat(src);
+            }
+            if u.nnz() > 0 {
+                let u_ri = std::slice::from_raw_parts_mut(u_row_idx, u.row_idx.len());
+                for (dst, &src) in u_ri.iter_mut().zip(u.row_idx.iter()) {
+                    *dst = usize_to_i64_sat(src);
+                }
+                std::ptr::copy_nonoverlapping(u.values.as_ptr(), u_vals, u.values.len());
+            }
+        }
+        Ok(())
+    })
+}
+
+// =========================================================================
+// Statistics & Destruction
+// =========================================================================
+
+/// Copy the most recent solver statistics into `*out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut NativeLuStats) -> i32 {
+    ffi_guard(|| {
+        if h.is_null() || out.is_null() {
+            return Err(err_args("null handle or out pointer in native_lu_stats"));
+        }
+        let handle = unsafe { &*h };
+        let stats = *handle.last_stats.read().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            *out = stats;
+        }
+        Ok(())
+    })
+}
+
+/// Free a solver handle previously allocated by `native_lu_analyze` or `native_lu_analyze_i64`.
+///
+/// Passing `NULL` is a safe no-op. Never unwinds across C.
+#[unsafe(no_mangle)]
+pub extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
+    if h.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(h));
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn test_abi_struct_sizes_and_defaults() {
+        assert_eq!(std::mem::size_of::<NativeLuOptions>(), 64);
+        assert_eq!(std::mem::size_of::<NativeLuStats>(), 136);
+
+        let mut opts = NativeLuOptions {
+            ordering: -1,
+            scaling: -1,
+            btf: -1,
+            precision: -1,
+            num_threads: -1,
+            ir_max_iters: -1,
+            supernode_relax: -1,
+            btf_small_block_limit: -1,
+            use_gmres_ir: -1,
+            reserved: -1,
+            pivot_tol: -1.0,
+            small_pivot_tol: -1.0,
+            ir_tol: -1.0,
+        };
+        assert_eq!(native_lu_default_options(&mut opts), NATIVE_LU_OK);
+        assert_eq!(opts.ordering, NATIVE_LU_ORDERING_AUTO);
+        assert_eq!(opts.scaling, NATIVE_LU_SCALING_AUTO);
+        assert_eq!(opts.btf, NATIVE_LU_BTF_AUTO);
+        assert_eq!(opts.precision, NATIVE_LU_PRECISION_FP64);
+        assert_eq!(opts.use_gmres_ir, 1);
+        assert!((opts.pivot_tol - 0.1).abs() < 1e-15);
+        assert_eq!(opts.small_pivot_tol, 0.0);
+
+        let ver = unsafe { CStr::from_ptr(native_lu_version()) }.to_str().unwrap();
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
+        let expected_simd = match active_simd_level() {
+            SimdLevel::Avx512 => NATIVE_LU_SIMD_AVX512,
+            SimdLevel::Avx2 => NATIVE_LU_SIMD_AVX2,
+            SimdLevel::Scalar => NATIVE_LU_SIMD_SCALAR,
+        };
+        assert_eq!(native_lu_simd_level(), expected_simd);
+    }
+
+    #[test]
+    fn test_null_pointer_guards() {
+        assert_eq!(
+            native_lu_default_options(std::ptr::null_mut()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        let msg = unsafe { CStr::from_ptr(native_lu_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(!msg.is_empty());
+
+        let mut handle: *mut NativeLuHandle = std::ptr::null_mut();
+        assert_eq!(
+            native_lu_analyze(
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut handle
+            ),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert!(handle.is_null());
+
+        assert_eq!(
+            native_lu_factor(std::ptr::null_mut(), std::ptr::null()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_lu_refactor(std::ptr::null_mut(), std::ptr::null()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_lu_solve(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_lu_solve_transpose(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_lu_solve_multi(std::ptr::null_mut(), 1, std::ptr::null(), std::ptr::null_mut()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_lu_stats(std::ptr::null(), std::ptr::null_mut()),
+            NATIVE_LU_ERR_INVALID_ARGS
+        );
+        // NULL free is a safe no-op.
+        native_lu_free(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn test_analyze_and_free_concurrent_handles() {
+        let col_ptr = [0i32, 2, 4];
+        let row_idx = [0i32, 1, 0, 1];
+        let vals = [4.0f64, 1.0, 2.0, 3.0];
+
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut h: *mut NativeLuHandle = std::ptr::null_mut();
+                    let rc = native_lu_analyze(
+                        2,
+                        4,
+                        col_ptr.as_ptr(),
+                        row_idx.as_ptr(),
+                        vals.as_ptr(),
+                        std::ptr::null(),
+                        &mut h,
+                    );
+                    assert_eq!(rc, NATIVE_LU_OK);
+                    assert!(!h.is_null());
+                    let mut st = NativeLuStats::default();
+                    assert_eq!(native_lu_stats(h, &mut st), NATIVE_LU_OK);
+                    assert_eq!(st.n, 2);
+                    assert_eq!(st.nnz_a, 4);
+                    native_lu_free(h);
+                })
+            })
+            .collect();
+
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_c_abi_singular_and_refactor_rejection() {
+        // 1. Structurally singular (empty row 1)
+        let col_ptr_s = [0i32, 1, 2];
+        let row_idx_s = [0i32, 0];
+        let vals_s = [2.0f64, 3.0];
+        let mut h_s: *mut NativeLuHandle = std::ptr::null_mut();
+        let rc_s = native_lu_analyze(
+            2,
+            2,
+            col_ptr_s.as_ptr(),
+            row_idx_s.as_ptr(),
+            vals_s.as_ptr(),
+            std::ptr::null(),
+            &mut h_s,
+        );
+        assert!(
+            rc_s == NATIVE_LU_ERR_STRUCTURALLY_SINGULAR || rc_s == NATIVE_LU_ERR_SINGULAR,
+            "expected singular rejection on empty row, got rc={rc_s}"
+        );
+        assert!(h_s.is_null());
+
+        // 2. Numerically singular (identical rows: [[1, 2], [1, 2]])
+        let col_ptr = [0i32, 2, 4];
+        let row_idx = [0i32, 1, 0, 1];
+        let vals_sing = [1.0f64, 1.0, 2.0, 2.0];
+        let mut h: *mut NativeLuHandle = std::ptr::null_mut();
+        let rc_a = native_lu_analyze(
+            2,
+            4,
+            col_ptr.as_ptr(),
+            row_idx.as_ptr(),
+            vals_sing.as_ptr(),
+            std::ptr::null(),
+            &mut h,
+        );
+        assert_eq!(rc_a, NATIVE_LU_OK);
+        let rc_f = native_lu_factor(h, vals_sing.as_ptr());
+        assert_eq!(rc_f, NATIVE_LU_ERR_SINGULAR);
+        let msg = unsafe { CStr::from_ptr(native_lu_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(msg.to_ascii_lowercase().contains("singular"), "msg={msg}");
+        native_lu_free(h);
+
+        // 3. Valid factor followed by singular refactor
+        let vals_ok = [4.0f64, 1.0, 2.0, 3.0];
+        let mut h2: *mut NativeLuHandle = std::ptr::null_mut();
+        assert_eq!(
+            native_lu_analyze(
+                2,
+                4,
+                col_ptr.as_ptr(),
+                row_idx.as_ptr(),
+                vals_ok.as_ptr(),
+                std::ptr::null(),
+                &mut h2,
+            ),
+            NATIVE_LU_OK
+        );
+        assert_eq!(native_lu_factor(h2, vals_ok.as_ptr()), NATIVE_LU_OK);
+        let rc_ref = native_lu_refactor(h2, vals_sing.as_ptr());
+        assert_eq!(rc_ref, NATIVE_LU_ERR_SINGULAR);
+        native_lu_free(h2);
+    }
+}

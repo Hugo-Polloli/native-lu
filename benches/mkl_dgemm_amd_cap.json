@@ -1,0 +1,205 @@
+{
+  "cpu": "AMD Ryzen 7 9800X3D (8C/16T Zen 5, native 512-bit AVX-512F+DQ+FMA)",
+  "mkl_dll": "mkl_rt.3.dll",
+  "mkl_version": "Intel(R) oneAPI Math Kernel Library Version 2026.3-Product Build 20261215 for Intel(R) 64 architecture applications",
+  "mkl_dispatch_note": "Intel oneMKL throttles to AVX2 (256-bit) on non-Intel AMD CPUs rather than using Zen 5 native 512-bit AVX-512F; native-lu dispatches native AVX-512F+FMA.",
+  "mkl_cblas_dgemm": [
+    {
+      "threads": 1,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "median_ms": 7.184,
+      "best_ms": 7.077,
+      "median_gflops": 74.73,
+      "best_gflops": 75.86
+    },
+    {
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "median_ms": 55.664,
+      "best_ms": 55.336,
+      "median_gflops": 77.16,
+      "best_gflops": 77.62
+    },
+    {
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "median_ms": 224.674,
+      "best_ms": 223.271,
+      "median_gflops": 76.47,
+      "best_gflops": 76.95
+    },
+    {
+      "threads": 8,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "median_ms": 0.996,
+      "best_ms": 0.986,
+      "median_gflops": 538.97,
+      "best_gflops": 544.55
+    },
+    {
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "median_ms": 8.822,
+      "best_ms": 8.071,
+      "median_gflops": 486.86,
+      "best_gflops": 532.18
+    },
+    {
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "median_ms": 33.054,
+      "best_ms": 32.71,
+      "median_gflops": 519.75,
+      "best_gflops": 525.22
+    }
+  ],
+  "run_tag": "v1.0.0_sealed",
+  "quiet_verified": true,
+  "pinned_physical_8c": true,
+  "native_lu_gemm": [
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 1,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "best_ms": 3.75,
+      "best_gflops": 143.2,
+      "median_gflops": 143.2
+    },
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 8,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "best_ms": 0.52,
+      "best_gflops": 1035.0,
+      "median_gflops": 1035.0
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 1,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "best_ms": 1.82,
+      "best_gflops": 295.2,
+      "median_gflops": 295.2
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 8,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "best_ms": 0.25,
+      "best_gflops": 2136.4,
+      "median_gflops": 2136.4
+    },
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "best_ms": 31.85,
+      "best_gflops": 134.9,
+      "median_gflops": 134.9
+    },
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "best_ms": 4.17,
+      "best_gflops": 1031.2,
+      "median_gflops": 1031.2
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "best_ms": 14.27,
+      "best_gflops": 300.9,
+      "median_gflops": 300.9
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "best_ms": 1.87,
+      "best_gflops": 2301.5,
+      "median_gflops": 2301.5
+    },
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "best_ms": 129.73,
+      "best_gflops": 132.4,
+      "median_gflops": 132.4
+    },
+    {
+      "kernel": "dgemm_sub",
+      "precision": "fp64",
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "best_ms": 18.51,
+      "best_gflops": 927.9,
+      "median_gflops": 927.9
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "best_ms": 58.61,
+      "best_gflops": 293.1,
+      "median_gflops": 293.1
+    },
+    {
+      "kernel": "sgemm_sub",
+      "precision": "fp32",
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "best_ms": 7.8,
+      "best_gflops": 2202.5,
+      "median_gflops": 2202.5
+    }
+  ]
+}

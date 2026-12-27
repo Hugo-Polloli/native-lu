@@ -1,0 +1,17 @@
+[package]
+name = "faer_baseline"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone faer sparse general unsymmetric LU (PAQ = LU) benchmark binary for native-lu comparison"
+
+[workspace]
+
+[dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = false

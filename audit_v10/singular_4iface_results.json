@@ -1,0 +1,345 @@
+{
+  "failures": 0,
+  "results": [
+    {
+      "matrix": "struct_empty_row_10",
+      "kind": "structural",
+      "mode": "default_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_row_10",
+      "kind": "structural",
+      "mode": "default_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_row_10",
+      "kind": "structural",
+      "mode": "tol0_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_row_10",
+      "kind": "structural",
+      "mode": "tol0_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_col_10",
+      "kind": "structural",
+      "mode": "default_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_col_10",
+      "kind": "structural",
+      "mode": "default_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_col_10",
+      "kind": "structural",
+      "mode": "tol0_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_empty_col_10",
+      "kind": "structural",
+      "mode": "tol0_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 9 < 10)"
+      }
+    },
+    {
+      "matrix": "struct_hall_12",
+      "kind": "structural",
+      "mode": "default_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 11 < 12)"
+      }
+    },
+    {
+      "matrix": "struct_hall_12",
+      "kind": "structural",
+      "mode": "default_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 11 < 12)"
+      }
+    },
+    {
+      "matrix": "struct_hall_12",
+      "kind": "structural",
+      "mode": "tol0_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 11 < 12)"
+      }
+    },
+    {
+      "matrix": "struct_hall_12",
+      "kind": "structural",
+      "mode": "tol0_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "analyze rejected rc=-3"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuStructurallySingularError: code=-3)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: analyze failed: structurally singular matrix: rank 11 < 12)"
+      }
+    },
+    {
+      "matrix": "numeric_dup_row_8",
+      "kind": "numeric",
+      "mode": "default_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 1 (1 zero/t)"
+      }
+    },
+    {
+      "matrix": "numeric_dup_row_8",
+      "kind": "numeric",
+      "mode": "default_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 1 (1 zero/t)"
+      }
+    },
+    {
+      "matrix": "numeric_dup_row_8",
+      "kind": "numeric",
+      "mode": "tol0_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 1 (1 zero/t)"
+      }
+    },
+    {
+      "matrix": "numeric_dup_row_8",
+      "kind": "numeric",
+      "mode": "tol0_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 1 (1 zero/t)"
+      }
+    },
+    {
+      "matrix": "numeric_rankdef_256_mf",
+      "kind": "numeric",
+      "mode": "default_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 51 (1 zero/)"
+      }
+    },
+    {
+      "matrix": "numeric_rankdef_256_mf",
+      "kind": "numeric",
+      "mode": "default_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 51 (1 zero/)"
+      }
+    },
+    {
+      "matrix": "numeric_rankdef_256_mf",
+      "kind": "numeric",
+      "mode": "tol0_auto",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 51 (1 zero/)"
+      }
+    },
+    {
+      "matrix": "numeric_rankdef_256_mf",
+      "kind": "numeric",
+      "mode": "tol0_mf",
+      "c_abi": {
+        "pass": true,
+        "detail": "factor rejected rc=-2"
+      },
+      "python": {
+        "pass": true,
+        "detail": "rejected (NativeLuSingularError: code=-2)"
+      },
+      "cli": {
+        "pass": true,
+        "detail": "rejected exit=1 (error: factor failed: singular matrix: numerically singular pivot at supernode 51 (1 zero/)"
+      }
+    }
+  ]
+}

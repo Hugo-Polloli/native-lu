@@ -1,0 +1,29 @@
+{
+  "owner": "lab-native-lu",
+  "timestamp": "2026-12-27T03:40:10",
+  "command": [
+    "pwsh",
+    "-NoProfile",
+    "-File",
+    "<scratch>/run_v10_sealed.ps1"
+  ],
+  "exit_code": 0,
+  "wall_s": 5027.2948,
+  "quiet_verified": true,
+  "pinned_physical_8c": true,
+  "high_priority": false,
+  "env_before": {
+    "ram_free_gb": 37.7,
+    "cargo_count": 0,
+    "rustc_count": 0,
+    "ram_total_gb": 63.4,
+    "cpu_pct": 17.0
+  },
+  "env_after": {
+    "ram_free_gb": 34.4,
+    "cpu_pct": 52.4,
+    "ram_total_gb": 63.4,
+    "rustc_count": 0,
+    "cargo_count": 0
+  }
+}

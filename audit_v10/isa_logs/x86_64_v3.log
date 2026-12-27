@@ -1,0 +1,215 @@
+   Compiling native-lu v1.0.0 (<repo>)
+    Finished `release` profile [optimized] target(s) in 1m 09s
+     Running unittests src\lib.rs (audit_v10\tmp_isa_x86_64_v3\release\build\native-lu/d0889121a00b15d9\out\native_lu-d0889121a00b15d9.exe)
+
+running 121 tests
+test ffi::c_api::tests::test_abi_struct_sizes_and_defaults ... ok
+test ffi::c_api::tests::test_analyze_and_free_concurrent_handles ... ok
+test ffi::c_api::tests::test_c_abi_singular_and_refactor_rejection ... ok
+test ffi::c_api::tests::test_null_pointer_guards ... ok
+test kernel::dense_lu::tests::bench_front_shapes_9800x3d ... ignored
+test kernel::dense_lu::tests::test_factor_front_panel_threshold_with_delays_and_root ... ok
+test kernel::dense_lu::tests::test_trsm_all_variants ... ok
+test kernel::dense_lu::tests::test_trsm_par_and_f32_panel_lu ... ok
+test kernel::dense_lu::tests::test_trsv_and_gemv ... ok
+test kernel::gemm_avx512::tests::bench_gemm_9800x3d ... ignored
+test kernel::gemm_avx512::tests::test_dgemm_all_layouts_and_edge_dims ... ok
+test kernel::gemm_avx512::tests::test_dgemm_and_sgemm_par_dag_pool ... ok
+test kernel::gemm_avx512::tests::test_dgemm_tile_partition ... ok
+test kernel::gemm_avx512::tests::test_sgemm_all_layouts_and_edge_dims ... ok
+test matrix::tests::test_aat_pattern_and_mtx_formats ... ok
+test matrix::tests::test_triplets_transpose_spmv_and_berr ... ok
+test numeric::fp32::tests::test_fp32_extreme_scaling_and_ill_conditioned_gmres_rescue ... ok
+test numeric::fp32::tests::test_fp32_multifrontal_conv_diff_gmres_ir_and_refactor ... ok
+test numeric::fp32::tests::test_fp32_rejects_rank_deficient_and_non_finite_rhs ... ok
+test numeric::gp_lu::tests::test_gp_lu_convdiff_and_transpose ... ok
+test numeric::gp_lu::tests::test_gp_lu_refactor_fast_and_fallback ... ok
+test numeric::gp_lu::tests::test_gp_lu_singular_and_extract_csc ... ok
+test numeric::gp_lu::tests::test_gp_lu_strict_singular_rounding_noise_and_recovery ... ok
+test numeric::gp_lu::tests::test_gp_lu_zero_diagonal_and_col_perm ... ok
+test numeric::klu_block::tests::bench_smoke_circuits_real_matrices ... ignored
+test numeric::klu_block::tests::test_dense_block_lu_2x2_through_32x32 ... ok
+test numeric::klu_block::tests::test_dense_block_strict_singular_rounding_noise ... ok
+test numeric::klu_block::tests::test_klu_btf_parallel_factor_refactor_solve_and_transpose ... ok
+test numeric::klu_block::tests::test_klu_large_block_hook_dispatch_and_fallback ... ok
+test numeric::multifrontal::tests::hybrid_btf_with_large_multifrontal_block ... ok
+test numeric::multifrontal::tests::multifrontal_convection_diffusion_1t_and_8t ... ok
+test numeric::multifrontal::tests::multifrontal_delayed_pivots_and_refactor ... ok
+[FIRST-FACTOR] circuit_4.mtx  factor_ms(fresh x3)=["24.08", "18.99", "21.31"] refactor_ms(x4)=["17.01", "13.09", "13.30", "13.48"]
+[FIRST-FACTOR] hvdc1.mtx      factor_ms(fresh x3)=["4.75", "4.00", "3.79"] refactor_ms(x4)=["2.02", "3.46", "2.87", "1.70"]
+[FIRST-FACTOR] wang4.mtx      factor_ms(fresh x3)=["58.05", "51.67", "52.51"] refactor_ms(x4)=["51.77", "45.91", "36.10", "38.01"]
+[FIRST-FACTOR] bayer04.mtx    factor_ms(fresh x3)=["18.86", "21.39", "12.11"] refactor_ms(x4)=["8.18", "7.23", "8.75", "8.68"]
+test numeric::multifrontal::tests::multifrontal_first_factor_vs_refactor_profile ... ok
+[SMOKE] orsirr_1.mtx         engine=MF-AVX512 n=  1030 an=  4.75ms fac=  3.36ms ref=  3.30ms slv= 0.29ms del=   0 tiny=  0 berr=1.51e-16 ref_berr=1.51e-16
+[SMOKE] garon2.mtx           engine=MF-AVX512 n= 13535 an= 65.36ms fac=  6.97ms ref=  5.68ms slv= 2.60ms del=   0 tiny=  0 berr=5.31e-16 ref_berr=5.31e-16
+[SMOKE] FEM_3D_thermal1.mtx  engine=MF-AVX512 n= 17880 an= 73.02ms fac= 15.45ms ref= 12.20ms slv= 5.39ms del=   0 tiny=  0 berr=3.99e-16 ref_berr=3.99e-16
+[SMOKE] sinc12.mtx           engine=BTF-KLU   n=  7500 an=117.89ms fac= 67.65ms ref= 63.78ms slv= 4.51ms del= 136 tiny=  0 berr=5.49e-15 ref_berr=6.75e-15
+[SMOKE] bayer04.mtx          engine=BTF-KLU   n= 20545 an= 67.99ms fac= 12.61ms ref= 10.00ms slv= 2.55ms del=   2 tiny=  0 berr=8.63e-17 ref_berr=8.63e-17
+test numeric::multifrontal::tests::multifrontal_real_suitesparse_smoke ... ok
+test numeric::multifrontal::tests::multifrontal_zero_diagonal_with_mc64 ... ok
+test numeric::solve::tests::test_dd_gmres_ir_rescues_stalled_unsymmetric_factor ... ok
+test numeric::solve::tests::test_dd_residual_exact_cancellation ... ok
+test numeric::solve::tests::test_gp_and_btf_solves_transpose_and_multi_rhs ... ok
+test numeric::solve::tests::test_multifrontal_solve_transpose_and_multi_rhs ... ok
+test numeric::solve::tests::test_non_finite_rhs_rejected_cleanly ... ok
+test ordering::amd_aat::tests::test_complete_graph_supervariables ... ok
+
+thread 'ordering::amd_aat::tests::test_compute_amd_rejects_non_monotonic_col_ptr' (33744) panicked at src\ordering\amd_aat.rs:224:9:
+compute_amd: non-monotonic col_ptr at col 1: 2 > 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test ordering::amd_aat::tests::test_compute_amd_rejects_non_monotonic_col_ptr - should panic ... ok
+
+thread 'ordering::amd_aat::tests::test_compute_amd_rejects_nonzero_col_ptr_start' (15292) panicked at src\ordering\amd_aat.rs:218:5:
+assertion `left == right` failed: compute_amd: col_ptr[0] (1) != 0
+  left: 1
+ right: 0
+test ordering::amd_aat::tests::test_compute_amd_rejects_nonzero_col_ptr_start - should panic ... ok
+
+thread 'ordering::amd_aat::tests::test_compute_amd_rejects_short_row_idx' (17940) panicked at src\ordering\amd_aat.rs:231:5:
+compute_amd: col_ptr[n] (3) > row_idx.len() (2)
+test ordering::amd_aat::tests::test_compute_amd_rejects_short_row_idx - should panic ... ok
+
+thread 'ordering::amd_aat::tests::test_compute_amd_rejects_wrong_col_ptr_len' (23020) panicked at src\ordering\amd_aat.rs:211:5:
+assertion `left == right` failed: compute_amd: col_ptr length 3 != n + 1 (4)
+  left: 3
+ right: 4
+test ordering::amd_aat::tests::test_compute_amd_rejects_wrong_col_ptr_len - should panic ... ok
+test ordering::amd_aat::tests::test_dirty_input_with_duplicates_and_diagonals ... ok
+test ordering::amd_aat::tests::test_empty_and_singleton ... ok
+test ordering::amd_aat::tests::test_garbage_collection_stress_and_large_grid ... ok
+test ordering::amd_aat::tests::test_grid_2d_fill_much_lower_than_natural ... ok
+test ordering::amd_aat::tests::test_isolated_and_disconnected_components ... ok
+test ordering::amd_aat::tests::test_kkt_arrow_and_dense_rows ... ok
+test ordering::amd_aat::tests::test_p99_hybrid_graded_bbd_below_sqrt_cap ... ok
+test ordering::amd_aat::tests::test_p99_hybrid_zero_false_positives_on_regular_mesh ... ok
+test ordering::amd_aat::tests::test_u32_tier_above_u16_max ... ok
+test ordering::btf::tests::test_circuit_dag_with_sccs_backsub_and_refactor ... ok
+test ordering::btf::tests::test_empty_and_singleton_matrices ... ok
+test ordering::btf::tests::test_hopcroft_karp_long_augmenting_path ... ok
+test ordering::btf::tests::test_single_irreducible_grid_bypasses_btf ... ok
+test ordering::btf::tests::test_stack_safe_deep_chain_and_cycle_100k ... ok
+test ordering::btf::tests::test_structurally_singular_and_explicit_zeros ... ok
+test ordering::btf::tests::test_zero_diagonal_permutation_and_lower_triangular ... ok
+test ordering::colamd::tests::test_colamd_2d_unsymmetric_grid_reduces_fill ... ok
+test ordering::colamd::tests::test_colamd_arrow_circuit_dense_rows_and_cols ... ok
+test ordering::colamd::tests::test_colamd_edge_cases ... ok
+test ordering::colamd::tests::test_colamd_rectangular_and_supercolumns ... ok
+test ordering::colamd::tests::test_colamd_unsorted_duplicate_input_and_gc_stress ... ok
+test ordering::nd_aat::tests::test_2d_grid_low_separator_and_bijection ... ok
+test ordering::nd_aat::tests::test_3d_grid_low_separator_and_bijection ... ok
+test ordering::nd_aat::tests::test_bipartite_twin_and_2hop_coarsening_guard ... ok
+test ordering::nd_aat::tests::test_dense_row_stripping_kkt_and_p99_hybrid ... ok
+test ordering::nd_aat::tests::test_disconnected_graph_bijection_and_component_locality ... ok
+test ordering::nd_aat::tests::test_edge_cases_and_edgeless ... ok
+test ordering::nd_aat::tests::test_halo_leaf_eliminates_interior_before_boundary ... ok
+test ordering::nd_aat::tests::test_parallel_determinism_3d_grid ... ok
+test ordering::nd_aat::tests::test_star_and_clique_bijection ... ok
+test ordering::nd_aat::tests::test_unsorted_duplicate_and_diagonal_csc ... ok
+test ordering::tests::test_all_strategies_valid_bijection_and_auto_dispatch ... ok
+test ordering::tests::test_gnp_fill_estimator_matches_naive_exactly ... ok
+test ordering::tests::test_large_grid_auto_selects_nested_dissection ... ok
+test ordering::tests::test_ordering_with_matching_permutation ... ok
+test ordering::tests::test_sym_pattern_fast_matches_reference_builder ... ok
+test parallel::dag_pool::tests::test_01_send_sync_construction_and_env_parser ... ok
+test parallel::dag_pool::tests::test_02_tree_dag_ordering_memory_visibility_and_signed_compat ... ok
+test parallel::dag_pool::tests::test_03_non_postordered_tree_dag ... ok
+test parallel::dag_pool::tests::test_04_worker_id_uniqueness_and_zero_contention_scratch ... ok
+test parallel::dag_pool::tests::test_05_parallel_for_2d_and_chunks_top_level_and_nested ... ok
+test parallel::dag_pool::tests::test_06_parallel_for_weighted_btf_lpt_and_nested_cooperation ... ok
+test parallel::dag_pool::tests::test_07_star_chain_and_top_down_cp_coarsening ... ok
+test parallel::dag_pool::tests::test_08_has_idle_workers_saturated_vs_narrow ... ok
+
+thread 'native-lu-w6' (30536) panicked at src\parallel\dag_pool.rs:4375:21:
+dag boom 511
+
+thread 'native-lu-w7' (9528) panicked at src\parallel\dag_pool.rs:4398:33:
+caught 2d boom
+
+thread 'native-lu-w4' (904) panicked at src\parallel\dag_pool.rs:4414:21:
+weighted boom 123
+
+thread 'native-lu-w1' (15236) panicked at src\parallel\dag_pool.rs:4425:29:
+weighted nested 2d boom
+test parallel::dag_pool::tests::test_09_panic_storm_dag_2d_and_weighted_recovery ... ok
+test parallel::dag_pool::tests::test_10_chase_lev_deque_fuzz_conservation ... ok
+test parallel::dag_pool::tests::test_11_concurrent_external_callers_and_fork_guard ... ok
+test parallel::dag_pool::tests::test_12_execute_dag_with_threads_cap_and_reentrancy ... ok
+test parallel::dag_pool::tests::test_13_random_forest_dag_and_concurrent_2d_stress ... ok
+test preproc::equilibrate::tests::auto_skips_mc64_on_strong_diagonal_never_on_zero_or_weak ... ok
+test preproc::equilibrate::tests::mc64_then_ruiz_and_apply_scaling_helpers ... ok
+test preproc::equilibrate::tests::ruiz_equilibrates_extreme_ill_scaled_matrix ... ok
+test preproc::equilibrate::tests::ruiz_parallel_matches_serial_bit_identically ... ok
+test preproc::mc64::tests::mc64_arrow_matrix_and_pow2_option ... ok
+test preproc::mc64::tests::mc64_empty_and_singleton ... ok
+test preproc::mc64::tests::mc64_exact_global_optimum_vs_bruteforce ... ok
+test preproc::mc64::tests::mc64_explicit_zeros_and_workspace_reuse ... ok
+test preproc::mc64::tests::mc64_fast_diagonal_dominant_path ... ok
+[mc64-bench] synthetic zero-diag ill-scaled n=20000 nnz=100000 rank=20000 time=2.45 ms
+test preproc::mc64::tests::mc64_random_stress_and_synthetic_timings ... ok
+test preproc::mc64::tests::mc64_saddle_point_and_extreme_scaling ... ok
+test preproc::mc64::tests::mc64_structurally_singular_multiple_dead_components ... ok
+test preproc::mc64::tests::mc64_zero_diagonal_permutation_and_cycle ... ok
+test symbolic::etree::tests::test_col_etree_matches_explicit_ata_etree ... ok
+test symbolic::etree::tests::test_lu_front_flops_formulas ... ok
+test symbolic::etree::tests::test_parallel_bucketing_matches_serial_on_large_matrix ... ok
+test symbolic::etree::tests::test_postorder_deep_chain_stack_safe ... ok
+test symbolic::etree::tests::test_sym_etree_and_col_counts_match_dense_oracle ... ok
+test symbolic::etree::tests::test_sym_etree_permuted_matches_explicit_permuted_aat ... ok
+test symbolic::supernode::tests::test_empty_symbolic_lu ... ok
+test symbolic::supernode::tests::test_giant_non_root_supernode_splitting_preserves_invariants ... ok
+test symbolic::supernode::tests::test_supernodes_and_assembly_map_on_2d_grid ... ok
+test symbolic::tests::test_3d_grid_disconnected_and_singleton_matrices ... ok
+test symbolic::tests::test_analyze_from_sym_pattern_and_validation ... ok
+test symbolic::tests::test_analyze_symbolic_matched_zero_diagonal_restores_symmetry ... ok
+test symbolic::tests::test_asymmetric_blowup_triggers_unsym_gp_fallback ... ok
+test tests::test_lu_solver_end_to_end_all_modes ... ok
+
+test result: ok. 118 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.66s
+
+   Compiling native-lu v1.0.0 (<repo>)
+    Finished `release` profile [optimized] target(s) in 1m 11s
+     Running tests\correctness_suite.rs (audit_v10\tmp_isa_x86_64_v3\release\build\native-lu/0d4a9002d2d2ca96\out\correctness_suite-0d4a9002d2d2ca96.exe)
+
+running 5 tests
+
+=== End-to-End Real SuiteSparse smoke_20 Verification (8T FP64) ===
+  orsirr_1             n=  1030 nnz=   6858 btf=    1 sn=  159 del=   0 ana=   1.3ms fac=   1.2ms slv= 0.14ms ir=0 berr=9.28e-17
+  fpga_dcop_01         n=  1220 nnz=   5892 btf=  188 sn=    0 del=   0 ana=   0.5ms fac=   0.2ms slv= 0.06ms ir=0 berr=1.21e-17
+  west2021             n=  2021 nnz=   7353 btf=  522 sn=    0 del=   0 ana=   1.8ms fac=   0.3ms slv= 0.07ms ir=0 berr=6.24e-17
+test test_refactor_values_five_iterations_with_pivot_breaking_mutations ... ok
+test test_singular_and_invalid_matrices_return_errors_cleanly ... ok
+test test_fp32_ir_mode_recovers_fp64_gold_accuracy ... ok
+  swang1               n=  3169 nnz=  20841 btf=    1 sn=  380 del=   0 ana=   2.8ms fac=   4.5ms slv= 0.30ms ir=0 berr=4.84e-16
+  sherman5             n=  3312 nnz=  20793 btf= 1675 sn=  237 del=   0 ana=   5.8ms fac=   5.4ms slv= 0.29ms ir=0 berr=7.28e-17
+  utm5940              n=  5940 nnz=  83842 btf=    1 sn=  755 del=  10 ana=  13.8ms fac= 117.0ms slv= 1.25ms ir=0 berr=5.96e-14
+  sinc12               n=  7500 nnz= 294986 btf=  527 sn= 1897 del= 136 ana=1212.0ms fac= 336.8ms slv= 5.07ms ir=0 berr=2.65e-15
+  lhr10                n= 10672 nnz= 232633 btf=  908 sn= 2404 del= 453 ana= 104.9ms fac=  28.8ms slv= 3.66ms ir=0 berr=5.55e-18
+  circuit_3            n= 12127 nnz=  48137 btf= 4521 sn=    0 del=   0 ana=  31.6ms fac=   2.5ms slv= 2.37ms ir=0 berr=6.14e-17
+  garon2               n= 13535 nnz= 390607 btf=    1 sn= 1391 del=   0 ana= 972.3ms fac=  59.9ms slv= 4.80ms ir=0 berr=3.18e-16
+test test_all_synthetic_families_multifrontal_1t_8t_klu_and_gp ... ok
+  TSOPF_RS_b39_c7      n= 14098 nnz= 252446 btf=  711 sn=    0 del=   0 ana=  18.0ms fac=   3.1ms slv= 1.92ms ir=0 berr=9.26e-17
+  memplus              n= 17758 nnz= 126150 btf=    1 sn= 3883 del=   0 ana= 297.8ms fac=   3.6ms slv= 1.32ms ir=0 berr=8.14e-17
+  bayer04              n= 20545 nnz= 159082 btf= 6378 sn= 2738 del=   2 ana= 301.1ms fac=  66.8ms slv= 3.00ms ir=0 berr=8.63e-17
+  hvdc1                n= 24842 nnz= 159981 btf=    1 sn= 5402 del=  84 ana=  74.6ms fac=  25.2ms slv= 3.34ms ir=0 berr=7.50e-17
+  epb2                 n= 25228 nnz= 175027 btf=    1 sn= 2497 del=   0 ana= 325.0ms fac=  69.8ms slv= 4.94ms ir=0 berr=4.25e-16
+  wang4                n= 26068 nnz= 177196 btf=    1 sn= 4230 del=   0 ana= 171.8ms fac= 252.8ms slv= 9.89ms ir=0 berr=5.10e-16
+  g7jac100             n= 29610 nnz= 384636 btf=    1 sn= 6999 del= 141 ana=1201.0ms fac= 355.9ms slv=12.71ms ir=0 berr=5.07e-13
+  ecl32                n= 51993 nnz= 380415 btf= 9653 sn= 7714 del=   0 ana= 882.6ms fac= 239.9ms slv=36.97ms ir=0 berr=2.28e-16
+  venkat01             n= 62424 nnz=1717792 btf=    1 sn= 5962 del=   0 ana=1686.4ms fac= 143.6ms slv=19.78ms ir=0 berr=1.80e-16
+  circuit_4            n= 80209 nnz= 307604 btf=28005 sn= 9475 del= 180 ana= 697.9ms fac=  91.0ms slv= 9.21ms ir=0 berr=1.10e-13
+test test_real_suitesparse_smoke_20_end_to_end_gold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.61s
+
+     Running tests\redteam_adversarial.rs (audit_v10\tmp_isa_x86_64_v3\release\build\native-lu/591e9e8d681c471d\out\redteam_adversarial-591e9e8d681c471d.exe)
+
+running 5 tests
+test gate5_refactor_mutation_adversarial_10_steps ... ok
+test gate2_zero_diagonal_and_50_decade_extreme_scaling ... ok
+test gate3_pathological_shapes_and_bad_inputs ... ok
+test gate1_singular_and_rank_deficient_stress ... ok
+RSS_LEAK_AUDIT (n=400, 1000 cycles): warmup100=(WS 11.34 MB, Priv 6.50 MB), mid500=(WS 11.49 MB, Priv 6.76 MB), end1000=(WS 12.05 MB, Priv 7.30 MB), delta900=(WS +0.71 MB, Priv +0.79 MB)
+test gate4_concurrent_c_abi_16_threads_and_rss_leak_stress ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.67s
+

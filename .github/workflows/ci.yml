@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify-and-lint:
+    name: Checksums, Zero-Dep Audit, and Warnings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify SHA256SUMS
+        run: sha256sum -c SHA256SUMS --quiet
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero external crate dependencies
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--offline"], text=True
+          ))
+          pkgs = sorted(p["name"] for p in meta["packages"])
+          if pkgs != ["native-lu"]:
+              print(f"ERROR: unexpected dependencies: {pkgs}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: zero external crate dependencies verified:", pkgs)
+          PY
+
+      - name: Check all targets with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --all-targets --offline
+
+  test-matrix:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-x86-64
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64 -D warnings"
+          - label: ubuntu-x86-64-v3
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64-v3 -D warnings"
+          - label: windows-x86-64
+            os: windows-latest
+            rustflags: "-C target-cpu=x86-64 -D warnings"
+          - label: macos-arm64
+            os: macos-latest
+            rustflags: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release library and CLI
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --offline
+
+      - name: Run release test suite
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo test --release --offline

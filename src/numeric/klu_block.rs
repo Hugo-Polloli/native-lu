@@ -1,0 +1,2604 @@
+//! KLU-style Block Triangular Form (BTF) block factorization engine.
+//!
+//! Dispatches each diagonal BTF block to the fastest engine for its size and structure:
+//! - `1x1` singletons: single tight scalar reciprocal pass (zero heap allocs).
+//! - `2x2..=small_block_limit` (default `64`): col-major partial-pivoting dense LU stored in
+//!   one flat contiguous arena (`dense_lu_arena` + `dense_ipiv_arena`, zero heap allocs per block).
+//! - Medium / sparse irreducible blocks: Gilbert-Peierls left-looking sparse LU (`gp_lu`) with
+//!   fast no-DFS `refactor_same_pivots()` and automatic pivot-growth fallback.
+//! - Large dense irreducible blocks (`dim > 256` with high degree/density): pluggable hook for
+//!   the AVX-512 multifrontal engine (`multifrontal.rs`), falling back cleanly to `gp_lu` when
+//!   declined or absent.
+//!
+//! Independent non-singleton diagonal blocks are factored in parallel using `DagPool::parallel_for_weighted`
+//! (LPT scheduling with idle-worker nested cooperation for giant blocks).
+
+use std::any::Any;
+use std::cell::UnsafeCell;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::matrix::CscMatrix;
+use crate::numeric::gp_lu::{
+    GpFactors, GpPivotPolicy, GpWorkspace, RefactorOutcome, gp_factor_into, refactor_same_pivots,
+    strict_singular_rel_tol,
+};
+use crate::ordering::btf::{BtfBlock, BtfExtractedBlocks};
+use crate::ordering::compute_ordering;
+use crate::parallel::DagPool;
+use crate::types::{BtfDecomposition, LuError, LuOptions, LuStats, OrderingStrategy};
+
+/// Minimum block dimension eligible for multifrontal AVX-512 dispatch.
+pub const MULTIFRONTAL_BLOCK_MIN_DIM: usize = 256;
+
+/// Minimum cumulative estimated FLOPs across non-singleton BTF blocks before dispatching
+/// to `DagPool::parallel_for_weighted` (avoids wakeup/join overhead on tiny circuit matrices).
+pub const KLU_PAR_WORK_THRESHOLD: f64 = 40_000.0;
+
+/// Trait for pluggable external block factorizers (such as the AVX-512 multifrontal engine
+/// `crate::numeric::multifrontal::LuFactors`) dispatched on large dense irreducible BTF blocks.
+pub trait LargeBlockFactor: Send + Sync + fmt::Debug {
+    fn dim(&self) -> usize;
+    fn nnz_l(&self) -> usize;
+    fn nnz_u(&self) -> usize;
+    fn flops(&self) -> f64;
+    fn tiny_pivots(&self) -> usize;
+    fn delayed_pivots(&self) -> usize;
+    fn num_supernodes(&self) -> usize;
+    fn solve_into(&self, rhs: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<(), LuError>;
+    fn solve_transpose_into(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        work: &mut [f64],
+    ) -> Result<(), LuError>;
+    fn solve_multi_rhs_into(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        nrhs: usize,
+        work: &mut [f64],
+    ) -> Result<(), LuError> {
+        let n = self.dim();
+        for c in 0..nrhs {
+            self.solve_into(
+                &rhs[c * n..(c + 1) * n],
+                &mut sol[c * n..(c + 1) * n],
+                work,
+            )?;
+        }
+        Ok(())
+    }
+    fn refactor_values(
+        &mut self,
+        values: &[f64],
+        opts: &LuOptions,
+        pool: &DagPool,
+    ) -> Result<(), LuError>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Optional callbacks supplied to [`klu_factor_blocks`] to plug in inner fill-reducing column
+/// ordering for sparse GP blocks and AVX-512 multifrontal factorization for large dense blocks.
+#[derive(Default)]
+pub struct KluFactorHooks<'a> {
+    /// Optional column ordering for medium/sparse blocks factored with `gp_lu`.
+    /// Returns `col_perm[new_col] = local_old_col`, or `None` for natural ordering.
+    pub col_order: Option<&'a (dyn Fn(&CscMatrix, &LuOptions) -> Option<Vec<usize>> + Sync)>,
+    /// Optional multifrontal dispatch hook for blocks where [`should_dispatch_multifrontal`]
+    /// returns `true`. Return `Ok(Some(factor))` if handled, or `Ok(None)` to fall back to `gp_lu`.
+    pub large_block: Option<
+        &'a (dyn Fn(&CscMatrix, &LuOptions, &DagPool) -> Result<Option<Box<dyn LargeBlockFactor>>, LuError>
+                 + Sync),
+    >,
+}
+
+/// Fast O(min(n, 1024)) sampled pattern symmetry estimator (avoids O(nnz log deg) full scan
+/// on huge circuit blocks like `circuit_4`).
+fn fast_pattern_symmetry(mat: &CscMatrix) -> f64 {
+    let n = mat.n_cols;
+    if n == 0 {
+        return 1.0;
+    }
+    let stride = (n / 1024).max(1);
+    let mut off_diag = 0usize;
+    let mut matched = 0usize;
+    let mut j = 0usize;
+    while j < n {
+        for &r in &mat.row_idx[mat.col_ptr[j]..mat.col_ptr[j + 1]] {
+            if r == j {
+                continue;
+            }
+            off_diag += 1;
+            let col_r = &mat.row_idx[mat.col_ptr[r]..mat.col_ptr[r + 1]];
+            if col_r.binary_search(&j).is_ok() {
+                matched += 1;
+            }
+        }
+        j += stride;
+    }
+    if off_diag == 0 {
+        1.0
+    } else {
+        matched as f64 / off_diag as f64
+    }
+}
+
+/// Default fill-reducing column ordering callback for medium/sparse BTF blocks factored with `gp_lu`.
+///
+/// Matches SuiteSparse KLU's strategy: fast `AMD` on `A + A^T` for symmetric-like sparse blocks
+/// (`pattern_symmetry >= 0.40`) and `COLAMD` for asymmetric blocks, avoiding expensive Nested
+/// Dissection overhead on scalar left-looking GP blocks.
+pub fn default_sparse_block_ordering(mat: &CscMatrix, opts: &LuOptions) -> Option<Vec<usize>> {
+    if mat.n_cols <= 8 || opts.ordering == OrderingStrategy::Natural {
+        return None;
+    }
+    let strategy = match opts.ordering {
+        OrderingStrategy::Auto => {
+            if mat.n_cols <= 256 {
+                OrderingStrategy::Colamd
+            } else if fast_pattern_symmetry(mat) >= 0.40 {
+                OrderingStrategy::AmdAat
+            } else {
+                OrderingStrategy::Colamd
+            }
+        }
+        other => other,
+    };
+    let ord = compute_ordering(mat, strategy, 1);
+    Some(ord.perm_c)
+}
+
+/// Heuristic deciding whether an irreducible BTF diagonal block should be offered to the
+/// multifrontal AVX-512 engine instead of Gilbert-Peierls sparse LU.
+#[inline]
+pub fn should_dispatch_multifrontal(mat: &CscMatrix) -> bool {
+    let dim = mat.n_cols;
+    if dim <= MULTIFRONTAL_BLOCK_MIN_DIM {
+        return false;
+    }
+    let nnz = mat.nnz();
+    let avg_deg = nnz as f64 / dim as f64;
+    let density = nnz as f64 / (dim as f64 * dim as f64);
+    avg_deg >= 6.0 || (dim >= 1024 && avg_deg >= 4.5) || density >= 0.02
+}
+
+/// Offset descriptor for a small dense block stored inside [`KluBlockFactors`]'s flat arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseBlockRef {
+    pub dim: usize,
+    pub lu_offset: usize,
+    pub ipiv_offset: usize,
+}
+
+/// Standalone col-major dense partial-pivoting LU factor for a tiny block (`2 <= dim <= 64`)
+/// with local row equilibration (`P * (diag(row_scale) * B) = L * U`).
+#[derive(Clone, Debug)]
+pub struct DenseBlockLu {
+    pub dim: usize,
+    pub lu: Vec<f64>,
+    pub ipiv: Vec<u16>,
+    /// Local row equilibration reciprocals (`row_scale[i] = 1 / max_j |B[i, j]|`).
+    pub row_scale: Vec<f64>,
+    pub tiny_pivots: usize,
+    pub flops: f64,
+}
+
+impl DenseBlockLu {
+    /// Factor a small square `CscMatrix` into a standalone `DenseBlockLu`.
+    pub fn factor_csc(mat: &CscMatrix, opts: &LuOptions) -> Result<Self, LuError> {
+        if !mat.is_square() {
+            return Err(LuError::DimensionMismatch(format!(
+                "DenseBlockLu requires square block, got {}x{}",
+                mat.n_rows, mat.n_cols
+            )));
+        }
+        let dim = mat.n_cols;
+        if dim > u16::MAX as usize {
+            return Err(LuError::InvalidOption(format!(
+                "DenseBlockLu dimension {dim} exceeds u16::MAX"
+            )));
+        }
+        let mut lu = vec![0.0; dim * dim];
+        let mut ipiv = vec![0u16; dim];
+        let mut row_scale = vec![1.0; dim];
+        let _ = scatter_csc_to_dense_col_major(mat, &mut lu);
+        let (tiny_pivots, flops) = equilibrate_and_factor_dense_col_major(
+            &mut lu,
+            &mut ipiv,
+            &mut row_scale,
+            dim,
+            opts.small_pivot_tol,
+        )?;
+        Ok(Self {
+            dim,
+            lu,
+            ipiv,
+            row_scale,
+            tiny_pivots,
+            flops,
+        })
+    }
+
+    /// Solve `B * x = rhs` in place (`rhs.len() == self.dim`).
+    #[inline]
+    pub fn solve_in_place(&self, rhs: &mut [f64]) {
+        for i in 0..self.dim {
+            rhs[i] *= self.row_scale[i];
+        }
+        solve_dense_col_major(&self.lu, &self.ipiv, self.dim, rhs);
+    }
+
+    /// Solve `B^T * x = rhs` in place (`rhs.len() == self.dim`).
+    #[inline]
+    pub fn solve_transpose_in_place(&self, rhs: &mut [f64]) {
+        solve_dense_col_major_transpose(&self.lu, &self.ipiv, self.dim, rhs);
+        for i in 0..self.dim {
+            rhs[i] *= self.row_scale[i];
+        }
+    }
+}
+
+/// Per-block factorization stored inside [`KluBlockFactors`].
+#[derive(Debug)]
+pub enum BlockFactor {
+    /// `1x1` singleton storing value and cached reciprocal.
+    Singleton { val: f64, inv: f64 },
+    /// Small dense block (`2 <= dim <= small_block_limit`) stored in `KluBlockFactors`'s flat arena.
+    Dense(DenseBlockRef),
+    /// Medium / sparse irreducible block factored with Gilbert-Peierls left-looking LU.
+    SparseGp(Box<GpFactors>),
+    /// Large dense irreducible block factored with an external engine (e.g. AVX-512 multifrontal).
+    Multifrontal(Box<dyn LargeBlockFactor>),
+}
+
+/// Reusable multi-threaded scratch workspaces for [`klu_factor_blocks`] and
+/// [`KluBlockFactors::refactor_values`].
+#[derive(Debug, Default)]
+pub struct KluWorkspace {
+    /// One reusable `GpWorkspace` per worker slot (uncontended via `pool.current_worker_id()`).
+    gp_workspaces: Vec<Mutex<GpWorkspace>>,
+}
+
+impl KluWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_threads(num_threads: usize) -> Self {
+        let count = num_threads.max(1);
+        let mut gp_workspaces = Vec::with_capacity(count);
+        for _ in 0..count {
+            gp_workspaces.push(Mutex::new(GpWorkspace::new()));
+        }
+        Self { gp_workspaces }
+    }
+
+    fn ensure_threads(&mut self, num_threads: usize) {
+        let count = num_threads.max(1);
+        while self.gp_workspaces.len() < count {
+            self.gp_workspaces.push(Mutex::new(GpWorkspace::new()));
+        }
+    }
+
+    /// Pre-size every worker's `GpWorkspace` for the largest sparse GP block in `plan` so
+    /// the first numeric `klu_factor_with_plan` call avoids workspace growth allocations.
+    pub fn preallocate_for_plan(&mut self, _plan: &KluBlockPlan, num_threads: usize) {
+        // Only create the per-worker slots: each worker sizes its `GpWorkspace` lazily to the
+        // blocks it actually runs. Pre-sizing all workers for the largest block would
+        // page-fault `~8 * 6 * max_dim * 8` bytes on threads that only see tiny blocks.
+        self.ensure_threads(num_threads);
+    }
+}
+
+/// Pre-computed per-block analysis plan produced during `analyze()` by [`klu_plan_blocks`],
+/// eliminating block classification, dense-arena offset calculation, and per-block AMD/COLAMD
+/// ordering overhead from `factor()`.
+#[derive(Clone, Debug)]
+pub struct KluBlockPlan {
+    pub btf: Arc<BtfDecomposition>,
+    pub extracted: Arc<BtfExtractedBlocks>,
+    /// Matrix values (original, unscaled) the plan's blocks were extracted from. When a later
+    /// `klu_factor_with_plan` call passes identical values, the blocks are shared via `Arc`
+    /// with zero deep copy. Empty until [`KluBlockPlan::bind_source_values`] is called.
+    pub source_values: Vec<f64>,
+    /// Pre-computed column ordering (`col_perm[new_c] = local_old_c`) per non-singleton task.
+    pub task_col_perms: Vec<Option<Vec<usize>>>,
+    /// Pre-computed dense arena offsets per non-singleton task (`Some` iff `2 <= dim <= small_limit`).
+    task_dense_meta: Vec<Option<DenseTaskMeta>>,
+    /// Block IDs of all non-singleton blocks in order.
+    pub non_singleton_ids: Vec<usize>,
+    /// Estimated FLOP weights per non-singleton task for LPT scheduling.
+    pub non_singleton_weights: Vec<f64>,
+    /// Total estimated FLOPs across all non-singleton tasks.
+    pub total_non_singleton_work: f64,
+    /// Total `f64` elements required for `dense_lu_arena`.
+    pub total_dense_lu: usize,
+    /// Total `u16` elements required for `dense_ipiv_arena`.
+    pub total_dense_ipiv: usize,
+    /// Largest non-dense block dimension (for workspace pre-sizing).
+    pub max_gp_block_dim: usize,
+}
+
+impl KluBlockPlan {
+    /// Record the original matrix values the plan was extracted from so that
+    /// `klu_factor_with_plan` can share the extracted blocks (zero deep copy) whenever it is
+    /// called again with identical values.
+    pub fn bind_source_values(&mut self, a_values: &[f64]) {
+        self.source_values.clear();
+        self.source_values.extend_from_slice(a_values);
+    }
+}
+
+/// Pre-compute the complete BTF block plan (block classification, flat dense arena offsets,
+/// LPT weights, and parallel per-block fill-reducing column orderings) during `analyze()`.
+///
+/// Pass the resulting [`KluBlockPlan`] to [`klu_factor_with_plan`] so `factor()` performs pure
+/// numerical work with zero redundant ordering or classification overhead.
+pub fn klu_plan_blocks(
+    extracted: BtfExtractedBlocks,
+    opts: &LuOptions,
+    pool: &DagPool,
+    col_order: Option<&(dyn Fn(&CscMatrix, &LuOptions) -> Option<Vec<usize>> + Sync)>,
+) -> KluBlockPlan {
+    let num_blocks = extracted.blocks.len();
+    let small_limit = opts.btf_small_block_limit.min(u16::MAX as usize);
+    let btf = BtfDecomposition {
+        num_blocks,
+        block_offsets: extracted.block_offsets.clone(),
+        perm_r: extracted.perm_r.clone(),
+        perm_c: extracted.perm_c.clone(),
+        singletons: extracted.num_singletons,
+        max_block_size: extracted.max_block_size,
+    };
+
+    let mut non_singleton_ids = Vec::new();
+    let mut non_singleton_weights = Vec::new();
+    let mut task_dense_meta = Vec::new();
+    let mut total_dense_lu = 0usize;
+    let mut total_dense_ipiv = 0usize;
+    let mut total_non_singleton_work = 0.0f64;
+    let mut max_gp_block_dim = 0usize;
+    let mut ord_tasks: Vec<usize> = Vec::new();
+    let mut ord_weights: Vec<f64> = Vec::new();
+
+    for blk in &extracted.blocks {
+        if let BtfBlock::Block {
+            block_id, matrix, ..
+        } = blk
+        {
+            let dim = matrix.n_cols;
+            let task_idx = non_singleton_ids.len();
+            let w = estimate_block_weight(matrix, small_limit);
+            non_singleton_ids.push(*block_id);
+            non_singleton_weights.push(w);
+            total_non_singleton_work += w;
+            if dim <= small_limit {
+                task_dense_meta.push(Some(DenseTaskMeta {
+                    lu_offset: total_dense_lu,
+                    ipiv_offset: total_dense_ipiv,
+                }));
+                total_dense_lu += dim * dim;
+                total_dense_ipiv += dim;
+            } else {
+                task_dense_meta.push(None);
+                if dim > max_gp_block_dim {
+                    max_gp_block_dim = dim;
+                }
+                if col_order.is_some() {
+                    ord_tasks.push(task_idx);
+                    ord_weights.push(matrix.nnz() as f64 + dim as f64);
+                }
+            }
+        }
+    }
+
+    let mut task_col_perms: Vec<Option<Vec<usize>>> =
+        (0..non_singleton_ids.len()).map(|_| None).collect();
+
+    if let Some(ord_fn) = col_order
+        && !ord_tasks.is_empty()
+    {
+        if ord_tasks.len() == 1 || pool.num_threads() <= 1 {
+            for &task_idx in &ord_tasks {
+                let block_id = non_singleton_ids[task_idx];
+                if let BtfBlock::Block { matrix, .. } = &extracted.blocks[block_id] {
+                    task_col_perms[task_idx] = ord_fn(matrix, opts);
+                }
+            }
+        } else {
+            let perm_view = DisjointSlice::new(&mut task_col_perms);
+            pool.parallel_for_weighted(&ord_weights, |i| {
+                let task_idx = ord_tasks[i];
+                let block_id = non_singleton_ids[task_idx];
+                if let BtfBlock::Block { matrix, .. } = &extracted.blocks[block_id] {
+                    let perm = ord_fn(matrix, opts);
+                    // SAFETY: `ord_tasks` holds strictly distinct `task_idx` values.
+                    unsafe {
+                        *perm_view.get_mut(task_idx) = perm;
+                    }
+                }
+            });
+        }
+    }
+
+    KluBlockPlan {
+        btf: Arc::new(btf),
+        extracted: Arc::new(extracted),
+        source_values: Vec::new(),
+        task_col_perms,
+        task_dense_meta,
+        non_singleton_ids,
+        non_singleton_weights,
+        total_non_singleton_work,
+        total_dense_lu,
+        total_dense_ipiv,
+        max_gp_block_dim,
+    }
+}
+
+/// Reusable scratch buffers for [`KluBlockFactors`] forward, transpose, and multi-RHS solves.
+#[derive(Clone, Debug, Default)]
+pub struct KluSolveWorkspace {
+    pub rhs_btf: Vec<f64>,
+    pub sol_btf: Vec<f64>,
+    pub block_work: Vec<f64>,
+}
+
+impl KluSolveWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn ensure_size(&mut self, n: usize, max_block: usize) {
+        if self.rhs_btf.len() < n {
+            self.rhs_btf.resize(n, 0.0);
+        }
+        if self.sol_btf.len() < n {
+            self.sol_btf.resize(n, 0.0);
+        }
+        if self.block_work.len() < max_block {
+            self.block_work.resize(max_block, 0.0);
+        }
+    }
+}
+
+/// Summary of a [`KluBlockFactors::refactor_values`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KluRefactorSummary {
+    pub gp_blocks_reused: usize,
+    pub gp_blocks_repivoted: usize,
+    pub dense_blocks_refactored: usize,
+    pub multifrontal_blocks_refactored: usize,
+    pub singletons_refactored: usize,
+}
+
+/// Complete BTF block-upper-triangular LU factorization of `D_r * A * D_c`.
+#[derive(Debug)]
+pub struct KluBlockFactors {
+    pub n: usize,
+    pub btf: Arc<BtfDecomposition>,
+    /// Extracted diagonal blocks + flat off-diagonal upper CSC + value maps for `O(nnz)` refactor.
+    pub extracted: Arc<BtfExtractedBlocks>,
+    /// Factor for each diagonal block `0..btf.num_blocks`.
+    pub blocks: Vec<BlockFactor>,
+    /// Flat contiguous arena storing col-major `LU` data for all `BlockFactor::Dense` blocks.
+    pub dense_lu_arena: Vec<f64>,
+    /// Flat contiguous arena storing `ipiv` swap indices for all `BlockFactor::Dense` blocks.
+    pub dense_ipiv_arena: Vec<u16>,
+    /// Flat contiguous arena storing local row equilibration reciprocals (`1 / row_max[i]`) for
+    /// all `BlockFactor::Dense` blocks, indexed with the same `dref.ipiv_offset..+dref.dim`
+    /// range as `dense_ipiv_arena`.
+    pub dense_row_scale_arena: Vec<f64>,
+    /// Row scaling `D_r` in original matrix coordinates (`len == n`, empty = unscaled identity).
+    pub row_scale: Vec<f64>,
+    /// Column scaling `D_c` in original matrix coordinates (`len == n`, empty = unscaled identity).
+    pub col_scale: Vec<f64>,
+    /// Cached non-singleton block IDs, LPT weights, and total work for zero-alloc `refactor_values()`.
+    non_singleton_ids: Vec<usize>,
+    non_singleton_weights: Vec<f64>,
+    total_non_singleton_work: f64,
+    /// Cumulative factorization statistics.
+    pub stats: LuStats,
+}
+
+// ============================================================================
+// Dense Tiny-Block Fast Path (Col-Major Partial Pivoting, Zero Per-Block Alloc)
+// ============================================================================
+
+/// Scatter a small `dim x dim` `CscMatrix` into a col-major `dim * dim` dense buffer, returning
+/// `max |a_ij|`. Zeroes `dst` first; performs zero heap allocations.
+#[inline]
+pub fn scatter_csc_to_dense_col_major(mat: &CscMatrix, dst: &mut [f64]) -> f64 {
+    let dim = mat.n_cols;
+    debug_assert_eq!(mat.n_rows, dim);
+    debug_assert_eq!(dst.len(), dim * dim);
+    dst.fill(0.0);
+    let mut max_a = 0.0f64;
+    for j in 0..dim {
+        let base = j * dim;
+        let start = mat.col_ptr[j];
+        let end = mat.col_ptr[j + 1];
+        for p in start..end {
+            let v = mat.values[p];
+            dst[base + mat.row_idx[p]] = v;
+            let av = v.abs();
+            if av > max_a {
+                max_a = av;
+            }
+        }
+    }
+    max_a
+}
+
+/// In-place col-major partial-pivoting LU factorization (`P * B = L * U`) for a dense
+/// `dim x dim` block (`dim >= 1`).
+///
+/// Stores unit-lower `L` strictly below the diagonal and upper `U` on and above the diagonal
+/// in `lu`, and LAPACK-style row swap indices in `ipiv` (`ipiv[k] >= k`).
+/// Returns `(tiny_pivots, flops)`.
+#[inline]
+pub fn factor_dense_col_major(
+    lu: &mut [f64],
+    ipiv: &mut [u16],
+    dim: usize,
+    small_pivot_tol: f64,
+    max_a_abs: f64,
+) -> Result<(usize, f64), LuError> {
+    debug_assert_eq!(lu.len(), dim * dim);
+    debug_assert_eq!(ipiv.len(), dim);
+
+    let tiny_thresh = small_pivot_tol * max_a_abs;
+    let strict_rel_tol = if small_pivot_tol == 0.0 {
+        strict_singular_rel_tol(dim)
+    } else {
+        0.0
+    };
+
+    if dim == 0 {
+        return Ok((0, 0.0));
+    }
+    if dim == 1 {
+        let v = lu[0];
+        let inv = 1.0 / v;
+        if !v.is_finite() || !inv.is_finite() || v == 0.0 {
+            return Err(LuError::Singular(format!("singular 1x1 dense block: {v:e}")));
+        }
+        ipiv[0] = 0;
+        return Ok((usize::from(v.abs() < tiny_thresh), 1.0));
+    }
+    if dim == 2 {
+        // Unrolled 2x2 col-major partial-pivoting LU:
+        // col 0: [lu[0], lu[1]], col 1: [lu[2], lu[3]]
+        let a00 = lu[0];
+        let a10 = lu[1];
+        let a01 = lu[2];
+        let a11 = lu[3];
+        if !(a00.is_finite() && a10.is_finite() && a01.is_finite() && a11.is_finite()) {
+            return Err(LuError::NumericalBreakdown("non-finite 2x2 dense block".into()));
+        }
+        let mut tiny = 0usize;
+        if a10.abs() > a00.abs() {
+            // Swap row 0 and row 1
+            ipiv[0] = 1;
+            lu[0] = a10;
+            lu[1] = a00;
+            lu[2] = a11;
+            lu[3] = a01;
+        } else {
+            ipiv[0] = 0;
+        }
+        ipiv[1] = 1;
+        let u00 = lu[0];
+        let inv0 = 1.0 / u00;
+        if u00 == 0.0 || !inv0.is_finite() {
+            return Err(LuError::Singular(format!(
+                "singular 2x2 dense block (piv 0 = {u00:e})"
+            )));
+        }
+        if u00.abs() < tiny_thresh {
+            tiny += 1;
+        }
+        let l10 = lu[1] * inv0;
+        lu[1] = l10;
+        let prod = l10 * lu[2];
+        let u11_mag = lu[3].abs().max(prod.abs());
+        let u11 = lu[3] - prod;
+        lu[3] = u11;
+        let inv1 = 1.0 / u11;
+        if !u11.is_finite() {
+            return Err(LuError::NumericalBreakdown("non-finite 2x2 pivot 1".into()));
+        }
+        if u11 == 0.0
+            || !inv1.is_finite()
+            || (strict_rel_tol > 0.0 && u11.abs() <= strict_rel_tol * u11_mag)
+        {
+            return Err(LuError::Singular(format!(
+                "singular 2x2 dense block (piv 1 = {u11:e})"
+            )));
+        }
+        if u11.abs() < tiny_thresh {
+            tiny += 1;
+        }
+        return Ok((tiny, 4.0));
+    }
+
+    // Track per-entry maximum contributing magnitude (stack-allocated for dim <= 64, zero heap
+    // alloc) when small_pivot_tol == 0.0 so strict singular detection catches ONLY true
+    // catastrophic cancellation (|entry| / entry_mag <= strict_rel_tol) while preserving exact
+    // small-magnitude physical trace-species pivots (e.g. lhr17/34/71 8x8 blocks with 1.36e-17
+    // pivots where |piv| / entry_mag == 1.0).
+    let n2 = dim * dim;
+    let mut stack_mag = [0.0f64; 4096];
+    let mut heap_mag: Vec<f64> = Vec::new();
+    let entry_mag: &mut [f64] = if strict_rel_tol > 0.0 {
+        let buf = if dim <= 64 {
+            &mut stack_mag[..n2]
+        } else {
+            heap_mag.resize(n2, 0.0);
+            &mut heap_mag[..n2]
+        };
+        for idx in 0..n2 {
+            buf[idx] = lu[idx].abs();
+        }
+        buf
+    } else {
+        &mut []
+    };
+
+    let mut tiny_pivots = 0usize;
+
+    for k in 0..dim {
+        let col_k_base = k * dim;
+        // 1. Find partial pivot in rows k..dim down column k
+        let mut piv_row = k;
+        let mut max_val = lu[col_k_base + k].abs();
+        if !lu[col_k_base + k].is_finite() {
+            return Err(LuError::NumericalBreakdown(format!(
+                "non-finite entry in dense block ({dim}x{dim}) col {k}"
+            )));
+        }
+        for i in (k + 1)..dim {
+            let v = lu[col_k_base + i];
+            if !v.is_finite() {
+                return Err(LuError::NumericalBreakdown(format!(
+                    "non-finite entry in dense block ({dim}x{dim}) at ({i}, {k})"
+                )));
+            }
+            let av = v.abs();
+            if av > max_val {
+                max_val = av;
+                piv_row = i;
+            }
+        }
+
+        let piv = lu[col_k_base + piv_row];
+        let inv_piv = 1.0 / piv;
+        let piv_cancelled =
+            strict_rel_tol > 0.0 && max_val <= strict_rel_tol * entry_mag[col_k_base + piv_row];
+        if piv == 0.0 || !inv_piv.is_finite() || piv_cancelled {
+            return Err(LuError::Singular(format!(
+                "singular dense block ({dim}x{dim}) at pivot {k}: {piv:e}"
+            )));
+        }
+        if max_val < tiny_thresh {
+            tiny_pivots += 1;
+        }
+
+        ipiv[k] = piv_row as u16;
+
+        // 2. Swap row k and row piv_row across all columns 0..dim (LAPACK convention)
+        if piv_row != k {
+            for j in 0..dim {
+                let base = j * dim;
+                lu.swap(base + k, base + piv_row);
+            }
+            if strict_rel_tol > 0.0 {
+                for j in k..dim {
+                    let base = j * dim;
+                    entry_mag.swap(base + k, base + piv_row);
+                }
+            }
+        }
+
+        // 3. Scale multipliers below diagonal in column k
+        for i in (k + 1)..dim {
+            lu[col_k_base + i] *= inv_piv;
+        }
+
+        // 4. Rank-1 trailing update: split_at_mut gives LLVM provably disjoint slices
+        // for full AVX2/AVX-512 FMA vectorization down each column j > k.
+        if k + 1 < dim {
+            let split_idx = (k + 1) * dim;
+            let (left, right) = lu.split_at_mut(split_idx);
+            let col_k = &left[col_k_base + k + 1..col_k_base + dim];
+            let rem_rows = dim - (k + 1);
+            let rem_cols = dim - (k + 1);
+            if strict_rel_tol > 0.0 {
+                let mag_right = &mut entry_mag[split_idx..];
+                for j_rel in 0..rem_cols {
+                    let col_j = &mut right[j_rel * dim..(j_rel + 1) * dim];
+                    let u_kj = col_j[k];
+                    if u_kj != 0.0 {
+                        let dst = &mut col_j[k + 1..k + 1 + rem_rows];
+                        let mdst = &mut mag_right[j_rel * dim + k + 1..j_rel * dim + dim];
+                        for i in 0..rem_rows {
+                            let prod = col_k[i] * u_kj;
+                            dst[i] -= prod;
+                            let ap = prod.abs();
+                            if ap > mdst[i] {
+                                mdst[i] = ap;
+                            }
+                        }
+                    }
+                }
+
+                // Strict-mode vanishing-row check using per-entry cancellation ratio
+                // |entry| <= strict_rel_tol * entry_mag: catches cancelled dependent rows
+                // (e.g. rank_def_64 at k=0) while never falsely flagging untouched trace-species
+                // entries (where |entry| == entry_mag).
+                for i_rel in 0..rem_rows {
+                    if col_k[i_rel] == 0.0 {
+                        continue;
+                    }
+                    let row_i = k + 1 + i_rel;
+                    if right[row_i].abs() <= strict_rel_tol * mag_right[row_i] {
+                        let mut vanished = true;
+                        for j_rel in 1..rem_cols {
+                            let idx = j_rel * dim + row_i;
+                            if right[idx].abs() > strict_rel_tol * mag_right[idx] {
+                                vanished = false;
+                                break;
+                            }
+                        }
+                        if vanished {
+                            return Err(LuError::Singular(format!(
+                                "singular dense block ({dim}x{dim}): row {row_i} vanished after step {k}"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                for j_rel in 0..rem_cols {
+                    let col_j = &mut right[j_rel * dim..(j_rel + 1) * dim];
+                    let u_kj = col_j[k];
+                    if u_kj != 0.0 {
+                        let dst = &mut col_j[k + 1..k + 1 + rem_rows];
+                        for i in 0..rem_rows {
+                            dst[i] -= col_k[i] * u_kj;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let d = dim as f64;
+    let flops = (2.0 / 3.0) * d * d * d;
+    Ok((tiny_pivots, flops))
+}
+
+/// Locally row-equilibrate a col-major `dim x dim` dense block (`row_scale[i] = 1 / max_j |B[i,j]|`)
+/// before calling [`factor_dense_col_major`]. Gives scaled partial pivoting accuracy and prevents
+/// global multi-decade row scale spread from distorting small BTF blocks (e.g. `lhr34`/`lhr71`).
+#[inline]
+pub fn equilibrate_and_factor_dense_col_major(
+    lu: &mut [f64],
+    ipiv: &mut [u16],
+    row_scale: &mut [f64],
+    dim: usize,
+    small_pivot_tol: f64,
+) -> Result<(usize, f64), LuError> {
+    debug_assert_eq!(lu.len(), dim * dim);
+    debug_assert_eq!(ipiv.len(), dim);
+    debug_assert_eq!(row_scale.len(), dim);
+
+    if dim == 0 {
+        return Ok((0, 0.0));
+    }
+
+    // Pass 1: compute row infinity norms
+    row_scale.fill(0.0);
+    for j in 0..dim {
+        let base = j * dim;
+        for i in 0..dim {
+            let v = lu[base + i];
+            if !v.is_finite() {
+                return Err(LuError::NumericalBreakdown(format!(
+                    "non-finite entry in dense block ({dim}x{dim}) at ({i}, {j})"
+                )));
+            }
+            let av = v.abs();
+            if av > row_scale[i] {
+                row_scale[i] = av;
+            }
+        }
+    }
+
+    // Pass 2: invert row norms -> row_scale[i] = 1.0 / row_max[i]
+    for i in 0..dim {
+        let rm = row_scale[i];
+        let inv = 1.0 / rm;
+        if rm == 0.0 || !inv.is_finite() {
+            return Err(LuError::Singular(format!(
+                "zero or non-invertible row {i} in dense block ({dim}x{dim}): row_max={rm:e}"
+            )));
+        }
+        row_scale[i] = inv;
+    }
+
+    // Pass 3: scale every row so max_j |B_eq[i, j]| == 1.0
+    for j in 0..dim {
+        let base = j * dim;
+        for i in 0..dim {
+            lu[base + i] *= row_scale[i];
+        }
+    }
+
+    factor_dense_col_major(lu, ipiv, dim, small_pivot_tol, 1.0)
+}
+
+/// Solve `B * x = b` in place using col-major `lu` and `ipiv` produced by [`factor_dense_col_major`].
+#[inline]
+pub fn solve_dense_col_major(lu: &[f64], ipiv: &[u16], dim: usize, x: &mut [f64]) {
+    debug_assert_eq!(lu.len(), dim * dim);
+    debug_assert_eq!(ipiv.len(), dim);
+    debug_assert_eq!(x.len(), dim);
+
+    if dim == 0 {
+        return;
+    }
+    if dim == 2 {
+        if ipiv[0] != 0 {
+            x.swap(0, 1);
+        }
+        x[1] -= lu[1] * x[0];
+        let x1 = x[1] / lu[3];
+        x[1] = x1;
+        x[0] = (x[0] - lu[2] * x1) / lu[0];
+        return;
+    }
+
+    // 1. Apply row swaps P forward
+    for k in 0..dim {
+        let p = ipiv[k] as usize;
+        if p != k {
+            x.swap(k, p);
+        }
+    }
+    // 2. Forward solve L * y = P * b (unit lower, col-major)
+    for j in 0..dim {
+        let xj = x[j];
+        if xj != 0.0 {
+            let base = j * dim;
+            for i in (j + 1)..dim {
+                x[i] -= lu[base + i] * xj;
+            }
+        }
+    }
+    // 3. Backward solve U * z = y (upper, col-major)
+    for j in (0..dim).rev() {
+        let base = j * dim;
+        let xj = x[j] / lu[base + j];
+        x[j] = xj;
+        if xj != 0.0 {
+            for i in 0..j {
+                x[i] -= lu[base + i] * xj;
+            }
+        }
+    }
+}
+
+/// Solve `B^T * x = b` in place using col-major `lu` and `ipiv` produced by [`factor_dense_col_major`].
+#[inline]
+pub fn solve_dense_col_major_transpose(lu: &[f64], ipiv: &[u16], dim: usize, x: &mut [f64]) {
+    debug_assert_eq!(lu.len(), dim * dim);
+    debug_assert_eq!(ipiv.len(), dim);
+    debug_assert_eq!(x.len(), dim);
+
+    if dim == 0 {
+        return;
+    }
+    if dim == 2 {
+        let y0 = x[0] / lu[0];
+        let y1 = (x[1] - lu[2] * y0) / lu[3];
+        x[0] = y0 - lu[1] * y1;
+        x[1] = y1;
+        if ipiv[0] != 0 {
+            x.swap(0, 1);
+        }
+        return;
+    }
+
+    // 1. Forward solve U^T * y = b
+    for j in 0..dim {
+        let base = j * dim;
+        let mut s = x[j];
+        for i in 0..j {
+            s -= lu[base + i] * x[i];
+        }
+        x[j] = s / lu[base + j];
+    }
+    // 2. Backward solve L^T * z = y
+    for j in (0..dim).rev() {
+        let base = j * dim;
+        let mut s = x[j];
+        for i in (j + 1)..dim {
+            s -= lu[base + i] * x[i];
+        }
+        x[j] = s;
+    }
+    // 3. Apply row swaps P^T in reverse
+    for k in (0..dim).rev() {
+        let p = ipiv[k] as usize;
+        if p != k {
+            x.swap(k, p);
+        }
+    }
+}
+
+// ============================================================================
+// Sound Parallel Disjoint-Slot Helpers for Flat-Arena BTF Block Factorization
+// ============================================================================
+
+/// Wrapper allowing parallel workers to write strictly disjoint ranges of a pre-allocated slice
+/// when each task index owns a non-overlapping sub-range.
+struct DisjointSlice<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _marker: std::marker::PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: Callers guarantee each parallel task accesses a strictly disjoint index range.
+unsafe impl<T: Send> Sync for DisjointSlice<'_, T> {}
+
+impl<'a, T> DisjointSlice<'a, T> {
+    fn new(slice: &'a mut [T]) -> Self {
+        Self {
+            ptr: slice.as_mut_ptr(),
+            len: slice.len(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `[offset..offset + count]` does not alias any other active borrow.
+    #[inline]
+    unsafe fn range_mut(&self, offset: usize, count: usize) -> &mut [T] {
+        debug_assert!(offset + count <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), count) }
+    }
+
+    /// # Safety
+    /// Caller must ensure no other thread concurrently accesses `idx`.
+    #[inline]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        debug_assert!(idx < self.len);
+        unsafe { &mut *self.ptr.add(idx) }
+    }
+}
+
+/// Wrapper allowing parallel workers to write or mutate one unique element `slots[idx]` per task.
+struct DisjointSlots<T> {
+    slots: Vec<UnsafeCell<T>>,
+}
+
+// SAFETY: Callers guarantee each parallel task accesses a unique `idx` at most once.
+unsafe impl<T: Send> Sync for DisjointSlots<T> {}
+
+impl<T> DisjointSlots<T> {
+    fn from_vec(v: Vec<T>) -> Self {
+        Self {
+            slots: v.into_iter().map(UnsafeCell::new).collect(),
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure no other thread concurrently accesses `idx`.
+    #[inline]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        unsafe { &mut *self.slots[idx].get() }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        self.slots.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
+// ============================================================================
+// BTF Block Factorization Orchestrator
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct DenseTaskMeta {
+    lu_offset: usize,
+    ipiv_offset: usize,
+}
+
+#[inline]
+fn estimate_block_weight(mat: &CscMatrix, small_limit: usize) -> f64 {
+    let dim = mat.n_cols;
+    let d = dim as f64;
+    if dim <= small_limit {
+        (2.0 / 3.0) * d * d * d
+    } else if should_dispatch_multifrontal(mat) {
+        (mat.nnz() as f64) * d.sqrt() * 4.0 + d * d
+    } else {
+        (mat.nnz() as f64) * d.ln().max(1.0) * 2.0
+    }
+}
+
+/// Factor all diagonal blocks of `extracted` into a [`KluBlockFactors`], exploiting:
+/// - a single tight scalar loop for all `1x1` singletons,
+/// - flat-arena col-major dense LU for `2x2..=opts.btf_small_block_limit` blocks,
+/// - Gilbert-Peierls sparse LU (`gp_lu`) for medium/sparse irreducible blocks,
+/// - optional AVX-512 multifrontal dispatch via `hooks.large_block` for large dense blocks,
+/// - parallel LPT block factorization via `pool.parallel_for_weighted`.
+///
+/// `row_scale` and `col_scale` record the scaling already applied when constructing `extracted`
+/// (pass empty slices if `extracted` is unscaled).
+pub fn klu_factor_blocks(
+    extracted: BtfExtractedBlocks,
+    row_scale: Vec<f64>,
+    col_scale: Vec<f64>,
+    opts: &LuOptions,
+    pool: &DagPool,
+    hooks: &KluFactorHooks<'_>,
+    ws: &mut KluWorkspace,
+) -> Result<KluBlockFactors, LuError> {
+    let n = extracted.n;
+    if !row_scale.is_empty() && row_scale.len() != n {
+        return Err(LuError::DimensionMismatch(format!(
+            "klu_factor_blocks row_scale len {} != n ({n})",
+            row_scale.len()
+        )));
+    }
+    if !col_scale.is_empty() && col_scale.len() != n {
+        return Err(LuError::DimensionMismatch(format!(
+            "klu_factor_blocks col_scale len {} != n ({n})",
+            col_scale.len()
+        )));
+    }
+
+    let num_blocks = extracted.blocks.len();
+    let small_limit = opts.btf_small_block_limit.min(u16::MAX as usize);
+    let btf = BtfDecomposition {
+        num_blocks,
+        block_offsets: extracted.block_offsets.clone(),
+        perm_r: extracted.perm_r.clone(),
+        perm_c: extracted.perm_c.clone(),
+        singletons: extracted.num_singletons,
+        max_block_size: extracted.max_block_size,
+    };
+
+    // Global max |entry| for consistent tiny-pivot accounting across singletons and blocks.
+    let mut global_max_a = 0.0f64;
+    for blk in &extracted.blocks {
+        match blk {
+            BtfBlock::Singleton { value, .. } => {
+                let av = value.abs();
+                if av > global_max_a {
+                    global_max_a = av;
+                }
+            }
+            BtfBlock::Block { matrix, .. } => {
+                for &v in &matrix.values {
+                    let av = v.abs();
+                    if av > global_max_a {
+                        global_max_a = av;
+                    }
+                }
+            }
+        }
+    }
+    let tiny_thresh = opts.small_pivot_tol * global_max_a;
+
+    // Pass 1: Classify blocks, factor all 1x1 singletons in one tight pass, and pre-size
+    // the flat dense LU arena so zero per-block heap allocations occur during factorization.
+    let mut block_slots: Vec<Option<BlockFactor>> = (0..num_blocks).map(|_| None).collect();
+    let mut non_singleton_ids: Vec<usize> = Vec::new();
+    let mut dense_meta: Vec<Option<DenseTaskMeta>> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut total_dense_lu = 0usize;
+    let mut total_dense_ipiv = 0usize;
+    let mut total_non_singleton_work = 0.0f64;
+    let mut singleton_tiny = 0usize;
+    let mut singleton_count = 0usize;
+
+    for blk in &extracted.blocks {
+        match blk {
+            BtfBlock::Singleton {
+                block_id, value, ..
+            } => {
+                let v = *value;
+                let inv = 1.0 / v;
+                if !v.is_finite() {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "non-finite 1x1 BTF singleton block {block_id}: {v}"
+                    )));
+                }
+                if v == 0.0 || !inv.is_finite() {
+                    return Err(LuError::Singular(format!(
+                        "singular 1x1 BTF singleton block {block_id}: {v:e}"
+                    )));
+                }
+                if v.abs() < tiny_thresh {
+                    singleton_tiny += 1;
+                }
+                block_slots[*block_id] = Some(BlockFactor::Singleton { val: v, inv });
+                singleton_count += 1;
+            }
+            BtfBlock::Block {
+                block_id, matrix, ..
+            } => {
+                let dim = matrix.n_cols;
+                let w = estimate_block_weight(matrix, small_limit);
+                non_singleton_ids.push(*block_id);
+                weights.push(w);
+                total_non_singleton_work += w;
+                if dim <= small_limit {
+                    dense_meta.push(Some(DenseTaskMeta {
+                        lu_offset: total_dense_lu,
+                        ipiv_offset: total_dense_ipiv,
+                    }));
+                    total_dense_lu += dim * dim;
+                    total_dense_ipiv += dim;
+                } else {
+                    dense_meta.push(None);
+                }
+            }
+        }
+    }
+
+    let mut dense_lu_arena = vec![0.0f64; total_dense_lu];
+    let mut dense_ipiv_arena = vec![0u16; total_dense_ipiv];
+    let mut dense_row_scale_arena = vec![1.0f64; total_dense_ipiv];
+
+    // Pass 2: Factor all non-singleton blocks in parallel via DagPool::parallel_for_weighted.
+    ws.ensure_threads(pool.num_threads());
+    let num_tasks = non_singleton_ids.len();
+    let task_results: DisjointSlots<Option<(BlockFactor, f64, usize, usize, usize, usize, usize)>> =
+        DisjointSlots::from_vec((0..num_tasks).map(|_| None).collect());
+
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<LuError>> = Mutex::new(None);
+    let dense_lu_view = DisjointSlice::new(&mut dense_lu_arena);
+    let dense_ipiv_view = DisjointSlice::new(&mut dense_ipiv_arena);
+    let dense_rscale_view = DisjointSlice::new(&mut dense_row_scale_arena);
+
+    let run_task = |task_idx: usize| {
+        if aborted.load(Ordering::Acquire) {
+            return;
+        }
+        let block_id = non_singleton_ids[task_idx];
+        let BtfBlock::Block { matrix, .. } = &extracted.blocks[block_id] else {
+            unreachable!();
+        };
+        let dim = matrix.n_cols;
+
+        let res: Result<(BlockFactor, f64, usize, usize, usize, usize, usize), LuError> =
+            if let Some(meta) = dense_meta[task_idx] {
+                // SAFETY: Each task_idx has a unique, disjoint [lu_offset..lu_offset+dim*dim]
+                // and [ipiv_offset..ipiv_offset+dim] slice pre-assigned in Pass 1.
+                let lu_slice = unsafe { dense_lu_view.range_mut(meta.lu_offset, dim * dim) };
+                let ipiv_slice = unsafe { dense_ipiv_view.range_mut(meta.ipiv_offset, dim) };
+                let rscale_slice = unsafe { dense_rscale_view.range_mut(meta.ipiv_offset, dim) };
+                let _ = scatter_csc_to_dense_col_major(matrix, lu_slice);
+                equilibrate_and_factor_dense_col_major(
+                    lu_slice,
+                    ipiv_slice,
+                    rscale_slice,
+                    dim,
+                    opts.small_pivot_tol,
+                )
+                .map(
+                    |(tiny, flops)| {
+                        let nnz_l = dim * (dim + 1) / 2;
+                        let nnz_u = dim * (dim + 1) / 2;
+                        (
+                            BlockFactor::Dense(DenseBlockRef {
+                                dim,
+                                lu_offset: meta.lu_offset,
+                                ipiv_offset: meta.ipiv_offset,
+                            }),
+                            flops,
+                            nnz_l,
+                            nnz_u,
+                            tiny,
+                            0,
+                            0,
+                        )
+                    },
+                )
+            } else {
+                // Large dense block: offer to multifrontal AVX-512 hook if provided.
+                let mut mf_done = None;
+                if should_dispatch_multifrontal(matrix)
+                    && let Some(hook) = hooks.large_block
+                {
+                    match hook(matrix, opts, pool) {
+                        Ok(Some(mf)) => mf_done = Some(Ok(mf)),
+                        Ok(None) => {}
+                        Err(e) => mf_done = Some(Err(e)),
+                    }
+                }
+                if let Some(mf_res) = mf_done {
+                    mf_res.map(|mf| {
+                        let flops = mf.flops();
+                        let nnz_l = mf.nnz_l();
+                        let nnz_u = mf.nnz_u();
+                        let tiny = mf.tiny_pivots();
+                        let delayed = mf.delayed_pivots();
+                        let sn = mf.num_supernodes();
+                        (BlockFactor::Multifrontal(mf), flops, nnz_l, nnz_u, tiny, delayed, sn)
+                    })
+                } else {
+                    // Medium / sparse irreducible block: Gilbert-Peierls left-looking sparse LU.
+                    let col_perm = hooks.col_order.and_then(|ord| ord(matrix, opts));
+                    let tid = pool.current_worker_id() % ws.gp_workspaces.len();
+                    let mut gp_ws = ws.gp_workspaces[tid]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut gp_factors = GpFactors::default();
+                    gp_factor_into(
+                        matrix,
+                        col_perm.as_deref(),
+                        opts,
+                        GpPivotPolicy::Strict,
+                        &mut gp_ws,
+                        &mut gp_factors,
+                    )
+                    .map(|()| {
+                        let flops = gp_factors.flops;
+                        let nnz_l = gp_factors.nnz_l;
+                        let nnz_u = gp_factors.nnz_u;
+                        let tiny = gp_factors.tiny_pivots;
+                        (BlockFactor::SparseGp(Box::new(gp_factors)), flops, nnz_l, nnz_u, tiny, 0, 0)
+                    })
+                }
+            };
+
+        match res {
+            Ok(tuple) => {
+                // SAFETY: Each task_idx in 0..num_tasks is executed at most once.
+                unsafe {
+                    *task_results.get_mut(task_idx) = Some(tuple);
+                }
+            }
+            Err(e) => {
+                aborted.store(true, Ordering::Release);
+                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(e);
+                }
+            }
+        }
+    };
+
+    if num_tasks <= 1 || pool.num_threads() <= 1 || total_non_singleton_work < KLU_PAR_WORK_THRESHOLD {
+        for task_idx in 0..num_tasks {
+            run_task(task_idx);
+        }
+    } else {
+        pool.parallel_for_weighted(&weights, run_task);
+    }
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    let mut total_flops = singleton_count as f64;
+    let mut total_nnz_l = singleton_count;
+    let mut total_nnz_u = singleton_count + extracted.nnz_upper;
+    let mut total_tiny = singleton_tiny;
+    let mut total_delayed = 0usize;
+    let mut total_supernodes = 0usize;
+
+    for (task_idx, item) in task_results.into_vec().into_iter().enumerate() {
+        let block_id = non_singleton_ids[task_idx];
+        let (bf, flops, nnz_l, nnz_u, tiny, delayed, sn) =
+            item.expect("all non-singleton BTF tasks must complete when no error occurred");
+        block_slots[block_id] = Some(bf);
+        total_flops += flops;
+        total_nnz_l += nnz_l;
+        total_nnz_u += nnz_u;
+        total_tiny += tiny;
+        total_delayed += delayed;
+        total_supernodes += sn;
+    }
+
+    let blocks: Vec<BlockFactor> = block_slots
+        .into_iter()
+        .map(|opt| opt.expect("every BTF block must have a factor"))
+        .collect();
+
+    let stats = LuStats {
+        n,
+        nnz_a: extracted.nnz_diag_blocks + extracted.nnz_upper,
+        nnz_l: total_nnz_l,
+        nnz_u: total_nnz_u,
+        num_btf_blocks: num_blocks,
+        max_btf_block: extracted.max_block_size,
+        num_singletons: extracted.num_singletons,
+        num_supernodes: total_supernodes,
+        delayed_pivots: total_delayed,
+        tiny_pivots: total_tiny,
+        flops_factor: total_flops,
+        ..LuStats::default()
+    };
+
+    Ok(KluBlockFactors {
+        n,
+        btf: Arc::new(btf),
+        extracted: Arc::new(extracted),
+        blocks,
+        dense_lu_arena,
+        dense_ipiv_arena,
+        dense_row_scale_arena,
+        row_scale,
+        col_scale,
+        non_singleton_ids,
+        non_singleton_weights: weights,
+        total_non_singleton_work,
+        stats,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct TaskStat {
+    flops: f64,
+    nnz_l: usize,
+    nnz_u: usize,
+    tiny: usize,
+    delayed: usize,
+    supernodes: usize,
+}
+
+/// Fast numeric factorization using a pre-computed [`KluBlockPlan`] from [`klu_plan_blocks`].
+///
+/// Avoids all per-block AMD/COLAMD ordering, block classification, dense-arena offset
+/// calculation, and (when `updated_a_values` equals the values bound with
+/// [`KluBlockPlan::bind_source_values`]) every deep copy of the extracted BTF blocks: the
+/// returned factors share the plan's `Arc<BtfExtractedBlocks>`. Block factors are written
+/// straight into their final slots (no intermediate result tuples, no second `Vec` collect).
+pub fn klu_factor_with_plan(
+    plan: &KluBlockPlan,
+    updated_a_values: Option<&[f64]>,
+    row_scale: Vec<f64>,
+    col_scale: Vec<f64>,
+    opts: &LuOptions,
+    pool: &DagPool,
+    large_block: Option<
+        &(dyn Fn(&CscMatrix, &LuOptions, &DagPool) -> Result<Option<Box<dyn LargeBlockFactor>>, LuError>
+              + Sync),
+    >,
+    ws: &mut KluWorkspace,
+) -> Result<KluBlockFactors, LuError> {
+    let n = plan.extracted.n;
+    if !row_scale.is_empty() && row_scale.len() != n {
+        return Err(LuError::DimensionMismatch(format!(
+            "klu_factor_with_plan row_scale len {} != n ({n})",
+            row_scale.len()
+        )));
+    }
+    if !col_scale.is_empty() && col_scale.len() != n {
+        return Err(LuError::DimensionMismatch(format!(
+            "klu_factor_with_plan col_scale len {} != n ({n})",
+            col_scale.len()
+        )));
+    }
+
+    // Share the plan's blocks when values are unchanged; otherwise deep-copy and refresh once.
+    let extracted: Arc<BtfExtractedBlocks> = match updated_a_values {
+        None => Arc::clone(&plan.extracted),
+        Some(vals) if !plan.source_values.is_empty() && plan.source_values.as_slice() == vals => {
+            Arc::clone(&plan.extracted)
+        }
+        Some(vals) => {
+            let mut e = (*plan.extracted).clone();
+            if !row_scale.is_empty() && !col_scale.is_empty() {
+                e.refresh_values_scaled(vals, &row_scale, &col_scale)?;
+            } else {
+                e.refresh_values(vals)?;
+            }
+            Arc::new(e)
+        }
+    };
+
+    let num_blocks = extracted.blocks.len();
+    let mut global_max_a = 0.0f64;
+    for blk in &extracted.blocks {
+        match blk {
+            BtfBlock::Singleton { value, .. } => {
+                let av = value.abs();
+                if av > global_max_a {
+                    global_max_a = av;
+                }
+            }
+            BtfBlock::Block { matrix, .. } => {
+                for &v in &matrix.values {
+                    let av = v.abs();
+                    if av > global_max_a {
+                        global_max_a = av;
+                    }
+                }
+            }
+        }
+    }
+    let tiny_thresh = opts.small_pivot_tol * global_max_a;
+
+    // Pass 1: Factor singletons in one tight pass directly into the final `blocks` vector;
+    // non-singleton slots hold a cheap placeholder until pass 2 overwrites them.
+    let mut blocks: Vec<BlockFactor> = Vec::with_capacity(num_blocks);
+    let mut singleton_tiny = 0usize;
+    let mut singleton_count = 0usize;
+    for blk in &extracted.blocks {
+        match blk {
+            BtfBlock::Singleton {
+                block_id, value, ..
+            } => {
+                let v = *value;
+                let inv = 1.0 / v;
+                if !v.is_finite() {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "non-finite 1x1 BTF singleton block {block_id}: {v}"
+                    )));
+                }
+                if v == 0.0 || !inv.is_finite() {
+                    return Err(LuError::Singular(format!(
+                        "singular 1x1 BTF singleton block {block_id}: {v:e}"
+                    )));
+                }
+                if v.abs() < tiny_thresh {
+                    singleton_tiny += 1;
+                }
+                blocks.push(BlockFactor::Singleton { val: v, inv });
+                singleton_count += 1;
+            }
+            BtfBlock::Block { .. } => blocks.push(BlockFactor::Singleton { val: 0.0, inv: 0.0 }),
+        }
+    }
+
+    // Pass 2: Factor non-singleton blocks using pre-computed dense offsets and col_perms.
+    let mut dense_lu_arena = vec![0.0f64; plan.total_dense_lu];
+    let mut dense_ipiv_arena = vec![0u16; plan.total_dense_ipiv];
+    let mut dense_row_scale_arena = vec![1.0f64; plan.total_dense_ipiv];
+    ws.ensure_threads(pool.num_threads());
+
+    let num_tasks = plan.non_singleton_ids.len();
+    let mut task_stats = vec![TaskStat::default(); num_tasks];
+
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<LuError>> = Mutex::new(None);
+    {
+        let dense_lu_view = DisjointSlice::new(&mut dense_lu_arena);
+        let dense_ipiv_view = DisjointSlice::new(&mut dense_ipiv_arena);
+        let dense_rscale_view = DisjointSlice::new(&mut dense_row_scale_arena);
+        let blocks_view = DisjointSlice::new(&mut blocks);
+        let stats_view = DisjointSlice::new(&mut task_stats);
+        let policy = GpPivotPolicy::Strict;
+
+        let run_task = |task_idx: usize| {
+            if aborted.load(Ordering::Acquire) {
+                return;
+            }
+            let block_id = plan.non_singleton_ids[task_idx];
+            let BtfBlock::Block { matrix, .. } = &extracted.blocks[block_id] else {
+                unreachable!();
+            };
+            let dim = matrix.n_cols;
+
+            let res: Result<(BlockFactor, TaskStat), LuError> =
+                if let Some(meta) = plan.task_dense_meta[task_idx] {
+                    // SAFETY: disjoint arena ranges pre-assigned per task in `klu_plan_blocks`.
+                    let lu_slice = unsafe { dense_lu_view.range_mut(meta.lu_offset, dim * dim) };
+                    let ipiv_slice = unsafe { dense_ipiv_view.range_mut(meta.ipiv_offset, dim) };
+                    let rscale_slice =
+                        unsafe { dense_rscale_view.range_mut(meta.ipiv_offset, dim) };
+                    let _ = scatter_csc_to_dense_col_major(matrix, lu_slice);
+                    equilibrate_and_factor_dense_col_major(
+                        lu_slice,
+                        ipiv_slice,
+                        rscale_slice,
+                        dim,
+                        opts.small_pivot_tol,
+                    )
+                    .map(|(tiny, flops)| {
+                            let nnz_tri = dim * (dim + 1) / 2;
+                            (
+                                BlockFactor::Dense(DenseBlockRef {
+                                    dim,
+                                    lu_offset: meta.lu_offset,
+                                    ipiv_offset: meta.ipiv_offset,
+                                }),
+                                TaskStat {
+                                    flops,
+                                    nnz_l: nnz_tri,
+                                    nnz_u: nnz_tri,
+                                    tiny,
+                                    delayed: 0,
+                                    supernodes: 0,
+                                },
+                            )
+                        })
+                } else {
+                    let mut mf_done = None;
+                    if should_dispatch_multifrontal(matrix)
+                        && let Some(hook) = large_block
+                    {
+                        match hook(matrix, opts, pool) {
+                            Ok(Some(mf)) => mf_done = Some(Ok(mf)),
+                            Ok(None) => {}
+                            Err(e) => mf_done = Some(Err(e)),
+                        }
+                    }
+                    if let Some(mf_res) = mf_done {
+                        mf_res.map(|mf| {
+                            let st = TaskStat {
+                                flops: mf.flops(),
+                                nnz_l: mf.nnz_l(),
+                                nnz_u: mf.nnz_u(),
+                                tiny: mf.tiny_pivots(),
+                                delayed: mf.delayed_pivots(),
+                                supernodes: mf.num_supernodes(),
+                            };
+                            (BlockFactor::Multifrontal(mf), st)
+                        })
+                    } else {
+                        let col_perm = plan.task_col_perms[task_idx].as_deref();
+                        let tid = pool.current_worker_id() % ws.gp_workspaces.len();
+                        let mut gp_ws = ws.gp_workspaces[tid]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut gp_factors = Box::<GpFactors>::default();
+                        gp_factor_into(matrix, col_perm, opts, policy, &mut gp_ws, &mut gp_factors)
+                            .map(|()| {
+                                let st = TaskStat {
+                                    flops: gp_factors.flops,
+                                    nnz_l: gp_factors.nnz_l,
+                                    nnz_u: gp_factors.nnz_u,
+                                    tiny: gp_factors.tiny_pivots,
+                                    delayed: 0,
+                                    supernodes: 0,
+                                };
+                                (BlockFactor::SparseGp(gp_factors), st)
+                            })
+                    }
+                };
+
+            match res {
+                Ok((bf, st)) => {
+                    // SAFETY: `block_id` and `task_idx` are unique per task, each task runs once.
+                    unsafe {
+                        *blocks_view.get_mut(block_id) = bf;
+                        *stats_view.get_mut(task_idx) = st;
+                    }
+                }
+                Err(e) => {
+                    aborted.store(true, Ordering::Release);
+                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+            }
+        };
+
+        if num_tasks <= 1
+            || pool.num_threads() <= 1
+            || plan.total_non_singleton_work < KLU_PAR_WORK_THRESHOLD
+        {
+            for task_idx in 0..num_tasks {
+                run_task(task_idx);
+            }
+        } else {
+            pool.parallel_for_weighted(&plan.non_singleton_weights, run_task);
+        }
+    }
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    let mut total_flops = singleton_count as f64;
+    let mut total_nnz_l = singleton_count;
+    let mut total_nnz_u = singleton_count + extracted.nnz_upper;
+    let mut total_tiny = singleton_tiny;
+    let mut total_delayed = 0usize;
+    let mut total_supernodes = 0usize;
+    for st in &task_stats {
+        total_flops += st.flops;
+        total_nnz_l += st.nnz_l;
+        total_nnz_u += st.nnz_u;
+        total_tiny += st.tiny;
+        total_delayed += st.delayed;
+        total_supernodes += st.supernodes;
+    }
+
+    let stats = LuStats {
+        n,
+        nnz_a: extracted.nnz_diag_blocks + extracted.nnz_upper,
+        nnz_l: total_nnz_l,
+        nnz_u: total_nnz_u,
+        num_btf_blocks: num_blocks,
+        max_btf_block: extracted.max_block_size,
+        num_singletons: extracted.num_singletons,
+        num_supernodes: total_supernodes,
+        delayed_pivots: total_delayed,
+        tiny_pivots: total_tiny,
+        flops_factor: total_flops,
+        ..LuStats::default()
+    };
+
+    Ok(KluBlockFactors {
+        n,
+        btf: Arc::clone(&plan.btf),
+        extracted,
+        blocks,
+        dense_lu_arena,
+        dense_ipiv_arena,
+        dense_row_scale_arena,
+        row_scale,
+        col_scale,
+        non_singleton_ids: plan.non_singleton_ids.clone(),
+        non_singleton_weights: plan.non_singleton_weights.clone(),
+        total_non_singleton_work: plan.total_non_singleton_work,
+        stats,
+    })
+}
+
+impl KluBlockFactors {
+    /// Borrow `(lu, ipiv)` slices for a [`DenseBlockRef`] inside the flat arena.
+    #[inline]
+    pub fn dense_block_slices(&self, dref: DenseBlockRef) -> (&[f64], &[u16]) {
+        let lu = &self.dense_lu_arena[dref.lu_offset..dref.lu_offset + dref.dim * dref.dim];
+        let ipiv = &self.dense_ipiv_arena[dref.ipiv_offset..dref.ipiv_offset + dref.dim];
+        (lu, ipiv)
+    }
+
+    /// Borrow local row equilibration reciprocals (`row_scale[i] = 1 / row_max[i]`) for a
+    /// [`DenseBlockRef`] inside `dense_row_scale_arena`.
+    #[inline]
+    pub fn dense_block_row_scale(&self, dref: DenseBlockRef) -> &[f64] {
+        &self.dense_row_scale_arena[dref.ipiv_offset..dref.ipiv_offset + dref.dim]
+    }
+
+    /// Solve `B * x = rhs` in place for a [`DenseBlockRef`] (applying local row equilibration).
+    #[inline]
+    pub fn solve_dense_block_in_place(&self, dref: DenseBlockRef, x: &mut [f64]) {
+        let (lu, ipiv) = self.dense_block_slices(dref);
+        let rs = self.dense_block_row_scale(dref);
+        for i in 0..dref.dim {
+            x[i] *= rs[i];
+        }
+        solve_dense_col_major(lu, ipiv, dref.dim, x);
+    }
+
+    /// Solve `B^T * x = rhs` in place for a [`DenseBlockRef`] (applying local row equilibration).
+    #[inline]
+    pub fn solve_dense_block_transpose_in_place(&self, dref: DenseBlockRef, x: &mut [f64]) {
+        let (lu, ipiv) = self.dense_block_slices(dref);
+        let rs = self.dense_block_row_scale(dref);
+        solve_dense_col_major_transpose(lu, ipiv, dref.dim, x);
+        for i in 0..dref.dim {
+            x[i] *= rs[i];
+        }
+    }
+
+    /// Fast zero-allocation numerical refactorization for updated `a_values` matching the
+    /// original sparsity pattern:
+    /// - Refreshes all diagonal block and off-diagonal upper values in `O(nnz)`.
+    /// - Re-factors singletons in one tight loop.
+    /// - Re-factors dense blocks in-place in the existing flat arena.
+    /// - Re-factors `SparseGp` blocks via no-DFS `refactor_same_pivots()` with automatic
+    ///   fallback to full pivoting on pivot growth/breakdown.
+    /// - Re-factors `Multifrontal` blocks via `LargeBlockFactor::refactor_values`.
+    pub fn refactor_values(
+        &mut self,
+        a_values: &[f64],
+        opts: &LuOptions,
+        pool: &DagPool,
+        ws: &mut KluWorkspace,
+    ) -> Result<KluRefactorSummary, LuError> {
+        let extracted_mut = Arc::make_mut(&mut self.extracted);
+        if !self.row_scale.is_empty() && !self.col_scale.is_empty() {
+            extracted_mut.refresh_values_scaled(a_values, &self.row_scale, &self.col_scale)?;
+        } else {
+            extracted_mut.refresh_values(a_values)?;
+        }
+
+        let mut global_max_a = 0.0f64;
+        for blk in &self.extracted.blocks {
+            match blk {
+                BtfBlock::Singleton { value, .. } => {
+                    let av = value.abs();
+                    if av > global_max_a {
+                        global_max_a = av;
+                    }
+                }
+                BtfBlock::Block { matrix, .. } => {
+                    for &v in &matrix.values {
+                        let av = v.abs();
+                        if av > global_max_a {
+                            global_max_a = av;
+                        }
+                    }
+                }
+            }
+        }
+        let tiny_thresh = opts.small_pivot_tol * global_max_a;
+
+        // Pass 1: Re-factor singletons inline (zero allocations).
+        let mut singletons_refactored = 0usize;
+        let mut singleton_tiny = 0usize;
+
+        for (block_id, blk) in self.extracted.blocks.iter().enumerate() {
+            if let BtfBlock::Singleton { value, .. } = blk {
+                let v = *value;
+                let inv = 1.0 / v;
+                if !v.is_finite() {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "non-finite 1x1 BTF singleton block {block_id} on refactor: {v}"
+                    )));
+                }
+                if v == 0.0 || !inv.is_finite() {
+                    return Err(LuError::Singular(format!(
+                        "singular 1x1 BTF singleton block {block_id} on refactor: {v:e}"
+                    )));
+                }
+                if v.abs() < tiny_thresh {
+                    singleton_tiny += 1;
+                }
+                self.blocks[block_id] = BlockFactor::Singleton { val: v, inv };
+                singletons_refactored += 1;
+            }
+        }
+
+        // Pass 2: Parallel in-place refactorization of all non-singleton blocks (zero allocations).
+        ws.ensure_threads(pool.num_threads());
+        let num_tasks = self.non_singleton_ids.len();
+        let non_singleton_ids = &self.non_singleton_ids;
+        let weights = &self.non_singleton_weights;
+        let block_slots = DisjointSlice::new(&mut self.blocks);
+        let dense_lu_view = DisjointSlice::new(&mut self.dense_lu_arena);
+        let dense_ipiv_view = DisjointSlice::new(&mut self.dense_ipiv_arena);
+        let dense_rscale_view = DisjointSlice::new(&mut self.dense_row_scale_arena);
+
+        let gp_reused = AtomicUsize::new(0);
+        let gp_repivoted = AtomicUsize::new(0);
+        let dense_count = AtomicUsize::new(0);
+        let mf_count = AtomicUsize::new(0);
+        let dense_tiny = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<LuError>> = Mutex::new(None);
+
+        let extracted_blocks = &self.extracted.blocks;
+        let run_task = |task_idx: usize| {
+            if aborted.load(Ordering::Acquire) {
+                return;
+            }
+            let block_id = non_singleton_ids[task_idx];
+            let BtfBlock::Block { matrix, .. } = &extracted_blocks[block_id] else {
+                unreachable!();
+            };
+
+            // SAFETY: Each task_idx maps to a unique block_id, and each DenseBlockRef maps
+            // to a strictly disjoint slice of dense_lu_arena / dense_ipiv_arena.
+            let bf = unsafe { block_slots.get_mut(block_id) };
+            let res: Result<(), LuError> = match bf {
+                BlockFactor::Singleton { .. } => unreachable!(),
+                BlockFactor::Dense(dref) => {
+                    let dim = dref.dim;
+                    let lu_slice = unsafe { dense_lu_view.range_mut(dref.lu_offset, dim * dim) };
+                    let ipiv_slice = unsafe { dense_ipiv_view.range_mut(dref.ipiv_offset, dim) };
+                    let rscale_slice =
+                        unsafe { dense_rscale_view.range_mut(dref.ipiv_offset, dim) };
+                    let _ = scatter_csc_to_dense_col_major(matrix, lu_slice);
+                    match equilibrate_and_factor_dense_col_major(
+                        lu_slice,
+                        ipiv_slice,
+                        rscale_slice,
+                        dim,
+                        opts.small_pivot_tol,
+                    ) {
+                        Ok((tiny, _)) => {
+                            dense_count.fetch_add(1, Ordering::Relaxed);
+                            dense_tiny.fetch_add(tiny, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                BlockFactor::SparseGp(gp) => {
+                    let tid = pool.current_worker_id() % ws.gp_workspaces.len();
+                    let mut gp_ws = ws.gp_workspaces[tid]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match refactor_same_pivots(matrix, gp, opts, &mut gp_ws) {
+                        Ok(RefactorOutcome::ReusedPivots) => {
+                            gp_reused.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Ok(RefactorOutcome::Repivoted) => {
+                            gp_repivoted.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                BlockFactor::Multifrontal(mf) => {
+                    match mf.refactor_values(&matrix.values, opts, pool) {
+                        Ok(()) => {
+                            mf_count.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+
+            if let Err(e) = res {
+                aborted.store(true, Ordering::Release);
+                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(e);
+                }
+            }
+        };
+
+        if num_tasks <= 1
+            || pool.num_threads() <= 1
+            || self.total_non_singleton_work < KLU_PAR_WORK_THRESHOLD
+        {
+            for task_idx in 0..num_tasks {
+                run_task(task_idx);
+            }
+        } else {
+            pool.parallel_for_weighted(weights, run_task);
+        }
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+
+        // Refresh aggregate stats (GP blocks may have changed nnz on repivot).
+        let mut nnz_l = singletons_refactored;
+        let mut nnz_u = singletons_refactored + self.extracted.nnz_upper;
+        let mut flops = singletons_refactored as f64;
+        let mut tiny = singleton_tiny + dense_tiny.load(Ordering::Relaxed);
+        let mut delayed = 0usize;
+        for bf in &self.blocks {
+            match bf {
+                BlockFactor::Singleton { .. } => {}
+                BlockFactor::Dense(dref) => {
+                    let d = dref.dim;
+                    nnz_l += d * (d + 1) / 2;
+                    nnz_u += d * (d + 1) / 2;
+                    flops += (2.0 / 3.0) * (d as f64).powi(3);
+                }
+                BlockFactor::SparseGp(gp) => {
+                    nnz_l += gp.nnz_l;
+                    nnz_u += gp.nnz_u;
+                    flops += gp.flops;
+                    tiny += gp.tiny_pivots;
+                }
+                BlockFactor::Multifrontal(mf) => {
+                    nnz_l += mf.nnz_l();
+                    nnz_u += mf.nnz_u();
+                    flops += mf.flops();
+                    tiny += mf.tiny_pivots();
+                    delayed += mf.delayed_pivots();
+                }
+            }
+        }
+        self.stats.nnz_l = nnz_l;
+        self.stats.nnz_u = nnz_u;
+        self.stats.flops_factor = flops;
+        self.stats.tiny_pivots = tiny;
+        self.stats.delayed_pivots = delayed;
+
+        Ok(KluRefactorSummary {
+            gp_blocks_reused: gp_reused.load(Ordering::Relaxed),
+            gp_blocks_repivoted: gp_repivoted.load(Ordering::Relaxed),
+            dense_blocks_refactored: dense_count.load(Ordering::Relaxed),
+            multifrontal_blocks_refactored: mf_count.load(Ordering::Relaxed),
+            singletons_refactored,
+        })
+    }
+
+    /// Solve `A * x = rhs` (including `D_r`, `D_c`, `perm_r`, `perm_c`, and block back-sub).
+    pub fn solve_into(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        ws: &mut KluSolveWorkspace,
+    ) -> Result<(), LuError> {
+        let n = self.n;
+        if rhs.len() != n || x.len() != n {
+            return Err(LuError::DimensionMismatch(format!(
+                "KluBlockFactors::solve_into dimension mismatch: n={n}, rhs={}, x={}",
+                rhs.len(),
+                x.len()
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        ws.ensure_size(n, self.btf.max_block_size);
+
+        // 1. Permute and row-scale RHS into BTF coordinates: rhs_btf[r] = d_r[perm_r[r]] * rhs[perm_r[r]]
+        if self.row_scale.is_empty() {
+            for r in 0..n {
+                ws.rhs_btf[r] = rhs[self.btf.perm_r[r]];
+            }
+        } else {
+            for r in 0..n {
+                let orig = self.btf.perm_r[r];
+                ws.rhs_btf[r] = self.row_scale[orig] * rhs[orig];
+            }
+        }
+
+        // 2. Block-upper-triangular backward substitution (reverse block order)
+        self.solve_btf_permuted(
+            &mut ws.rhs_btf[..n],
+            &mut ws.sol_btf[..n],
+            &mut ws.block_work,
+        )?;
+
+        // 3. Unpermute and column-scale solution: x[perm_c[c]] = d_c[perm_c[c]] * sol_btf[c]
+        if self.col_scale.is_empty() {
+            for c in 0..n {
+                x[self.btf.perm_c[c]] = ws.sol_btf[c];
+            }
+        } else {
+            for c in 0..n {
+                let orig = self.btf.perm_c[c];
+                x[orig] = self.col_scale[orig] * ws.sol_btf[c];
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve `A_btf * sol_btf = rhs_btf` in BTF-permuted coordinates (mutates `rhs_btf` in place).
+    pub fn solve_btf_permuted(
+        &self,
+        rhs_btf: &mut [f64],
+        sol_btf: &mut [f64],
+        block_work: &mut [f64],
+    ) -> Result<(), LuError> {
+        let num_blocks = self.blocks.len();
+        for blk in (0..num_blocks).rev() {
+            let start = self.btf.block_offsets[blk];
+            let end = self.btf.block_offsets[blk + 1];
+            match &self.blocks[blk] {
+                BlockFactor::Singleton { inv, .. } => {
+                    sol_btf[start] = rhs_btf[start] * (*inv);
+                }
+                BlockFactor::Dense(dref) => {
+                    let x_blk = &mut sol_btf[start..end];
+                    x_blk.copy_from_slice(&rhs_btf[start..end]);
+                    self.solve_dense_block_in_place(*dref, x_blk);
+                }
+                BlockFactor::SparseGp(gp) => {
+                    gp.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)?;
+                }
+                BlockFactor::Multifrontal(mf) => {
+                    mf.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)?;
+                }
+            }
+            if start > 0 {
+                self.extracted
+                    .back_sub_upper(blk, &sol_btf[start..end], rhs_btf);
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve `A^T * x = rhs` (including `D_c`, `D_r`, `perm_c`, `perm_r`, and block forward-sub).
+    pub fn solve_transpose_into(
+        &self,
+        rhs: &[f64],
+        x: &mut [f64],
+        ws: &mut KluSolveWorkspace,
+    ) -> Result<(), LuError> {
+        let n = self.n;
+        if rhs.len() != n || x.len() != n {
+            return Err(LuError::DimensionMismatch(format!(
+                "KluBlockFactors::solve_transpose_into dimension mismatch: n={n}, rhs={}, x={}",
+                rhs.len(),
+                x.len()
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        ws.ensure_size(n, self.btf.max_block_size);
+
+        // 1. rhs_btf[c] = d_c[perm_c[c]] * rhs[perm_c[c]]
+        if self.col_scale.is_empty() {
+            for c in 0..n {
+                ws.rhs_btf[c] = rhs[self.btf.perm_c[c]];
+            }
+        } else {
+            for c in 0..n {
+                let orig = self.btf.perm_c[c];
+                ws.rhs_btf[c] = self.col_scale[orig] * rhs[orig];
+            }
+        }
+
+        // 2. Block-lower-triangular forward substitution (forward block order)
+        self.solve_btf_transpose_permuted(
+            &mut ws.rhs_btf[..n],
+            &mut ws.sol_btf[..n],
+            &mut ws.block_work,
+        )?;
+
+        // 3. x[perm_r[r]] = d_r[perm_r[r]] * sol_btf[r]
+        if self.row_scale.is_empty() {
+            for r in 0..n {
+                x[self.btf.perm_r[r]] = ws.sol_btf[r];
+            }
+        } else {
+            for r in 0..n {
+                let orig = self.btf.perm_r[r];
+                x[orig] = self.row_scale[orig] * ws.sol_btf[r];
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve `A_btf^T * sol_btf = rhs_btf` in BTF-permuted coordinates.
+    pub fn solve_btf_transpose_permuted(
+        &self,
+        rhs_btf: &mut [f64],
+        sol_btf: &mut [f64],
+        block_work: &mut [f64],
+    ) -> Result<(), LuError> {
+        let num_blocks = self.blocks.len();
+        for blk in 0..num_blocks {
+            let start = self.btf.block_offsets[blk];
+            let end = self.btf.block_offsets[blk + 1];
+            if start > 0 {
+                self.extracted
+                    .forward_sub_upper_t(blk, sol_btf, &mut rhs_btf[start..end]);
+            }
+            match &self.blocks[blk] {
+                BlockFactor::Singleton { inv, .. } => {
+                    sol_btf[start] = rhs_btf[start] * (*inv);
+                }
+                BlockFactor::Dense(dref) => {
+                    let x_blk = &mut sol_btf[start..end];
+                    x_blk.copy_from_slice(&rhs_btf[start..end]);
+                    self.solve_dense_block_transpose_in_place(*dref, x_blk);
+                }
+                BlockFactor::SparseGp(gp) => {
+                    gp.solve_transpose_into(
+                        &rhs_btf[start..end],
+                        &mut sol_btf[start..end],
+                        block_work,
+                    )?;
+                }
+                BlockFactor::Multifrontal(mf) => {
+                    mf.solve_transpose_into(
+                        &rhs_btf[start..end],
+                        &mut sol_btf[start..end],
+                        block_work,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve `A * X = B` for `nrhs` column-major right-hand sides (`rhs.len() == n * nrhs`).
+    pub fn solve_multi_rhs_into(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        nrhs: usize,
+        ws: &mut KluSolveWorkspace,
+    ) -> Result<(), LuError> {
+        let n = self.n;
+        let expected = n.saturating_mul(nrhs);
+        if rhs.len() != expected || sol.len() != expected {
+            return Err(LuError::DimensionMismatch(format!(
+                "KluBlockFactors::solve_multi_rhs_into length mismatch: rhs={}, sol={}, expected {expected}",
+                rhs.len(),
+                sol.len()
+            )));
+        }
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+        if nrhs == 1 {
+            return self.solve_into(rhs, sol, ws);
+        }
+
+        let total = n * nrhs;
+        let max_blk = self.btf.max_block_size;
+        ws.ensure_size(total, max_blk * nrhs.max(1));
+
+        // Permute & scale all RHS columns into col-major rhs_btf (n x nrhs)
+        for col in 0..nrhs {
+            let src = &rhs[col * n..(col + 1) * n];
+            let dst = &mut ws.rhs_btf[col * n..(col + 1) * n];
+            if self.row_scale.is_empty() {
+                for r in 0..n {
+                    dst[r] = src[self.btf.perm_r[r]];
+                }
+            } else {
+                for r in 0..n {
+                    let orig = self.btf.perm_r[r];
+                    dst[r] = self.row_scale[orig] * src[orig];
+                }
+            }
+        }
+
+        let num_blocks = self.blocks.len();
+        let mut mf_rhs_buf: Vec<f64> = Vec::new();
+        let mut mf_sol_buf: Vec<f64> = Vec::new();
+
+        for blk in (0..num_blocks).rev() {
+            let start = self.btf.block_offsets[blk];
+            let end = self.btf.block_offsets[blk + 1];
+            let dim = end - start;
+            match &self.blocks[blk] {
+                BlockFactor::Singleton { inv, .. } => {
+                    let inv_v = *inv;
+                    for col in 0..nrhs {
+                        ws.sol_btf[col * n + start] = ws.rhs_btf[col * n + start] * inv_v;
+                    }
+                }
+                BlockFactor::Dense(dref) => {
+                    for col in 0..nrhs {
+                        let base = col * n;
+                        let x_blk = &mut ws.sol_btf[base + start..base + end];
+                        x_blk.copy_from_slice(&ws.rhs_btf[base + start..base + end]);
+                        self.solve_dense_block_in_place(*dref, x_blk);
+                    }
+                }
+                BlockFactor::SparseGp(gp) => {
+                    for col in 0..nrhs {
+                        let base = col * n;
+                        gp.solve_into(
+                            &ws.rhs_btf[base + start..base + end],
+                            &mut ws.sol_btf[base + start..base + end],
+                            &mut ws.block_work,
+                        )?;
+                    }
+                }
+                BlockFactor::Multifrontal(mf) => {
+                    let blk_total = dim * nrhs;
+                    mf_rhs_buf.resize(blk_total, 0.0);
+                    mf_sol_buf.resize(blk_total, 0.0);
+                    for col in 0..nrhs {
+                        let base = col * n;
+                        mf_rhs_buf[col * dim..(col + 1) * dim]
+                            .copy_from_slice(&ws.rhs_btf[base + start..base + end]);
+                    }
+                    mf.solve_multi_rhs_into(&mf_rhs_buf, &mut mf_sol_buf, nrhs, &mut ws.block_work)?;
+                    for col in 0..nrhs {
+                        let base = col * n;
+                        ws.sol_btf[base + start..base + end]
+                            .copy_from_slice(&mf_sol_buf[col * dim..(col + 1) * dim]);
+                    }
+                }
+            }
+            if start > 0 {
+                for col in 0..nrhs {
+                    let base = col * n;
+                    self.extracted.back_sub_upper(
+                        blk,
+                        &ws.sol_btf[base + start..base + end],
+                        &mut ws.rhs_btf[base..base + n],
+                    );
+                }
+            }
+        }
+
+        // Unpermute & column-scale all solution columns
+        for col in 0..nrhs {
+            let src = &ws.sol_btf[col * n..(col + 1) * n];
+            let dst = &mut sol[col * n..(col + 1) * n];
+            if self.col_scale.is_empty() {
+                for c in 0..n {
+                    dst[self.btf.perm_c[c]] = src[c];
+                }
+            } else {
+                for c in 0..n {
+                    let orig = self.btf.perm_c[c];
+                    dst[orig] = self.col_scale[orig] * src[c];
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matrix::TripletMatrix;
+    use crate::ordering::btf::{btf_decompose, extract_btf_blocks_scaled};
+
+    /// Build a multi-block circuit-like BTF matrix containing:
+    /// - 1x1 singletons,
+    /// - 2x2, 5x5, and 16x16 dense blocks,
+    /// - an 80x80 sparse irreducible GP block,
+    /// - upper off-diagonal coupling between blocks,
+    /// - scrambled by random row/col permutations!
+    fn make_scrambled_btf_matrix() -> CscMatrix {
+        let block_sizes = [1usize, 1, 2, 1, 5, 16, 1, 80, 3, 1];
+        let n: usize = block_sizes.iter().sum();
+        let mut tri = TripletMatrix::new(n, n);
+
+        let mut offset = 0usize;
+        let mut offsets = Vec::new();
+        for &sz in &block_sizes {
+            offsets.push((offset, sz));
+            if sz == 1 {
+                tri.push(offset, offset, 3.0 + 0.1 * (offset as f64));
+            } else {
+                // Strongly connected ring + unsymmetric chords
+                for i in 0..sz {
+                    let r = offset + i;
+                    tri.push(r, r, 5.0 + 0.03 * (i as f64));
+                    tri.push(r, offset + (i + 1) % sz, -1.2);
+                    tri.push(r, offset + (i + sz - 1) % sz, 0.45);
+                    if sz >= 5 {
+                        tri.push(r, offset + (i + 3) % sz, -0.35);
+                    }
+                }
+            }
+            offset += sz;
+        }
+
+        // Add upper-block off-diagonal couplings
+        for b_hi in 1..offsets.len() {
+            let (c0, csz) = offsets[b_hi];
+            let (r0, rsz) = offsets[b_hi - 1];
+            for k in 0..csz.min(4) {
+                tri.push(r0 + (k % rsz), c0 + k, 0.25 - 0.07 * (k as f64));
+            }
+            if b_hi >= 2 {
+                let (r00, _) = offsets[0];
+                tri.push(r00, c0, -0.4);
+            }
+        }
+
+        let ordered = tri.to_csc().unwrap();
+        // Scramble rows and columns via coprime stride bijections (n = 111, gcd(37, 111)=37 so use 17 and 29)
+        let perm_r: Vec<usize> = (0..n).map(|i| (i * 17 + 5) % n).collect();
+        let perm_c: Vec<usize> = (0..n).map(|i| (i * 29 + 11) % n).collect();
+        ordered.permute(&perm_r, &perm_c).unwrap()
+    }
+
+    #[test]
+    fn test_dense_block_lu_2x2_through_32x32() {
+        let opts = LuOptions::default();
+        for &dim in &[1usize, 2, 3, 7, 16, 32] {
+            let mut tri = TripletMatrix::new(dim, dim);
+            for j in 0..dim {
+                for i in 0..dim {
+                    // Unsymmetric matrix with zero diagonal at (0,0) for dim >= 2 to force pivoting
+                    let v = if i == 0 && j == 0 && dim >= 2 {
+                        0.0
+                    } else if i == j {
+                        (dim as f64) + 1.0
+                    } else {
+                        ((i * 7 + j * 13 + 1) as f64).sin() * 0.8
+                    };
+                    if v != 0.0 {
+                        tri.push(i, j, v);
+                    }
+                }
+            }
+            let a = tri.to_csc().unwrap();
+            let factor = DenseBlockLu::factor_csc(&a, &opts).unwrap();
+
+            let x_true: Vec<f64> = (0..dim).map(|i| 1.0 + (0.5 * i as f64).cos()).collect();
+            let mut b = vec![0.0; dim];
+            a.spmv(&x_true, &mut b);
+            let mut x = b.clone();
+            factor.solve_in_place(&mut x);
+            assert!(
+                a.backward_error(&x, &b) < 1e-13,
+                "dense dim={dim} forward berr={:e}",
+                a.backward_error(&x, &b)
+            );
+
+            // Transpose solve
+            let mut bt = vec![0.0; dim];
+            a.spmv_t(&x_true, &mut bt);
+            let mut xt = bt.clone();
+            factor.solve_transpose_in_place(&mut xt);
+            let at = a.transpose();
+            assert!(
+                at.backward_error(&xt, &bt) < 1e-13,
+                "dense dim={dim} transpose berr={:e}",
+                at.backward_error(&xt, &bt)
+            );
+        }
+    }
+
+    #[test]
+    fn test_klu_btf_parallel_factor_refactor_solve_and_transpose() {
+        let mut a = make_scrambled_btf_matrix();
+        let n = a.n_cols;
+        let opts = LuOptions {
+            btf_small_block_limit: 16,
+            num_threads: 4,
+            ..LuOptions::default()
+        };
+
+        let btf = btf_decompose(&a, None).unwrap();
+        assert!(btf.num_blocks >= 8, "expected multi-block BTF, got {}", btf.num_blocks);
+
+        // Non-trivial row & column scaling to verify D_r / D_c handling end-to-end
+        let row_scale: Vec<f64> = (0..n).map(|i| 0.5 + 0.01 * (i as f64)).collect();
+        let col_scale: Vec<f64> = (0..n).map(|i| 2.0 - 0.005 * (i as f64)).collect();
+
+        let extracted = extract_btf_blocks_scaled(
+            &a,
+            &btf,
+            &row_scale,
+            &col_scale,
+            opts.btf_small_block_limit,
+        )
+        .unwrap();
+
+        let pool = DagPool::new(4);
+        let mut klu_ws = KluWorkspace::with_threads(4);
+        let hooks = KluFactorHooks {
+            col_order: Some(&default_sparse_block_ordering),
+            large_block: None,
+        };
+        let mut factors =
+            klu_factor_blocks(extracted, row_scale, col_scale, &opts, &pool, &hooks, &mut klu_ws)
+                .unwrap();
+
+        assert_eq!(factors.stats.num_btf_blocks, btf.num_blocks);
+        assert!(factors.stats.num_singletons >= 5);
+
+        let x_true: Vec<f64> = (0..n)
+            .map(|i| (0.7 * i as f64 + 1.0).sin() + 0.5 * (0.3 * i as f64).cos())
+            .collect();
+        let mut b = vec![0.0; n];
+        a.spmv(&x_true, &mut b);
+
+        let mut solve_ws = KluSolveWorkspace::new();
+        let mut x = vec![0.0; n];
+        factors.solve_into(&b, &mut x, &mut solve_ws).unwrap();
+        let berr = a.backward_error(&x, &b);
+        assert!(berr < 1e-13, "KLU BTF forward berr={berr:e}");
+
+        // Transpose solve
+        let mut b_t = vec![0.0; n];
+        a.spmv_t(&x_true, &mut b_t);
+        let mut x_t = vec![0.0; n];
+        factors.solve_transpose_into(&b_t, &mut x_t, &mut solve_ws).unwrap();
+        let at = a.transpose();
+        let berr_t = at.backward_error(&x_t, &b_t);
+        assert!(berr_t < 1e-13, "KLU BTF transpose berr={berr_t:e}");
+
+        // Multi-RHS solve (nrhs = 4)
+        let nrhs = 4usize;
+        let mut x_true_multi = vec![0.0; n * nrhs];
+        let mut b_multi = vec![0.0; n * nrhs];
+        for c in 0..nrhs {
+            for i in 0..n {
+                x_true_multi[c * n + i] = ((i + 1) as f64 * (c + 1) as f64 * 0.13).sin();
+            }
+            a.spmv(
+                &x_true_multi[c * n..(c + 1) * n],
+                &mut b_multi[c * n..(c + 1) * n],
+            );
+        }
+        let mut x_multi = vec![0.0; n * nrhs];
+        factors
+            .solve_multi_rhs_into(&b_multi, &mut x_multi, nrhs, &mut solve_ws)
+            .unwrap();
+        for c in 0..nrhs {
+            let err = a.backward_error(
+                &x_multi[c * n..(c + 1) * n],
+                &b_multi[c * n..(c + 1) * n],
+            );
+            assert!(err < 1e-13, "KLU multi-RHS col {c} berr={err:e}");
+        }
+
+        // Refactor with smoothly mutated values -> GP block should reuse pivots!
+        for (i, v) in a.values.iter_mut().enumerate() {
+            *v *= 1.0 + 0.04 * ((i as f64).cos());
+        }
+        let summary = factors
+            .refactor_values(&a.values, &opts, &pool, &mut klu_ws)
+            .unwrap();
+        assert_eq!(summary.gp_blocks_reused, 1);
+        assert_eq!(summary.gp_blocks_repivoted, 0);
+        assert!(summary.dense_blocks_refactored >= 3);
+        assert!(summary.singletons_refactored >= 5);
+
+        a.spmv(&x_true, &mut b);
+        factors.solve_into(&b, &mut x, &mut solve_ws).unwrap();
+        let berr_ref = a.backward_error(&x, &b);
+        assert!(berr_ref < 1e-13, "KLU BTF refactor berr={berr_ref:e}");
+    }
+
+    #[test]
+    fn test_klu_large_block_hook_dispatch_and_fallback() {
+        // Build a 300x300 banded unsymmetric irreducible block (avg_deg ~ 7 >= 6 -> triggers hook!)
+        let dim = 300usize;
+        let mut tri = TripletMatrix::with_capacity(dim, dim, 7 * dim);
+        for i in 0..dim {
+            tri.push(i, i, 12.0 + 0.01 * (i as f64));
+            for &delta in &[1usize, 2, 5, 13, dim - 1, dim - 3] {
+                let j = (i + delta) % dim;
+                tri.push(i, j, if delta % 2 == 0 { 0.4 } else { -0.7 });
+            }
+        }
+        let a = tri.to_csc().unwrap();
+        assert!(should_dispatch_multifrontal(&a));
+
+        let btf = btf_decompose(&a, None).unwrap();
+        let opts = LuOptions::default();
+        let extracted = crate::ordering::btf::extract_btf_blocks(&a, &btf).unwrap();
+
+        let hook_called = AtomicUsize::new(0);
+        let decline_hook = |_m: &CscMatrix, _o: &LuOptions, _p: &DagPool| {
+            hook_called.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        };
+        let hooks = KluFactorHooks {
+            col_order: Some(&default_sparse_block_ordering),
+            large_block: Some(&decline_hook),
+        };
+        let pool = DagPool::new(2);
+        let mut klu_ws = KluWorkspace::with_threads(2);
+        let factors =
+            klu_factor_blocks(extracted, Vec::new(), Vec::new(), &opts, &pool, &hooks, &mut klu_ws)
+                .unwrap();
+
+        assert_eq!(hook_called.load(Ordering::Relaxed), 1);
+        let x_true: Vec<f64> = (0..dim).map(|i| (0.11 * i as f64).sin()).collect();
+        let mut b = vec![0.0; dim];
+        a.spmv(&x_true, &mut b);
+        let mut x = vec![0.0; dim];
+        let mut solve_ws = KluSolveWorkspace::new();
+        factors.solve_into(&b, &mut x, &mut solve_ws).unwrap();
+        let berr = a.backward_error(&x, &b);
+        assert!(berr < 1e-13, "large block GP fallback berr={berr:e}");
+    }
+
+    #[test]
+    fn test_dense_block_strict_singular_rounding_noise() {
+        let strict_opts = LuOptions {
+            small_pivot_tol: 0.0,
+            ..LuOptions::default()
+        };
+        // 2x2 and 8x8 blocks where row 1 = 2.5 * row 0 with non-dyadic values (~1e-16 noise).
+        for &dim in &[2usize, 8, 32] {
+            let mut tri = TripletMatrix::new(dim, dim);
+            for j in 0..dim {
+                let v0 = ((j as f64) * 1.37 + 0.71).sin() + 2.3;
+                tri.push(0, j, v0);
+                tri.push(1, j, 2.5 * v0);
+            }
+            for i in 2..dim {
+                for j in 0..dim {
+                    let v = if i == j {
+                        6.0 + 0.07 * (i as f64)
+                    } else {
+                        ((i * 11 + j * 17) as f64).sin() * 0.25
+                    };
+                    tri.push(i, j, v);
+                }
+            }
+            let a = tri.to_csc().unwrap();
+            assert!(
+                matches!(DenseBlockLu::factor_csc(&a, &strict_opts), Err(LuError::Singular(_))),
+                "dim={dim} duplicate-row dense block must be rejected under small_pivot_tol=0.0"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_smoke_circuits_real_matrices() {
+        use std::path::Path;
+        use std::time::Instant;
+        use crate::ordering::btf::extract_btf_blocks_scaled;
+        use crate::preproc::preprocess_matrix;
+        use crate::types::ScalingMode;
+
+        let names = [
+            "fpga_dcop_01",
+            "west2021",
+            "lhr10",
+            "circuit_3",
+            "TSOPF_RS_b39_c7",
+            "memplus",
+            "bayer04",
+            "circuit_4",
+        ];
+        let pool = DagPool::new(0);
+        let opts = LuOptions::default();
+        let mut klu_ws = KluWorkspace::with_threads(pool.num_threads());
+        let mut solve_ws = KluSolveWorkspace::new();
+
+        for name in names {
+            let path = format!("benches/matrices/{name}.mtx");
+            if !Path::new(&path).exists() {
+                continue;
+            }
+            let a = CscMatrix::from_mtx_file(&path).unwrap();
+            let n = a.n_cols;
+
+            let t0 = Instant::now();
+            let m = preprocess_matrix(&a, ScalingMode::Mc64).unwrap();
+            let btf = btf_decompose(&a, Some(&m)).unwrap();
+            let extracted = extract_btf_blocks_scaled(
+                &a,
+                &btf,
+                &m.row_scale,
+                &m.col_scale,
+                opts.btf_small_block_limit,
+            )
+            .unwrap();
+            let mut plan = klu_plan_blocks(
+                extracted,
+                &opts,
+                &pool,
+                Some(&default_sparse_block_ordering),
+            );
+            plan.bind_source_values(&a.values);
+            klu_ws.preallocate_for_plan(&plan, pool.num_threads());
+            let analyze_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let mut factors = klu_factor_with_plan(
+                &plan,
+                Some(&a.values),
+                m.row_scale,
+                m.col_scale,
+                &opts,
+                &pool,
+                None,
+                &mut klu_ws,
+            )
+            .unwrap();
+            let factor_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            let ref_sum = factors
+                .refactor_values(&a.values, &opts, &pool, &mut klu_ws)
+                .unwrap();
+            let refactor_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            let x_true: Vec<f64> = (0..n)
+                .map(|i| (0.7 * i as f64 + 1.0).sin() + 0.5 * (0.3 * i as f64).cos())
+                .collect();
+            let mut b = vec![0.0; n];
+            a.spmv(&x_true, &mut b);
+            let mut x = vec![0.0; n];
+            let t3 = Instant::now();
+            factors.solve_into(&b, &mut x, &mut solve_ws).unwrap();
+            let solve_ms = t3.elapsed().as_secs_f64() * 1000.0;
+            let berr = a.backward_error(&x, &b);
+
+            eprintln!(
+                "{name:16} n={n:6} blks={:5} sing={:5} maxb={:5} | an={analyze_ms:6.2}ms fac={factor_ms:6.2}ms ref={refactor_ms:6.2}ms ({:.1}x) slv={solve_ms:5.2}ms | nnzL+U={} berr={berr:.2e} reused={}/repiv={}",
+                btf.num_blocks,
+                btf.singletons,
+                btf.max_block_size,
+                factor_ms / refactor_ms.max(1e-6),
+                factors.stats.nnz_l + factors.stats.nnz_u,
+                ref_sum.gp_blocks_reused,
+                ref_sum.gp_blocks_repivoted,
+            );
+            assert!(berr < 1e-10, "{name} berr too large: {berr:e}");
+        }
+    }
+}

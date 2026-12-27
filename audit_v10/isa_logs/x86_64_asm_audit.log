@@ -1,0 +1,3 @@
+ASM_FILE=<repo>\audit_v10\tmp_isa_x86_64\release\build\native-lu\7010b4492a8c434e\out\native_lu.s
+SIMD_FNS=74
+LEAKS=0
