@@ -1702,3 +1702,232 @@ fn gate5_refactor_mutation_adversarial_10_steps() {
         );
     }
 }
+
+/// Gate 6: Regression for delayed-pivot bloat guard (`effective_pivot_tol` must never drop to 0.0
+/// unguarded under `num_child_delayed >= 256` with `scaling=Ruiz/None, btf=Off, ir_max_iters=5`)
+/// and IR convergence guard (`solve` / `solve_transpose` / `solve_multi_rhs` must never silently
+/// return `Ok` when final backward error exceeds `ir_tol.max(1e-4)` or is non-finite).
+#[test]
+fn gate6_delayed_pivot_floor_and_ir_divergence_guard() {
+    struct LocalRng(u64);
+    impl LocalRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn f(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn u(&mut self, k: usize) -> usize {
+            ((self.next() >> 8) % k as u64) as usize
+        }
+        fn s(&mut self) -> f64 {
+            self.f() * 2.0 - 1.0
+        }
+        fn perm(&mut self, n: usize) -> Vec<usize> {
+            let mut p: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let j = self.u(i + 1);
+                p.swap(i, j);
+            }
+            p
+        }
+    }
+
+    // Build a 3D convection-diffusion grid + 800 bordered columns with random row/col permutation
+    // (n = 1080), which triggers >900 delayed pivots under scaling=Ruiz/None + btf=Off.
+    let mut rng = LocalRng(0xBAD1_2026_1227_0001);
+    let (nx, ny, nz) = (7usize, 8usize, 5usize);
+    let mut rows = Vec::new();
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    let id = |x: usize, y: usize, z: usize| x + nx * (y + ny * z);
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = id(x, y, z);
+                let mut d = 0.1;
+                let mut nb = Vec::new();
+                if x > 0 {
+                    nb.push((id(x - 1, y, z), -1.0 - 0.8 * rng.f()));
+                }
+                if x + 1 < nx {
+                    nb.push((id(x + 1, y, z), -1.0 + 0.8 * rng.f()));
+                }
+                if y > 0 {
+                    nb.push((id(x, y - 1, z), -1.0 - 0.8 * rng.f()));
+                }
+                if y + 1 < ny {
+                    nb.push((id(x, y + 1, z), -1.0 + 0.8 * rng.f()));
+                }
+                if z > 0 {
+                    nb.push((id(x, y, z - 1), -1.0));
+                }
+                if z + 1 < nz {
+                    nb.push((id(x, y, z + 1), -1.0));
+                }
+                for (j, v) in nb {
+                    rows.push(i);
+                    cols.push(j);
+                    vals.push(v);
+                    d += v.abs();
+                }
+                rows.push(i);
+                cols.push(i);
+                vals.push(d * (0.6 + 0.8 * rng.f()));
+            }
+        }
+    }
+    let mut n = nx * ny * nz;
+    for _ in 0..800 {
+        rows.push(n);
+        cols.push(n);
+        vals.push(1.0 + rng.f());
+        for _ in 0..3 {
+            rows.push(rng.u(n));
+            cols.push(n);
+            vals.push(rng.s());
+            if rng.u(4) == 0 {
+                rows.push(n);
+                cols.push(rng.u(n));
+                vals.push(0.3 * rng.s());
+            }
+        }
+        n += 1;
+    }
+    let p = rng.perm(n);
+    let q = rng.perm(n);
+    for r in &mut rows {
+        *r = p[*r];
+    }
+    for c in &mut cols {
+        *c = q[*c];
+    }
+    let a = CscMatrix::from_triplets(n, n, &rows, &cols, &vals).unwrap();
+    let (_, b) = make_rhs(&a, 0.7);
+    let (_, bt) = make_rhs_t(&a, 1.3);
+    let mut b_multi = Vec::with_capacity(3 * n);
+    b_multi.extend_from_slice(&b);
+    b_multi.extend(b.iter().map(|v| 2.0 * v));
+    b_multi.extend(b.iter().map(|v| -0.5 * v));
+
+    for scaling in [ScalingMode::Ruiz, ScalingMode::None] {
+        for ir_max_iters in [5usize, 0usize] {
+            let opts = LuOptions {
+                num_threads: 1,
+                scaling,
+                btf: BtfMode::Off,
+                ir_max_iters,
+                ..LuOptions::default()
+            };
+            let mut solver = LuSolver::analyze_and_factor(&a, opts)
+                .unwrap_or_else(|e| panic!("factor failed ({scaling:?}, ir={ir_max_iters}): {e:?}"));
+            assert!(
+                solver.stats().delayed_pivots >= 256,
+                "expected high delayed_pivots (>=256) to exercise bloat guard, got {}",
+                solver.stats().delayed_pivots
+            );
+
+            let x = solver
+                .solve(&b)
+                .unwrap_or_else(|e| panic!("solve failed ({scaling:?}, ir={ir_max_iters}): {e:?}"));
+            let berr = a.backward_error(&x, &b);
+            assert!(
+                berr <= GOLD_TOL,
+                "normal solve ({scaling:?}, ir={ir_max_iters}): berr={berr:.3e} > {GOLD_TOL:.1e}"
+            );
+
+            let xt = solver
+                .solve_transpose(&bt)
+                .unwrap_or_else(|e| panic!("transpose failed ({scaling:?}, ir={ir_max_iters}): {e:?}"));
+            let berr_t = berr_transpose(&a, &xt, &bt);
+            assert!(
+                berr_t <= GOLD_TOL,
+                "transpose solve ({scaling:?}, ir={ir_max_iters}): berr_t={berr_t:.3e} > {GOLD_TOL:.1e}"
+            );
+
+            let xm = solver
+                .solve_multi_rhs(&b_multi, 3)
+                .unwrap_or_else(|e| panic!("multi_rhs failed ({scaling:?}, ir={ir_max_iters}): {e:?}"));
+            for col in 0..3 {
+                let bc = &b_multi[col * n..(col + 1) * n];
+                let xc = &xm[col * n..(col + 1) * n];
+                let bm = a.backward_error(xc, bc);
+                assert!(
+                    bm <= GOLD_TOL,
+                    "multi_rhs col {col} ({scaling:?}, ir={ir_max_iters}): berr={bm:.3e} > {GOLD_TOL:.1e}"
+                );
+            }
+        }
+    }
+
+    // Verify IR divergence guard: an inconsistent RHS on an explicitly perturbed singular matrix
+    // (`small_pivot_tol > 0.0`) cannot achieve `berr <= 1e-4`, so `solve`, `solve_transpose`, and
+    // `solve_multi_rhs` must return `Err(LuError::NumericalBreakdown(_))` when IR is enabled.
+    let mut sing = TripletMatrix::new(8, 8);
+    for i in 0..8 {
+        sing.push(i, i, 2.0);
+        if i + 1 < 8 {
+            sing.push(i, i + 1, 0.5);
+        }
+    }
+    // Overwrite row 1 to equal row 0 (rank 7/8).
+    let mut s_rows = Vec::new();
+    let mut s_cols = Vec::new();
+    let mut s_vals = Vec::new();
+    let base_s = sing.to_csc().unwrap();
+    for j in 0..8 {
+        for k in base_s.col_ptr[j]..base_s.col_ptr[j + 1] {
+            let r = base_s.row_idx[k];
+            if r != 1 {
+                s_rows.push(r);
+                s_cols.push(j);
+                s_vals.push(base_s.values[k]);
+                if r == 0 {
+                    s_rows.push(1);
+                    s_cols.push(j);
+                    s_vals.push(base_s.values[k]);
+                }
+            }
+        }
+    }
+    let a_sing = CscMatrix::from_triplets(8, 8, &s_rows, &s_cols, &s_vals).unwrap();
+    let opts_guard = LuOptions {
+        num_threads: 1,
+        btf: BtfMode::Off,
+        scaling: ScalingMode::None,
+        small_pivot_tol: 0.5,
+        ir_max_iters: 5,
+        use_gmres_ir: true,
+        ..LuOptions::default()
+    };
+    let mut sg = LuSolver::analyze_and_factor(&a_sing, opts_guard.clone()).unwrap();
+    // Inconsistent RHS: row 0 == row 1 in A, but b[0] = 1.0 != b[1] = -1.0
+    let b_inc = [1.0, -1.0, 0.5, -0.5, 1.0, 0.2, -0.3, 0.7];
+    assert!(
+        matches!(sg.solve(&b_inc), Err(LuError::NumericalBreakdown(_))),
+        "solve must return Err(NumericalBreakdown) when IR cannot converge"
+    );
+    let mut b_inc_multi = Vec::with_capacity(16);
+    b_inc_multi.extend_from_slice(&b_inc);
+    b_inc_multi.extend_from_slice(&b_inc);
+    assert!(
+        matches!(
+            sg.solve_multi_rhs(&b_inc_multi, 2),
+            Err(LuError::NumericalBreakdown(_))
+        ),
+        "solve_multi_rhs must return Err(NumericalBreakdown) when IR cannot converge"
+    );
+    // Transpose inconsistent RHS: build A^T so col 0 == col 1 -> (A^T)^T has row 0 == row 1
+    let a_sing_t = CscMatrix::from_triplets(8, 8, &s_cols, &s_rows, &s_vals).unwrap();
+    let mut sg_t = LuSolver::analyze_and_factor(&a_sing_t, opts_guard).unwrap();
+    assert!(
+        matches!(
+            sg_t.solve_transpose(&b_inc),
+            Err(LuError::NumericalBreakdown(_))
+        ),
+        "solve_transpose must return Err(NumericalBreakdown) when IR cannot converge"
+    );
+}

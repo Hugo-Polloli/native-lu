@@ -364,6 +364,10 @@ class NativeSuperLU:
         if not sp.issparse(A_or_data):
             arr = np.asarray(A_or_data)
             if arr.ndim == 1:
+                if np.iscomplexobj(arr):
+                    raise TypeError(
+                        f"native-lu supports real-valued matrices only, got dtype {arr.dtype}"
+                    )
                 if reanalyze:
                     raise ValueError(
                         "reanalyze=True requires a sparse matrix, not a 1-D data vector"

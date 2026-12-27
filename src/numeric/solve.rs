@@ -4215,6 +4215,21 @@ pub fn solve_with_gmres_ir<F: LinearFactor + ?Sized>(
     solve_with_gmres_ir_ws(a, factors, b, x, opts, false, &mut ws)
 }
 
+/// Guard against silently returning a catastrophically inaccurate solution when IR is enabled.
+#[inline]
+fn check_ir_converged(berr: f64, opts: &LuOptions) -> Result<(), LuError> {
+    if opts.ir_max_iters == 0 {
+        return Ok(());
+    }
+    let fail_tol = opts.ir_tol.max(1e-4);
+    if !berr.is_finite() || berr > fail_tol {
+        return Err(LuError::NumericalBreakdown(format!(
+            "iterative refinement failed to converge: backward error {berr:.3e} exceeds {fail_tol:.1e}"
+        )));
+    }
+    Ok(())
+}
+
 /// Parallel-aware IR + GMRES-IR solver with optional cached `||op(A)||_inf` norm.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_with_ir_par_ws<F: LinearFactor + ?Sized>(
@@ -4230,6 +4245,7 @@ pub fn solve_with_ir_par_ws<F: LinearFactor + ?Sized>(
     let gmres_opts = GmresIrOptions::from_lu_options(opts);
     let (steps, berr, _) =
         solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, false, true, pool, cached_a_inf, ws)?;
+    check_ir_converged(berr, opts)?;
     Ok((steps, berr))
 }
 
@@ -4248,6 +4264,7 @@ pub fn solve_transpose_with_ir_par_ws<F: LinearFactor + ?Sized>(
     let gmres_opts = GmresIrOptions::from_lu_options(opts);
     let (steps, berr, _) =
         solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, true, true, pool, cached_a_one, ws)?;
+    check_ir_converged(berr, opts)?;
     Ok((steps, berr))
 }
 
@@ -4376,11 +4393,13 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
         if steps > max_steps {
             max_steps = steps;
         }
+        check_ir_converged(berr, opts)?;
         if berr > worst_berr {
             worst_berr = berr;
         }
     }
 
+    check_ir_converged(worst_berr, opts)?;
     Ok((max_steps, worst_berr))
 }
 

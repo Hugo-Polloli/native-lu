@@ -746,7 +746,8 @@ def _tex_escape(s: str) -> str:
 def write_latex_tables(
     metrics: Dict[str, Any],
     intel_metrics: Optional[Dict[str, Any]],
-    intel_smoke_metrics: Optional[Dict[str, Any]],
+    amd_heldout_metrics: Optional[Dict[str, Any]],
+    intel_heldout_metrics: Optional[Dict[str, Any]],
     mkl_cap_json: Optional[Path],
     out_path: Path,
     sealed_note: str,
@@ -884,7 +885,7 @@ def write_latex_tables(
         lines.append(r"\begin{table}[htbp]")
         lines.append(r"\centering")
         lines.append(
-            r"\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 545~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, where \code{MKL\_VERBOSE} confirms unthrottled Intel AVX-512 FP64 dispatch at 805~GF/s median / 835~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}"
+            r"\caption{Cross-platform head-to-head comparison of default FP64 \code{native-lu 8T} versus Intel MKL PARDISO 8T (\code{iparm[23]=0}) on AMD Ryzen~7 9800X3D (where MKL dispatches AVX2 kernels on this CPU, 525.2 to 544.6~GF/s) and on Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, where \code{MKL\_VERBOSE} confirms unthrottled Intel AVX-512 FP64 dispatch at 644.5 to 669.4~GF/s median / 726.8~GF/s peak 8T DGEMM). Ratios $>1.0\times$ indicate \code{native-lu 8T} is faster.}"
         )
         lines.append(r"\label{tab:intel_xeon_compare}")
         lines.append(r"\scriptsize")
@@ -916,39 +917,63 @@ def write_latex_tables(
             )
 
         lines.append(_row_platform(
-            "AMD Ryzen 7 9800X3D", "All 116 (sealed)",
+            "AMD Ryzen 7 9800X3D", "Core 116 (sealed)",
             f"{amd_n8.get('gold', 0)}/{amd_n8.get('count', 116)}",
             f"{amd_m8.get('pass', 0)}/{amd_m8.get('count', 116)}",
             amd_all,
         ))
         lines.append(_row_platform(
-            "(MKL AVX2 on AMD)", f"Large/Hard (n={metrics['n_large_hard']})",
+            "(MKL AVX2 on AMD)", f"Core Large/Hard (n={metrics['n_large_hard']})",
             f"{amd_n8.get('large_hard_pass', 0)}/{metrics['n_large_hard']}",
             f"{amd_m8.get('large_hard_pass', 0)}/{metrics['n_large_hard']}",
             amd_lh,
         ))
+        if amd_heldout_metrics is not None:
+            aho_all = amd_heldout_metrics["head_to_head_vs_native_8t"].get("mkl_pardiso_8t", {})
+            aho_lh = amd_heldout_metrics["head_to_head_large_hard"].get("mkl_pardiso_8t", {})
+            aho_n8 = amd_heldout_metrics["solvers"].get("native_lu_8t", {})
+            aho_m8 = amd_heldout_metrics["solvers"].get("mkl_pardiso_8t", {})
+            lines.append(_row_platform(
+                "AMD Ryzen 7 9800X3D", "Held-Out 48 (3v3, 60 s)",
+                f"{aho_n8.get('gold', 0)}/{aho_n8.get('count', 48)}",
+                f"{aho_m8.get('pass', 0)}/{aho_m8.get('count', 48)}",
+                aho_all,
+            ))
+            lines.append(_row_platform(
+                "(MKL AVX2 on AMD)", f"Held-Out Large/Hard (n={amd_heldout_metrics['n_large_hard']})",
+                f"{aho_n8.get('large_hard_pass', 0)}/{amd_heldout_metrics['n_large_hard']}",
+                f"{aho_m8.get('large_hard_pass', 0)}/{amd_heldout_metrics['n_large_hard']}",
+                aho_lh,
+            ))
         lines.append(r"\midrule")
         lines.append(_row_platform(
-            "Intel Xeon 8581C", "All 116 (unthrottled)",
+            "Intel Xeon 8581C", "Core 116 (3v3, 60 s)",
             f"{int_n8.get('gold', 0)}/{int_n8.get('count', 116)}",
             f"{int_m8.get('pass', 0)}/{int_m8.get('count', 116)}",
             int_all,
         ))
         lines.append(_row_platform(
-            "(MKL AVX-512)", f"Large/Hard (n={intel_metrics['n_large_hard']})",
+            "(MKL AVX-512)", f"Core Large/Hard (n={intel_metrics['n_large_hard']})",
             f"{int_n8.get('large_hard_pass', 0)}/{intel_metrics['n_large_hard']}",
             f"{int_m8.get('large_hard_pass', 0)}/{intel_metrics['n_large_hard']}",
             int_lh,
         ))
-        if intel_smoke_metrics is not None:
-            ism = intel_smoke_metrics["head_to_head_vs_native_8t"].get("mkl_pardiso_8t", {})
-            isn8 = intel_smoke_metrics["solvers"].get("native_lu_8t", {})
-            ism8 = intel_smoke_metrics["solvers"].get("mkl_pardiso_8t", {})
+        if intel_heldout_metrics is not None:
+            iho_all = intel_heldout_metrics["head_to_head_vs_native_8t"].get("mkl_pardiso_8t", {})
+            iho_lh = intel_heldout_metrics["head_to_head_large_hard"].get("mkl_pardiso_8t", {})
+            iho_n8 = intel_heldout_metrics["solvers"].get("native_lu_8t", {})
+            iho_m8 = intel_heldout_metrics["solvers"].get("mkl_pardiso_8t", {})
             lines.append(_row_platform(
-                "Intel Xeon 8581C", r"\code{smoke\_20} (unthrottled)",
-                f"{isn8.get('gold', 0)}/{isn8.get('count', 20)}",
-                f"{ism8.get('pass', 0)}/{ism8.get('count', 20)}",
-                ism,
+                "Intel Xeon 8581C", "Held-Out 48 (3v3, 60 s)",
+                f"{iho_n8.get('gold', 0)}/{iho_n8.get('count', 48)}",
+                f"{iho_m8.get('pass', 0)}/{iho_m8.get('count', 48)}",
+                iho_all,
+            ))
+            lines.append(_row_platform(
+                "(MKL AVX-512)", f"Held-Out Large/Hard (n={intel_heldout_metrics['n_large_hard']})",
+                f"{iho_n8.get('large_hard_pass', 0)}/{intel_heldout_metrics['n_large_hard']}",
+                f"{iho_m8.get('large_hard_pass', 0)}/{intel_heldout_metrics['n_large_hard']}",
+                iho_lh,
             ))
 
         lines.append(r"\bottomrule")
@@ -1164,10 +1189,16 @@ def main() -> None:
         help="Optional Intel Xeon 8581C 116-matrix CSV.",
     )
     parser.add_argument(
-        "--intel-smoke-csv",
+        "--amd-heldout-csv",
         type=Path,
-        default=BENCH_DIR / "intel_xeon_8581c" / "lu_smoke20_intel.csv",
-        help="Optional Intel Xeon 8581C smoke_20 CSV.",
+        default=BENCH_DIR / "results_heldout_v10.csv",
+        help="Optional AMD 48-matrix unseen held-out CSV.",
+    )
+    parser.add_argument(
+        "--intel-heldout-csv",
+        type=Path,
+        default=BENCH_DIR / "intel_xeon_8581c" / "lu_heldout48_intel.csv",
+        help="Optional Intel Xeon 8581C 48-matrix unseen held-out CSV.",
     )
     parser.add_argument(
         "--intel-dgemm-json",
@@ -1221,9 +1252,13 @@ def main() -> None:
     if args.intel_csv and args.intel_csv.is_file():
         intel_metrics = compute_all_metrics(load_benchmark_df([args.intel_csv]))
 
-    intel_smoke_metrics = None
-    if args.intel_smoke_csv and args.intel_smoke_csv.is_file():
-        intel_smoke_metrics = compute_all_metrics(load_benchmark_df([args.intel_smoke_csv]))
+    amd_heldout_metrics = None
+    if args.amd_heldout_csv and args.amd_heldout_csv.is_file():
+        amd_heldout_metrics = compute_all_metrics(load_benchmark_df([args.amd_heldout_csv]))
+
+    intel_heldout_metrics = None
+    if args.intel_heldout_csv and args.intel_heldout_csv.is_file():
+        intel_heldout_metrics = compute_all_metrics(load_benchmark_df([args.intel_heldout_csv]))
 
     n_mats = metrics["n_matrices"]
     suffix = args.title_suffix or f"{n_mats} SuiteSparse Unsymmetric Matrices"
@@ -1237,7 +1272,13 @@ def main() -> None:
     if args.write_tex_tables:
         tex_path = args.out_dir / "generated_tables.tex"
         write_latex_tables(
-            metrics, intel_metrics, intel_smoke_metrics, args.mkl_cap_json, tex_path, args.sealed_note
+            metrics,
+            intel_metrics,
+            amd_heldout_metrics,
+            intel_heldout_metrics,
+            args.mkl_cap_json,
+            tex_path,
+            args.sealed_note,
         )
         print(f"Wrote LaTeX tables: {tex_path}")
 
@@ -1245,7 +1286,7 @@ def main() -> None:
         write_markdown_report(
             metrics,
             intel_metrics,
-            intel_smoke_metrics,
+            None,
             df,
             args.mkl_cap_json,
             args.intel_dgemm_json,
@@ -1258,8 +1299,10 @@ def main() -> None:
     metrics["roofline_fig1"] = r_info
     if intel_metrics is not None:
         metrics["intel_xeon_8581c_116"] = intel_metrics
-    if intel_smoke_metrics is not None:
-        metrics["intel_xeon_8581c_smoke20"] = intel_smoke_metrics
+    if amd_heldout_metrics is not None:
+        metrics["amd_9800x3d_heldout48"] = amd_heldout_metrics
+    if intel_heldout_metrics is not None:
+        metrics["intel_xeon_8581c_heldout48"] = intel_heldout_metrics
     summary_path = args.out_dir / "summary_metrics.json"
     summary_path.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     print(f"Loaded {len(df)} rows across {n_mats} matrices from {[p.name for p in csv_paths]}")

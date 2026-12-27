@@ -18,10 +18,11 @@
 | Gate 2: Zero-Diagonal & 50-Decade Extreme Scaling | 100% zero-diagonal permutation (`n=200`), shifted-cycle (`n=300`), saddle-point (`n=256`), and `1e-25..1e25` (50-decade) extreme scaling across Auto, MC64+Ruiz+GMRES-IR (MF & BTF), and FP32-IR | **PASS** | 100% GOLD (`berr <= 1e-12`) on forward and transpose solves across all 20 matrix x solver combinations |
 | Gate 3: Pathological Shapes & Bad Inputs | `n=0, 1, 2`, upper/lower triangular + nilpotent, dense arrow/star hub (`n=2000`), 50-component disconnected, explicit stored zeros, unsorted/duplicate CSC (`ValueMap::Permute` & `Accumulate` + refactor), `NaN`/`+Inf`/`-Inf` in `A` and `b` | **PASS** | 100% GOLD on valid shapes; 100% clean error rejection on nilpotent, unsorted strict CSC, and non-finite `A`/`b` across Rust and C-ABI |
 | Gate 4A: Concurrent C-ABI Stress | 16 OS threads x 200 cycles = **3,200** concurrent `native_lu_*` lifecycles (`i32`/`i64`, `Fp64`/`Fp32Ir`, `Auto`/`Off`/`Force` BTF, `b==x` aliasing, transpose, 4-RHS, refactor, interleaved error paths) | **PASS** | 0 panics (`!= -99`), 0 data races, 100% GOLD (`berr <= 1e-12`) |
-| Gate 4B: Memory Leak Stress | 1,000 sequential `analyze/factor/refactor/solve/free` cycles on `n=400` (MF + BTF + FP32-IR), measured via Win32 `K32GetProcessMemoryInfo` | **PASS** | Flat steady-state RSS across 900 post-warmup cycles: `WS +0.39..+0.71 MB`, `PrivateUsage +0.32..+1.03 MB` across all 3 ISAs (0 leaks) |
+| Gate 4B: Memory Leak Stress | 1,000 sequential `analyze/factor/refactor/solve/free` cycles on `n=400` (MF + BTF + FP32-IR), measured via Win32 `K32GetProcessMemoryInfo` | **PASS** | Flat steady-state RSS across 900 post-warmup cycles: `WS -0.48..+0.30 MB`, `PrivateUsage -0.99..+0.74 MB` across all 3 ISAs (0 leaks) |
 | Gate 5: 10-Step Refactor Mutation | 10 sequential `refactor_values()` calls (perturbation, sign flip, zeroed old pivots, `1e6`/`1e-6`/`1e-6..1e6` jumps, off-diag dominance, pattern-preserving rank drop, post-error recovery, transpose) across MF/BTF/FP32-IR | **PASS** | Clean singular rejection on rank drop, zero panics on recovery, 100% GOLD on all 9 nonsingular steps |
+| Gate 6: Delayed-Pivot Floor & IR Divergence Guard | `n=1080` high-delayed-pivot (`>=256`) grid+border matrix (`Ruiz`/`None`, `btf=Off`, `ir=5`/`0`, normal/transpose/multi-RHS) + inconsistent perturbed singular system (`solve`/`solve_transpose`/`solve_multi_rhs`) | **PASS** | 100% GOLD (`<= 1e-12`) across all high-delay combos; clean `Err(NumericalBreakdown)` when IR fails to converge (`berr > ir_tol.max(1e-4)`) |
 | Referee #3: 4-Interface Singular Audit | Rust `LuSolver`, CLI `native-lu-bench`, C-ABI `native_lu.dll`, Python `scipy_dropin.py` on structural + numerical singular matrices under default & `small_pivot_tol=0.0` | **PASS** | **60 / 60 PASS** (0 failures; Rust tested separately in Gate 1) |
-| Cross-ISA Portability & Assembly Audit | `-C target-cpu=x86-64`, `-C target-cpu=x86-64-v3`, `-C target-cpu=native` (release `--lib` + `redteam_adversarial` + `correctness_suite`) + `x86-64` `.s` scan | **PASS** | `118/118` unit + `5/5` correctness (`20/20` `smoke_20` GOLD) + `5/5` redteam on all 3 ISAs; **0 warnings**; **0 VEX/EVEX leaks** outside 74 SIMD functions |
+| Cross-ISA Portability & Assembly Audit | `-C target-cpu=x86-64`, `-C target-cpu=x86-64-v3`, `-C target-cpu=native` (release `--lib` + `redteam_adversarial` + `correctness_suite`) + `x86-64` `.s` scan | **PASS** | `119/119` unit + `5/5` correctness + `6/6` redteam on all 3 ISAs; **0 warnings**; **0 VEX/EVEX leaks** outside 76 SIMD functions |
 | Zero-Dependency Audit | `Cargo.toml`, `Cargo.lock`, and `cargo metadata --format-version 1` | **PASS** | Strictly **0** external crate dependencies (normal, dev, build, target) |
 
 ---
@@ -69,9 +70,9 @@ Measured inside `gate4_concurrent_c_abi_16_threads_and_rss_leak_stress` via Win3
 
 | Build Target | Warmup (Cycle 100) WS / Priv | Midpoint (Cycle 500) WS / Priv | End (Cycle 1,000) WS / Priv | 900-Cycle Delta (WS / Priv) | Verdict |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `-C target-cpu=x86-64` | `14.40 MB` / `9.57 MB` | `14.86 MB` / `10.54 MB` | `14.80 MB` / `9.88 MB` | `+0.39 MB` / `+0.32 MB` | **PASS (flat)** |
-| `-C target-cpu=x86-64-v3` | `11.34 MB` / `6.50 MB` | `11.49 MB` / `6.76 MB` | `12.05 MB` / `7.30 MB` | `+0.71 MB` / `+0.79 MB` | **PASS (flat)** |
-| `-C target-cpu=native` | `14.16 MB` / `9.27 MB` | `14.57 MB` / `10.21 MB` | `14.70 MB` / `10.30 MB` | `+0.54 MB` / `+1.03 MB` | **PASS (flat)** |
+| `-C target-cpu=x86-64` | `37.77 MB` / `34.11 MB` | `37.11 MB` / `32.87 MB` | `37.29 MB` / `33.12 MB` | `-0.48 MB` / `-0.99 MB` | **PASS (flat)** |
+| `-C target-cpu=x86-64-v3` | `37.24 MB` / `32.90 MB` | `37.47 MB` / `33.57 MB` | `37.54 MB` / `33.64 MB` | `+0.30 MB` / `+0.74 MB` | **PASS (flat)** |
+| `-C target-cpu=native` | `31.66 MB` / `27.28 MB` | `31.63 MB` / `27.02 MB` | `31.76 MB` / `27.55 MB` | `+0.11 MB` / `+0.27 MB` | **PASS (flat)** |
 
 Steady-state per-cycle delta is `< 1.2 KB/cycle` (standard Windows heap fragmentation noise) vs several MB/cycle if handles, thread pools, or factor arenas leaked.
 
@@ -85,13 +86,13 @@ All 3 targets were built and tested in isolated `--target-dir` directories (clea
 
 | Target (`RUSTFLAGS`) | Unit Tests (`--lib`) | `correctness_suite` | `redteam_adversarial` | Compiler Warnings | `x86-64` VEX/EVEX Leaks | Log |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `-C target-cpu=x86-64` (SSE2 baseline) | **118 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (20/20 `smoke_20` GOLD) | **5 passed / 0 failed** | **0** | **0** (74 SIMD fns isolated) | `audit_v10/isa_logs/x86_64.log` |
-| `-C target-cpu=x86-64-v3` (AVX2+FMA) | **118 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (20/20 `smoke_20` GOLD) | **5 passed / 0 failed** | **0** | N/A | `audit_v10/isa_logs/x86_64_v3.log` |
-| `-C target-cpu=native` (Zen 5 AVX-512) | **118 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (20/20 `smoke_20` GOLD) | **5 passed / 0 failed** | **0** | N/A | `audit_v10/isa_logs/native.log` |
+| `-C target-cpu=x86-64` (SSE2 baseline) | **119 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (1 ignored) | **6 passed / 0 failed** | **0** | **0** (76 SIMD fns isolated) | `audit_v10/isa_logs/x86_64.log` |
+| `-C target-cpu=x86-64-v3` (AVX2+FMA) | **119 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (1 ignored) | **6 passed / 0 failed** | **0** | N/A | `audit_v10/isa_logs/x86_64_v3.log` |
+| `-C target-cpu=native` (Zen 5 AVX-512) | **119 passed / 0 failed** (3 ignored) | **5 passed / 0 failed** (1 ignored) | **6 passed / 0 failed** | **0** | N/A | `audit_v10/isa_logs/native.log` |
 
-*Note on `x86-64` assembly audit (`audit_v10/isa_logs/x86_64_asm_audit.log`):* Emitted release assembly (`cargo rustc --release --lib -- --emit=asm`) for `-C target-cpu=x86-64` was scanned line-by-line for every VEX/EVEX/AVX instruction (`^\s+v[a-z0-9]+\b`). All such instructions live strictly inside 74 runtime-dispatched `#[target_feature]` SIMD kernel functions, with **0** leaked instructions in non-SIMD code paths (safe on SSE2-only CPUs without AVX/AVX2/AVX-512). All AVX-512 kernels use strictly `avx512f` + `fma` (zero `avx512dq`/`bw`/`vl` attributes).
+*Note on `x86-64` assembly audit (`audit_v10/isa_logs/x86_64_asm_audit.log`):* Emitted release assembly (`cargo rustc --release --lib -- --emit=asm`) for `-C target-cpu=x86-64` was scanned line-by-line for every VEX/EVEX/AVX instruction (`^\s+v[a-z0-9]+\b`). All such instructions live strictly inside 76 runtime-dispatched `#[target_feature]` SIMD kernel functions, with **0** leaked instructions in non-SIMD code paths (safe on SSE2-only CPUs without AVX/AVX2/AVX-512). All AVX-512 kernels use strictly `avx512f` + `fma` (zero `avx512dq`/`bw`/`vl` attributes).
 
-*Note on unit test concurrency:* Under heavy background host load (85-100% CPU), `parallel::dag_pool::tests::test_05`/`test_06` can occasionally miss their idle-worker cooperation timing assertion when cargo runs 16 parallel test threads concurrently; running `--lib -- --test-threads=1` eliminates test-harness oversubscription and passes 118/118 deterministically across all 3 targets.
+*Note on unit test concurrency:* Under heavy background host load (85-100% CPU), `parallel::dag_pool::tests::test_05`/`test_06` can occasionally miss their idle-worker cooperation timing assertion when cargo runs 16 parallel test threads concurrently; running `--lib -- --test-threads=1` eliminates test-harness oversubscription and passes 119/119 deterministically across all 3 targets.
 
 ### 5.2 Cross-ISA `smoke_20` Real SuiteSparse Backward Error Equivalence
 

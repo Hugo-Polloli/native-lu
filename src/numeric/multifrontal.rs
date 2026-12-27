@@ -1901,9 +1901,10 @@ fn factor_multifrontal_core(
 
 /// Dynamic delayed-pivot anti-bloat & memory-pressure pivot threshold:
 /// - Prevents runaway delayed-pivot snowballs (e.g., `pre2` where thousands of delayed pivots
-///   otherwise blow `4k` fronts up to `10k+` and 100x FLOPs) by switching to supernode-local
-///   pivoting (`eff_tol = 0.0`, still rejecting exact/machine-noise pivots `<= small_pivot_tol`)
-///   once `num_child_delayed` crosses the bloat guard and FP64 IR is active.
+///   otherwise blow `4k` fronts up to `10k+` and 100x FLOPs) by relaxing the threshold down to
+///   a safe nonzero floor (`1e-6`, never `0.0` so tiny diagonal entries are never accepted
+///   unguarded over a healthy pivot in the same front) once `num_child_delayed` crosses the
+///   bloat guard and FP64 IR is active.
 /// - Also applies graduated relaxation under front memory pressure (`>= 50%` of budget).
 #[inline]
 fn effective_pivot_tol(
@@ -1915,12 +1916,8 @@ fn effective_pivot_tol(
     max_front_bytes: usize,
 ) -> f64 {
     let mut tol = base_tol;
-    if ir_enabled && base_tol <= 0.15 {
-        if num_child_delayed >= 256 {
-            return 0.0;
-        } else if num_child_delayed >= 64 {
-            tol = tol.min(1e-6);
-        }
+    if ir_enabled && base_tol <= 0.15 && num_child_delayed >= 64 {
+        tol = tol.min(1e-6);
     }
     let front_bytes = ld.saturating_mul(n_f).saturating_mul(size_of::<f64>());
     let half = max_front_bytes / 2;
