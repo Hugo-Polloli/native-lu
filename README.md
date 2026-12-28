@@ -1,26 +1,46 @@
 # Native LU
 
-> Notice: `native-lu` is an independent project and is not affiliated with, endorsed by, or derived from Intel oneMKL PARDISO, SuiteSparse (UMFPACK, KLU, COLAMD, AMD, BTF), SuperLU, MUMPS, NVIDIA cuDSS, or `faer`. Licensed under the PolyForm Noncommercial License 1.0.0 (source-available, noncommercial; not OSI open-source; commercial use requires a separate license).
->
-> Authorship: the solver, tests, scripts and documentation were written by AI coding agents.
+Native LU is a Rust solver for real, unsymmetric sparse systems that can reuse the analysis when only the matrix values change. On AMD and Intel x86-64 CPUs it selects its own AVX-512 or AVX2 kernels at runtime, with a scalar fallback, so you can run it without installing Intel MKL.
 
-> 1.0.0 Sealed Benchmark Summary (116-Matrix Core + 48-Matrix Previously Held-Out File-Disjoint Validation SuiteSparse Corpora, externally verified in Python float64; GOLD `<= 1e-12` and PASS `<= 1e-10` measure **normwise backward stability**, not forward error on severely ill-conditioned matrices such as `shyy161`/`shyy41`, e.g., `shyy161` attains `berr = 1.15e-20` despite a huge condition number and large forward error; timeouts: 60 s for all solvers on the Intel Xeon 116-matrix & 48-matrix validation corpora, on the AMD 48-matrix validation corpus, and for `native-lu` & MKL on the AMD 116-matrix corpus; 30 s for KLU/UMFPACK/`faer`/SuperLU on the AMD 116-matrix corpus):
-> - **AMD Ryzen 7 9800X3D (8C/16T Zen 5, TRUE SEALED, `quiet_verified=true`, pinned physical 8C, `benches/results_116_v10.csv`, `benches/bench_env_v10.json`):**
->   - Default FP64 `native_lu_8t`: **113/116 GOLD** (**99.1% GOLD** on 114 structurally nonsingular matrices; median `berr = 1.80e-16`; rejects 2 genuinely structurally singular matrices `bips07_3078` and `bauru5727`; 1 timeout `cage12` where MKL also timed out).
->   - vs **Intel MKL PARDISO 8T (same-session)** (`mtype = 11`, `iparm[1] = 3`, `iparm[7] = 2` IR cap vs `native-lu`'s 5 IR + GMRES-IR, `iparm[10] = 1`, `iparm[12] = 1`; **MKL dispatches AVX2 kernels on this CPU**: `525.2-544.6 GFLOP/s` 8T DGEMM vs `native-lu` Zen 5 AVX-512 `927.9-1,035.0 GFLOP/s`; 104/116 PASS, 102/116 GOLD; 102 common PASS): **1.29x geomean Total** (median **1.14x**, summed wall time **1.05x** at `18.69s vs 19.59s`; summed Solve time **2.27x** at `0.54s vs 1.23s`, with `pre2` FP64 8T solve `39.9 ms`) / **1.25x Analyze / 1.11x Factor / 1.40x Refactor / 1.93x Solve** (wins `69/102` Total, `62/102` Factor, `76/102` Refactor, `97/102` Solve). Large/Hard subset (`n >= 50k` or `mkl_factor >= 50 ms`, 51 matrices, 43 common): **1.13x Total / 1.01x Analyze / 1.19x Factor / 1.38x Refactor / 1.90x Solve** (`27/43` Total wins, `41/43` Solve wins). TCAD (`n=16`): **1.05x Total / 1.11x Factor / 1.14x Refactor / 1.86x Solve** (`10/16` Total wins). 8T vs 1T Solve scaling: **1.46x** overall (`1.72x` Large/Hard). Note: `native-lu` (`1T`, `8T`, `8T FP32`) and `mkl_pardiso_8t` ran together in the same quiet-box session under an equal 3-repeat refactor protocol (`0` single-refactor exceptions on `native-lu` or `mkl_pardiso_8t` in this session; earlier `v1.0.0_sealed` merged rows for KLU/UMFPACK/`faer`/SuperLU/cuDSS have single-refactor exceptions on `15` `faer`, `14` UMFPACK, `11` KLU [`7` PASS], and `1` cuDSS `cage12`).
->   - vs other baselines (common PASS, merged `v1.0.0_sealed` rows): **4.73x Total / 1.68x Factor / 1.89x Refactor / 2.53x Solve** vs **NVIDIA cuDSS** (RTX 3070 8 GB, 105/116 PASS, `100/102` Total wins; Large/Hard `n=43`: **3.78x Total / 1.30x Factor / 1.44x Refactor / 1.20x Solve**, `41/43` Total wins); **2.91x Total / 9.43x Factor / 13.93x Refactor / 7.03x Solve** vs **UMFPACK 1T** (105/116 PASS); **2.19x Total / 8.21x Factor / 12.38x Refactor / 2.22x Solve** vs **KLU 1T** (81/116 PASS, 70 GOLD; on Circuits Total, `native_lu_8t` vs KLU is `1.10x` geomean with `9/24` wins and `0.82x` median, `1.42x` Solve; `1.00x` geomean with `3/9` wins on validation circuits); **4.67x Total / 17.01x Factor / 20.69x Refactor** vs **`faer 0.24.4` 8T** (97/116 PASS); **4.16x Total / 21.21x Factor** vs **SciPy/SuperLU 1T** (96/116 PASS).
->   - Opt-in FP32 factorization + FP64 GMRES-IR (`--precision fp32`, `native_lu_8t_fp32`, MXCSR FTZ/DAZ enabled during `f32` fill-in, **113/116 GOLD** including `pre2` via clean FP64 fallback, median `berr = 2.36e-16`; actual precision recorded per matrix: `40` `fp32`, `73` `fp64_fallback`): **1.16x faster Refactor** overall (`n=113`), **1.13x faster Refactor** on Large/Hard (`n=50`), and **1.56x faster Refactor** on the true-`fp32` subset (`n=40`) than default FP64, while summed Solve is `0.99s vs 0.61s` (`0.62x`, slower due to FP64 GMRES-IR) and summed Total is `29.44s vs 22.36s` (`0.76x`, due to first-factor fallback overhead).
-> - **Previously Held-Out File-Disjoint 48-Matrix Validation Corpus (file-disjoint by name and hash from the 116-matrix corpus; 8 matrices share a sparsity pattern with a core matrix and 42 share a name family, and excluding those 8 leaves Total at `1.53x` AMD / `1.26x` Intel [`1.05x` summed; `T10` `1.08x` GM / `1.05x` summed]; equal 60 s timeout across all 9 solvers, with `native-lu` + both MKL configs run in the same quiet-box session under equal 3-repeat refactors [`0` MKL exceptions], while merged baseline rows have 1 refactor iteration on `6` KLU, `5` `faer`, and `4` UMFPACK passing rows; AMD 9800X3D, `quiet_verified=true`, `benches/results_heldout_v10.csv`, `benches/bench_env_heldout_v10.json`):**
->   - `native_lu_8t` (FP64) and `native_lu_8t_fp32` (`14` `fp32`, `32` `fp64_fallback`; `6/22` Large/Hard true `fp32`; Refactor `1.11x` overall / `1.40x` true-`fp32`, summed Solve `0.34s vs 0.32s` [`0.94x`], summed Total `14.77s vs 11.16s` [`0.76x`]) both achieve **46/46 (100%) GOLD** on all 46 nonsingular validation matrices (`med berr = 1.40e-16` FP64, `1.62e-16` FP32-IR; 0 timeouts; both cleanly reject the 2 genuinely singular Brazilian power matrices `bips07_1998` [numerically singular] and `bips07_2476` [structurally singular] that KLU, UMFPACK, `faer`, SuperLU, and MKL `iparm[23]=10` also reject).
->   - vs **Intel MKL PARDISO 8T same-session (`iparm[23]=0`, 44/48 PASS, 42 GOLD; `n=42` common)**: **1.56x Total** (`35/42` wins, median `1.52x`, summed `1.26x` at `10.67s vs 13.49s`) / **1.58x Analyze / 1.15x Factor / 1.26x Refactor / 1.94x Solve** (Large/Hard `n=20`: **1.56x Total / 1.71x Factor / 1.73x Refactor / 1.90x Solve**, `17/20` wins; wins all 6 domains including TCAD `1.10x` Total / `1.71x` Solve).
->   - vs **Intel MKL PARDISO 8T two-level parallel same-session (`iparm[23]=10`, 38/48 PASS, 10 `pardiso_error_-15` failures; `n=38` common)**: **1.57x Total** (`34/38` wins, median `1.42x`, summed `1.26x` at `10.61s vs 13.39s`) / **1.61x Analyze / 0.89x Factor / 0.90x Refactor / 2.19x Solve** (Large/Hard `n=20`: **1.50x Total / 1.35x Factor / 1.35x Refactor / 2.62x Solve**, `18/20` wins).
->   - vs other baselines (equal 60 s timeout, merged rows): **2.45x Total / 7.52x Factor / 10.04x Refactor** vs **KLU 1T** (`37/48` PASS; Large/Hard `3.87x` Total); **3.24x Total / 7.58x Factor / 9.77x Refactor / 5.49x Solve** vs **UMFPACK 1T** (`44/48` PASS); **3.50x Total / 8.95x Factor / 9.04x Refactor** vs **`faer 0.24.4` 8T** (`41/48` PASS); **5.19x Total / 21.70x Factor** vs **SciPy/SuperLU 1T** (`39/48` PASS).
-> - **Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, Ubuntu 24.04 LTS, commit `2f5ce6b`, AVX-512 DGEMM dispatch verified via `MKL_VERBOSE=1` at `614.2-619.6 GFLOP/s` median / `636.6 GFLOP/s` peak 8T DGEMM, same-session interleaved across all 5 solvers, equal 60 s timeout / strict 3v3 refactor protocol with `0` exceptions, `benches/intel_xeon_8581c/`):**
->   - **116-matrix core corpus (`lu_116_intel.csv`):** `native_lu_8t` and opt-in `native_lu_8t_fp32` (`40` `fp32` + `73` `fp64_fallback`) both achieve **113/116 GOLD** (**99.1% GOLD** on 114 nonsingular matrices, `med berr = 1.74e-16` FP64, `2.39e-16` FP32-IR; `pre2` FP64 8T solve `73.5 ms` vs MKL `112.8 ms`) vs Intel MKL PARDISO 8T (AVX-512) **104/116 PASS (102/116 GOLD)** (`iparm[23]=0`) and **91/116 PASS** (`iparm[23]=10`, 24 `pardiso_error_-15` failures). Across 102 common PASS vs `mkl_pardiso_8t`, `native_lu_8t` leads every phase in geomean: Cold **1.20x Total** (`G = 1.20x`, `W = 0.96x` at `27.00s vs 25.93s`, `min(G,W) = 0.96x`, median `1.05x`, `53/102` wins; summed Solve **1.39x** at `0.83s vs 1.16s`) / **1.23x Analyze / 1.05x Factor / 1.11x Refactor / 1.24x Solve** (`74/102` wins); Reuse `T10 = A + F + S + 10*(R + S)`: **`G = 1.16x`**, `W = 0.95x` (`136.92s vs 129.66s`), `min(G,W) = 0.95x`, `64/102` wins. Large/Hard (`n=44`): Cold **`G = 1.02x`**, `W = 0.96x`, `1.14x` Factor, `1.11x` Refactor, **1.31x Solve**; `T10`: **`G = 1.10x`**, `W = 0.95x`, `25/44` wins. vs MKL `iparm[23]=10` (`n=91`): Cold **`G = 1.25x`**, **`W = 1.01x`** (`20.97s vs 21.21s`), **`min(G,W) = 1.01x`** (`53/91` wins, `1.61x` Solve); `T10`: **`G = 1.18x`**, **`W = 1.07x`**, **`min(G,W) = 1.07x`** (`56/91` wins). Opt-in `native_lu_8t_fp32` (`113/116` GOLD): **1.29x Refactor** vs MKL `iparm[23]=0` (**1.51x Refactor** over FP64 on the `40` true-`fp32` matrices).
->   - **48-matrix previously held-out file-disjoint validation corpus (`lu_heldout48_intel.csv`):** `native_lu_8t` and `native_lu_8t_fp32` (`14` `fp32` + `32` `fp64_fallback`) both achieve **46/46 (100%) GOLD** (`med berr = 1.59e-16` FP64, `1.47e-16` FP32-IR, 0 timeouts) vs MKL `iparm[23]=0` **45/48 PASS (42 GOLD)** and MKL `iparm[23]=10` **38/48 PASS**. vs `mkl_pardiso_8t` (`n=43` common): Cold **`G = 1.27x`**, **`W = 1.03x`** (`14.97s vs 15.45s`), **`min(G,W) = 1.03x`** (median `1.06x`, `23/43` wins, `1.33x` Analyze, `0.97x` Factor, `0.98x` Refactor, **1.16x Solve**, summed Solve **1.42x**); `T10`: **`G = 1.11x`**, **`W = 1.03x`** (`96.14s vs 99.35s`), **`min(G,W) = 1.03x`** (`24/43` wins). Large/Hard (`n=19`): Cold **`G = 1.11x`**, **`W = 1.03x`**, **`min(G,W) = 1.03x`** (`1.04x` Analyze / **1.32x Factor / 1.31x Refactor / 1.28x Solve**); `T10`: **`G = 1.23x`**, **`W = 1.04x`**, **`min(G,W) = 1.04x`** (`12/19` wins); wins 5 of 6 domains. vs MKL `iparm[23]=10` (`n=38` common): Cold **`G = 1.27x`**, **`W = 1.07x`** (`14.85s vs 15.82s`), **`min(G,W) = 1.07x`** (`21/38` wins, **1.52x Solve**); `T10`: **`G = 1.06x`**, **`W = 1.09x`**, **`min(G,W) = 1.06x`**.
-> - **Verification & Red-Team (`audit_v10/REDTEAM_REPORT.md`):** 148 passing release tests on a fresh clone (122 unit + 20 integration + 6 adversarial red-team gates; 5 ignored: 3 microbenchmarks + 2 SuiteSparse `.mtx` suites requiring downloaded matrices), 60/60 4-interface singular rejection audit (Rust/CLI/C-ABI/Python), 3,200 concurrent 16-thread C-ABI lifecycles (0 panics, 0 leaks), 3-ISA verified (`x86-64` 0 VEX/EVEX assembly leaks, `x86-64-v3`, `native`), 0 compiler warnings, 0 external crate dependencies.
+[Rust](#rust) · [C](#c) · [Python](#try-it-in-python) · [Julia](adapters/julia/NativeLU.jl) · [Matrix Market CLI](#benchmark-cli) · [PolyForm Noncommercial 1.0.0](LICENSE)
 
-Pure-Rust, zero-dependency, AVX-512 and multi-threaded general unsymmetric sparse direct LU solver:
+## Try it in Python
+
+From the repository root, with stable Rust, Python, NumPy and SciPy installed, run `cargo build --release --offline`, then `cd python` and start Python.
+
+```python
+from native_lu import splu
+from scipy.sparse import csc_matrix
+
+A = csc_matrix([[3., 1.], [2., 4.]])
+with splu(A) as lu:
+    print(lu.solve([5., 10.]))  # [1. 2.]
+```
+
+For another right-hand side, call `lu.solve(b)` again inside the block. If the values change but the CSC pattern stays fixed, call `lu.refactor(A.data * 2.0)` before solving the doubled system.
+
+## Eight threads against Intel oneMKL PARDISO
+
+Cold time includes analysis, factorization and one solve in FP64. Each cell gives **geometric mean / summed time ratio** on matrices both solvers passed. Both ratios divide MKL time by Native LU time. Above 1 favors Native LU.
+
+| SuiteSparse set | AMD Ryzen 7 9800X3D | Intel Xeon Platinum 8581C |
+|---|---:|---:|
+| Core, 116 matrices | [1.29x / 1.05x](benches/results_116_v10.csv) · 102 pairs | [1.20x / 0.96x](benches/intel_xeon_8581c/lu_116_intel.csv) · 102 pairs |
+| Validation, 48 matrices | [1.56x / 1.26x](benches/results_heldout_v10.csv) · 42 pairs | [1.27x / 1.03x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 43 pairs |
+
+On Xeon Core, Native LU won 53 of 102 comparisons. MKL finished the full set of pairs sooner, 25.93 s against 27.00 s. The MKL DGEMM check showed AVX2 on Ryzen and AVX-512 on Xeon. Native LU used AVX-512 on both.
+
+On both CPUs Native LU reached GOLD on 113/116 Core matrices and 46/46 nonsingular Validation matrices. It rejected two singular matrices in each set and timed out on Core's `cage12`. GOLD means normwise backward error at most `1e-12`. The timing pairs use PASS at `1e-10`. An ill-conditioned system can still have large forward error.
+
+The table uses MKL `iparm[23]=0`. Against the two-level setting (`iparm[23]=10`), Xeon Core measured 1.25x / 1.01x on 91 pairs and Validation measured 1.27x / 1.07x on 38. The validation files are distinct, though eight share a Core sparsity pattern.
+
+[Benchmark protocol](BENCHMARK_REPORT.md) · [Xeon run at `2f5ce6b`](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
+
+Authorship: the solver, tests, scripts and documentation were written by AI coding agents.
+
+## How It Works
+
+Native LU computes an equilibrated, pivoted sparse LU factorization:
 
 $$P \, (D_r A D_c) \, Q = L \, U$$
 
@@ -30,7 +50,8 @@ where $A \in \mathbb{R}^{n \times n}$ is a general real nonsingular sparse matri
 - Reducible and ultra-sparse graphs (SPICE circuits, chemical process Jacobians, power-grid switching networks) decompose via Dulmage-Mendelsohn Block Triangular Form (BTF) into singletons, small contiguous-arena dense blocks, and Gilbert-Peierls left-looking sparse LU blocks with zero-DFS same-pivot refactorization.
 - Large irreducible and mesh-like graphs (CFD, semiconductor TCAD, FEM, electromagnetics) factor via a parallel bottom-up supernodal rectangular multifrontal engine with inter-nodal delayed pivoting and runtime-dispatched AVX-512 (`24x8` FP64, `48x8` FP32) and AVX2 (`8x6` FP64, `16x6` FP32) BLAS-3 microkernels.
 
-## Architecture Overview
+<details>
+<summary>Architecture diagram and module map</summary>
 
 ```mermaid
 flowchart LR
@@ -60,6 +81,8 @@ flowchart LR
 | `src/ffi/` | Stable C-ABI v1.0 (`c_api.rs`, `include/native_lu.h`) with 16 exported symbols, `catch_unwind` panic boundaries, thread-local error messages, and 32-bit / 64-bit CSC entry points. |
 | `python/native_lu/` | Zero-copy `ctypes` bindings (`_ffi.py`) and solve-compatible `scipy.sparse.linalg` drop-in (`scipy_dropin.py`: `splu`, `spsolve`, `factorized`, `NativeSuperLU`; explicit `L`/`U` unavailable for BTF/FP32). |
 | `adapters/julia/NativeLU.jl` | Idiomatic Julia `LinearAlgebra` / `SparseArrays` wrapper (`native_lu`, `NativeLU.factorize`, `lu!`, `refactor!`, `ldiv!`, `\`, `transpose(F) \ b`; no `LinearAlgebra.lu` type piracy). |
+
+</details>
 
 ## Zero-Dependency Build
 
@@ -178,12 +201,12 @@ cl /O2 /Iinclude example.c target\release\native_lu.dll.lib /Fe:example.exe
 
 ### Python / SciPy Drop-In
 
-`python/native_lu/` wraps `native_lu.dll` / `libnative_lu.so` via standard-library `ctypes` with zero-copy NumPy buffer passing and provides solve-compatible drop-in equivalents for `scipy.sparse.linalg.{splu, spsolve, factorized}` (explicit `.L`/`.U` factor extraction is unavailable for BTF and FP32-IR backends). Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
+From `python/` (after `cargo build --release --offline`), `native_lu` wraps `native_lu.dll` / `libnative_lu.so` via standard-library `ctypes` with zero-copy NumPy buffer passing and provides solve-compatible drop-in equivalents for `scipy.sparse.linalg.{splu, spsolve, factorized}` (explicit `.L`/`.U` factor extraction is unavailable for BTF and FP32-IR backends). Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
 
 ```python
 import numpy as np
 import scipy.sparse as sp
-from python.native_lu import splu, spsolve
+from native_lu import splu, spsolve
 
 A = sp.csc_matrix([[0.0, 2.0, 1.0], [3.0, 0.0, 1.0], [1.0, 4.0, 2.0]])
 b = np.array([3.0, 4.0, 7.0])
@@ -360,6 +383,5 @@ AMD Ryzen 7 9800X3D rows below were compiled from the `2f5ce6b` solver source (s
 
 ## Licensing and Provenance
 
-- Noncommercial use: PolyForm Noncommercial License 1.0.0 (`LICENSE`).
-- Commercial use: Separate commercial licensing is available; contact Hugo Polloli.
-- Provenance and literature citations: Independent from-scratch pure-Rust implementation from published literature. See `THIRD_PARTY_NOTICES.md`.
+- Native LU is source-available under [PolyForm Noncommercial 1.0.0](LICENSE). For commercial evaluation or production licensing, contact Hugo Polloli with the intended use and platform.
+- Provenance and literature citations: independent from-scratch pure-Rust implementation from published literature, not affiliated with, endorsed by, or derived from Intel oneMKL PARDISO, SuiteSparse, SuperLU, MUMPS, NVIDIA cuDSS, or `faer`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
