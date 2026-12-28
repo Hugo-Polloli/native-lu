@@ -2779,8 +2779,8 @@ mod tests {
                         Ordering::Relaxed,
                     );
                     let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
-                    pool.parallel_for(64, |_| {
-                        std::thread::yield_now();
+                    pool.parallel_for(16, |_| {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                         seen.lock().unwrap().insert(std::thread::current().id());
                     });
                     worker_count.store(seen.lock().unwrap().len(), Ordering::Relaxed);
@@ -3046,8 +3046,8 @@ mod tests {
                 order.lock().unwrap().push(idx);
                 if idx == 1 {
                     let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
-                    pool.parallel_for(64, |_| {
-                        std::thread::yield_now();
+                    pool.parallel_for(16, |_| {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                         seen.lock().unwrap().insert(std::thread::current().id());
                     });
                     worker_count.store(seen.lock().unwrap().len(), Ordering::Relaxed);

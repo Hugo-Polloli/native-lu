@@ -5258,6 +5258,7 @@ mod tests {
         let mut lengths: Vec<usize> = (0..=129).collect();
         lengths.extend_from_slice(&[255, 256, 257, 511, 512, 513, 4095, 4096, 4097]);
 
+        #[allow(unused_mut)]
         let mut levels = vec![SimdLevel::Scalar];
         #[cfg(target_arch = "x86_64")]
         {
@@ -5267,6 +5268,10 @@ mod tests {
             if is_x86_feature_detected!("avx512f") {
                 levels.push(SimdLevel::Avx512);
             }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            levels.push(SimdLevel::Neon);
         }
 
         let max_len = *lengths.iter().max().unwrap();
@@ -5310,6 +5315,14 @@ mod tests {
                         #[cfg(target_arch = "x86_64")]
                         SimdLevel::Avx2 => unsafe {
                             add_contiguous_avx2(
+                                dst_got.as_mut_ptr().add(pad),
+                                src_buf.as_ptr().add(off),
+                                len,
+                            );
+                        },
+                        #[cfg(target_arch = "aarch64")]
+                        SimdLevel::Neon => unsafe {
+                            add_contiguous_neon(
                                 dst_got.as_mut_ptr().add(pad),
                                 src_buf.as_ptr().add(off),
                                 len,
