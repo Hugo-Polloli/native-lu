@@ -16,12 +16,14 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-# Allow running directly from a source checkout without installing the wheel.
-_REPO_PYTHON = Path(__file__).resolve().parent.parent / "python"
-if _REPO_PYTHON.is_dir() and str(_REPO_PYTHON) not in sys.path:
-    sys.path.insert(0, str(_REPO_PYTHON))
-
-from native_lu import splu  # noqa: E402
+# Prefer an installed `native_lu` wheel; fall back to source checkout when running in-tree.
+try:
+    from native_lu import splu
+except ImportError:
+    _REPO_PYTHON = Path(__file__).resolve().parent.parent / "python"
+    if _REPO_PYTHON.is_dir() and str(_REPO_PYTHON) not in sys.path:
+        sys.path.insert(0, str(_REPO_PYTHON))
+    from native_lu import splu
 
 
 def normwise_backward_error(A: sp.csc_matrix, x: np.ndarray, b: np.ndarray) -> float:

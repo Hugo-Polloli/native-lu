@@ -136,7 +136,7 @@ def record_hash(data: bytes) -> str:
 
 def build_metadata(version: str, readme_text: str) -> bytes:
     headers = [
-        "Metadata-Version: 2.3",
+        "Metadata-Version: 2.4",
         "Name: native-lu",
         f"Version: {version}",
         "Summary: Pure-Rust, zero-dependency, AVX-512 + multi-threaded general unsymmetric sparse direct LU solver (PAQ = LU)",
@@ -178,15 +178,31 @@ def build_wheel_file(platform_tag: str) -> bytes:
     return "\n".join(lines).encode("utf-8")
 
 
-def check_linux_glibc_symbols(lib_path: Path, max_glibc: Tuple[int, int] = (2, 28)) -> None:
-    """Inspect ELF symbol versions on Linux and report the maximum required GLIBC version."""
+def check_linux_glibc_symbols(
+    lib_path: Path,
+    platform_tag: str = "",
+    max_glibc: Tuple[int, int] = (2, 28),
+) -> None:
+    """Inspect ELF symbol versions on Linux and fail if required GLIBC exceeds ceiling."""
     if not sys.platform.startswith("linux"):
         return
+    m_tag = re.match(r"manylinux_(\d+)_(\d+)", platform_tag)
+    is_manylinux = m_tag is not None
+    if m_tag:
+        max_glibc = (int(m_tag.group(1)), int(m_tag.group(2)))
     objdump = shutil.which("objdump")
     if objdump is None:
+        if is_manylinux:
+            raise RuntimeError(
+                f"Cannot audit GLIBC symbols for {platform_tag}: `objdump` not found on PATH."
+            )
         return
     proc = subprocess.run([objdump, "-T", str(lib_path)], capture_output=True, text=True)
     if proc.returncode != 0:
+        if is_manylinux:
+            raise RuntimeError(
+                f"`objdump -T {lib_path}` failed (rc={proc.returncode}): {proc.stderr.strip()}"
+            )
         return
     versions = set()
     for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", proc.stdout):
@@ -196,12 +212,14 @@ def check_linux_glibc_symbols(lib_path: Path, max_glibc: Tuple[int, int] = (2, 2
     highest = max(versions)
     print(f"[build_wheel] Max required GLIBC symbol in {lib_path.name}: GLIBC_{highest[0]}.{highest[1]}", flush=True)
     if highest > max_glibc:
-        print(
-            f"[build_wheel] WARNING: {lib_path.name} requires GLIBC_{highest[0]}.{highest[1]} > "
-            f"GLIBC_{max_glibc[0]}.{max_glibc[1]}. Build inside a manylinux_2_28 container for strict manylinux_2_28 ABI.",
-            file=sys.stderr,
-            flush=True,
+        msg = (
+            f"{lib_path.name} requires GLIBC_{highest[0]}.{highest[1]} > "
+            f"GLIBC_{max_glibc[0]}.{max_glibc[1]} for {platform_tag or 'manylinux_2_28'}. "
+            "Build inside a manylinux_2_28 container (e.g. quay.io/pypa/manylinux_2_28_x86_64)."
         )
+        if is_manylinux or not platform_tag:
+            raise RuntimeError(msg)
+        print(f"[build_wheel] WARNING: {msg}", file=sys.stderr, flush=True)
 
 
 def build_wheel(
@@ -299,7 +317,7 @@ def main(argv: List[str]) -> int:
     else:
         lib_path = build_cdylib(repo_root, target_cpu=args.target_cpu or None)
 
-    check_linux_glibc_symbols(lib_path)
+    check_linux_glibc_symbols(lib_path, platform_tag=platform_tag)
     build_wheel(repo_root, out_dir, lib_path=lib_path, platform_tag=platform_tag)
     return 0
 

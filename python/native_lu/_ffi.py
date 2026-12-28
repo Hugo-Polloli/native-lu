@@ -221,24 +221,37 @@ def _platform_lib_names() -> List[str]:
     return ["libnative_lu.so", "native_lu.so"]
 
 
+def _is_bare_lib_name(p: Union[str, os.PathLike[str]]) -> bool:
+    """Return True if `p` is a bare library name with no directory separator."""
+    s = os.fspath(p)
+    if not s:
+        return False
+    if os.sep in s or (os.altsep and os.altsep in s):
+        return False
+    return not Path(s).is_absolute()
+
+
 def _default_lib_candidates() -> List[Path]:
     """Return shared-library search candidates in strict precedence order:
     1. Explicit `NATIVE_LU_LIB` environment override
     2. Bundled wheel/package `native_lu/_libs/` (and adjacent package directory)
     3. Developer `target/release/` (and `target/debug/`) fallback
-    4. System library search (`ctypes.util.find_library`)
+    4. System library search (`ctypes.util.find_library` and bare OS library names)
     """
     names = _platform_lib_names()
     candidates: List[Path] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
 
     def _add(p: Path) -> None:
-        try:
-            rp = p.resolve()
-        except OSError:
-            rp = p
-        if rp not in seen:
-            seen.add(rp)
+        if _is_bare_lib_name(p):
+            key = f"bare:{os.fspath(p)}"
+        else:
+            try:
+                key = str(p.resolve())
+            except OSError:
+                key = str(p)
+        if key not in seen:
+            seen.add(key)
             candidates.append(p)
 
     # 1. Explicit NATIVE_LU_LIB override
@@ -264,6 +277,8 @@ def _default_lib_candidates() -> List[Path]:
     sys_found = ctypes.util.find_library("native_lu")
     if sys_found:
         _add(Path(sys_found))
+    for name in names:
+        _add(Path(name))
 
     return candidates
 
@@ -372,6 +387,20 @@ def load_library(
     """Load and cache the `native_lu` shared library (thread-safe)."""
     with _LIB_LOCK:
         if lib_path is not None:
+            if _is_bare_lib_name(lib_path):
+                key = os.fspath(lib_path)
+                cached = _LIB_CACHE.get(key)
+                if cached is not None:
+                    return cached
+                try:
+                    lib = _configure_signatures(ctypes.CDLL(key))
+                except OSError as exc:
+                    raise FileNotFoundError(
+                        f"native-lu shared library not found via system search: {key}"
+                    ) from exc
+                _LIB_CACHE[key] = lib
+                return lib
+
             resolved = Path(lib_path).resolve()
             key = str(resolved)
             cached = _LIB_CACHE.get(key)
@@ -392,6 +421,17 @@ def load_library(
         tried: List[str] = []
         for candidate in _default_lib_candidates():
             tried.append(str(candidate))
+            if _is_bare_lib_name(candidate):
+                key = os.fspath(candidate)
+                lib = _LIB_CACHE.get(key)
+                if lib is None:
+                    try:
+                        lib = _configure_signatures(ctypes.CDLL(key))
+                    except OSError:
+                        continue
+                    _LIB_CACHE[key] = lib
+                _LIB_CACHE["__default__"] = lib
+                return lib
             if candidate.is_file():
                 resolved = candidate.resolve()
                 key = str(resolved)
@@ -424,7 +464,8 @@ def loaded_library_path(
 ) -> Path:
     """Return the resolved filesystem path of the loaded `native_lu` shared library."""
     lib = load_library(lib_path)
-    return Path(lib._name).resolve()
+    raw = Path(lib._name)
+    return raw if _is_bare_lib_name(raw) else raw.resolve()
 
 
 def version(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:

@@ -158,13 +158,13 @@ Two matrices (`bips07_1998` [numerically singular], `bips07_2476` [structurally 
 
 ## `1.1.0` Server Certification Update (AMD EPYC Turin & Intel Xeon 8581C, 8 Threads)
 
-With the `1.1.0` MC64 reverse-orientation probe (`src/preproc/mc64.rs`) and ND `d^2 <= n` dense separator guard (`src/ordering/nd_aat.rs`), interleaved same-session 8-thread certifications (60 s timeout, strict 3v3 refactors) achieve `min(G, W) > 1.00x` across both Core 116 and Validation 48 on both server CPUs against Intel oneMKL PARDISO 2026.3 (`iparm[23]=0`):
+With the `1.1.0` MC64 reverse-orientation probe (`src/preproc/mc64.rs`) and ND `d^2 <= n` dense separator guard (`src/ordering/nd_aat.rs`), interleaved same-session 8-thread certifications (60 s timeout, 3v3 refactors; 0 exceptions for `native-lu` and default `mkl_pardiso_8t` `iparm[23]=0`, while `mkl_pardiso_8t_ip24_10` ran 1 refactor iteration on held-out `torso3` at row 236 on both Xeon and EPYC) achieve `min(G, W) > 1.00x` across both Core 116 and Validation 48 on both server CPUs against Intel oneMKL PARDISO 2026.3 (`iparm[23]=0`):
 
 | Platform (8T, Ubuntu 24.04) | Corpus | `native_lu_8t` GOLD | Common PASS | Cold `G` / `W` / `min(G,W)` (Wins) | `T10` `G` / `W` / `min(G,W)` (Wins) | Report |
 |---|---|---:|---:|---|---|---|
 | AMD EPYC 9B45 Turin (`c4d-standard-16`) | Core 116 | 113/116 | 103 | **1.52x / 1.21x / 1.21x** (90/103) | **1.63x / 1.39x / 1.39x** (93/103) | [EPYC_SUMMARY.md](benches/amd_epyc_turin/EPYC_SUMMARY.md) |
 | AMD EPYC 9B45 Turin (`c4d-standard-16`) | Validation 48 | 46/48 | 42 | **1.57x / 1.28x / 1.28x** (36/42) | **1.52x / 1.41x / 1.41x** (37/42) | [EPYC_SUMMARY.md](benches/amd_epyc_turin/EPYC_SUMMARY.md) |
-| Intel Xeon Platinum 8581C (`c4-standard-16`, MKL AVX-512) | Core 116 | 113/116 | 102 | **1.27x / 1.01x / 1.01x** (60/102) | **1.23x / 1.04x / 1.04x** (67/102) | [INTEL_SUMMARY.md](benches/intel_xeon_8581c/INTEL_SUMMARY.md) |
+| Intel Xeon Platinum 8581C (`c4-standard-16`, MKL AVX-512) | Core 116 | 113/116 | 102 | **1.27x / 1.01x / 1.01x** (60/102) | **1.23x / 1.03x / 1.03x** (67/102) | [INTEL_SUMMARY.md](benches/intel_xeon_8581c/INTEL_SUMMARY.md) |
 | Intel Xeon Platinum 8581C (`c4-standard-16`, MKL AVX-512) | Validation 48 | 46/48 | 43 | **1.32x / 1.04x / 1.04x** (23/43) | **1.19x / 1.06x / 1.06x** (26/43) | [INTEL_SUMMARY.md](benches/intel_xeon_8581c/INTEL_SUMMARY.md) |
 
 End-to-end 10-step changing-values Python refactor results are recorded in [benches/results_python_refactor.csv](benches/results_python_refactor.csv) (AMD Ryzen 7 9800X3D) and [benches/amd_epyc_turin/results_python_refactor_epyc.csv](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (AMD EPYC 9B45 Turin).

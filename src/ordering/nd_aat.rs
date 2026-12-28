@@ -955,14 +955,15 @@ fn nd_step(
             }
         }
 
+        if dense_count >= (g.n * 3) / 4 || g.n - dense_count <= 1 {
+            order_leaf(g, orig_ids, out);
+            return StepResult::Done;
+        }
+
         // Avoid reserving an oversized hub separator. If the dense
         // trailing block alone could require more than n entries,
         // let the normal ND partitioner place these vertices instead.
         if dense_count > 0 && dense_count.saturating_mul(dense_count) <= g.n {
-            if dense_count >= (g.n * 3) / 4 || g.n - dense_count <= 1 {
-                order_leaf(g, orig_ids, out);
-                return StepResult::Done;
-            }
             let mut rem_verts = Vec::with_capacity(g.n - dense_count);
             let mut dense_verts = Vec::with_capacity(dense_count);
             for u in 0..g.n {
@@ -4189,6 +4190,54 @@ mod tests {
         assert!(
             hubs_in_tail < hubs,
             "d^2 <= n guard should prevent all {hubs} hubs from being forced into the top separator"
+        );
+    }
+
+    #[test]
+    fn test_dense_graph_n2000_leaf_fallback() {
+        // Dense n = 2000 graph (regular degree 400 > dense_thresh <= 357) where
+        // dense_count == n >= (3/4)*n and dense_count^2 > n. The dense-fallback
+        // check must trigger BEFORE the d^2 <= n guard so ND hands off directly
+        // to order_leaf instead of recursing through multilevel partitioning.
+        let n = 2000usize;
+        let half_bw = 200usize;
+        let mut col_ptr = Vec::with_capacity(n + 1);
+        let mut row_idx = Vec::with_capacity(n * (2 * half_bw + 1));
+        col_ptr.push(0);
+        for u in 0..n {
+            let mut nbrs = Vec::with_capacity(2 * half_bw + 1);
+            nbrs.push(u);
+            for d in 1..=half_bw {
+                nbrs.push((u + d) % n);
+                nbrs.push((u + n - d) % n);
+            }
+            nbrs.sort_unstable();
+            row_idx.extend_from_slice(&nbrs);
+            col_ptr.push(row_idx.len());
+        }
+
+        let g = Graph::from_csc(n, &col_ptr, &row_idx);
+        let (thr, max_deg) = compute_dense_threshold(&g);
+        let dense_count = (0..n).filter(|&u| g.degree(u) > thr).count();
+        assert!(max_deg > thr, "expected max_deg ({max_deg}) > thr ({thr})");
+        assert!(
+            dense_count >= (n * 3) / 4,
+            "expected dense_count ({dense_count}) >= 3/4 n"
+        );
+        assert!(
+            dense_count.saturating_mul(dense_count) > n,
+            "expected dense_count^2 > n"
+        );
+
+        let t0 = std::time::Instant::now();
+        let perm = compute_nested_dissection_par(n, &col_ptr, &row_idx, 1);
+        let elapsed = t0.elapsed();
+        assert_bijection(&perm, n);
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed.as_millis() < 500,
+            "dense n=2000 ND fallback took {:?} (>= 500 ms)",
+            elapsed
         );
     }
 }

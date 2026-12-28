@@ -10,8 +10,8 @@ All notable changes to `native-lu` are documented in this file.
   - Fixed shared library discovery precedence in `python/native_lu/_ffi.py`: `NATIVE_LU_LIB` override first, bundled `native_lu/_libs/` second, developer `target/release/` fallback third, system library lookup fourth. Added `loaded_library_path()` and package `__version__ = "1.1.0"`.
   - Added stdlib-only wheel builder producing `py3-none-win_amd64` and `py3-none-manylinux_2_28_x86_64` wheels bundling the portable baseline `-C target-cpu=x86-64` Rust `cdylib` (preserving runtime AVX2/AVX-512 dispatch, zero Rust dependencies, declaring `numpy` and `scipy`).
   - Added GitHub Actions workflow `.github/workflows/wheels.yml` building, auditing (`<= GLIBC_2.28`), and clean-venv verifying Windows and Linux wheels outside the checkout (10 checks: versions, bundled binary path, solve, refactor, multi-RHS, transpose, complex RHS, singular rejection, pattern reanalysis, and failure recovery).
-- **Runnable refactor examples (`examples/refactor.rs`, `examples/refactor.py`, `.github/workflows/ci.yml`)**:
-  - Added Rust and Python changing-values refactorization examples asserting normwise backward error `<= 1e-12` before and after `refactor_values()` / `lu.refactor(...)`, wired into CI.
+- **Runnable refactor examples (`examples/refactor.rs`, `examples/refactor.py`, `.github/workflows/ci.yml`, `.github/workflows/wheels.yml`)**:
+  - Added Rust and Python changing-values refactorization examples asserting normwise backward error `<= 1e-12` before and after `refactor_values()` / `lu.refactor(...)` (`examples/refactor.rs` runs in `ci.yml`; `examples/refactor.py` runs in `wheels.yml`).
 - **End-to-end Python changing-values refactor benchmark (`benches/bench_python_refactor.py`, `benches/results_python_refactor.csv`, `benches/amd_epyc_turin/results_python_refactor_epyc.csv`)**:
   - Measures 10 changing-value solves (including Python update/conversion, factorization/refactorization, and solve) on a 4-size deterministic nonsymmetric Jacobian family and all 22 chemical-process matrices (`OPENBLAS=MKL=OMP=1`).
   - On AMD Ryzen 7 9800X3D (Windows): `native_lu_refactor_8t` leads `scipy_splu_rebuild` by **6.92x G / 9.52x W** (`0.34s vs 3.23s`, `4/4` wins) on generated Jacobians and **5.83x G / 12.77x W** (`11.07s vs 141.28s`, `20/20` wins; SciPy timed out on 2/22) on `chem_22`, and beats `native_lu_rebuild_8t` by **4.20x G / 4.28x W** (generated) and **3.76x G / 2.78x W** (`chem_22`).
@@ -21,15 +21,15 @@ All notable changes to `native-lu` are documented in this file.
 
 - **MC64 budgeted reverse-orientation (`A^T`) probe (`src/preproc/mc64.rs`)**: When warmed Dijkstra spends more than 2 full matrix scans with more than 50% of augmentations remaining, probes `A^T` under a 4-scan budget and swaps duals/permutations back when full rank (`mosfet2` Dijkstra scans drop `62.7M -> 1.9M`).
 - **Adaptive ND dense-separator guard (`src/ordering/nd_aat.rs`)**: Applies bulk dense-row stripping only when `dense_count^2 <= g.n`, avoiding oversized trailing hub separators (`pre2` L+U nonzeros `-19.4%`, FLOPs `-38.5%`).
-- Added unit tests for reverse-orientation MC64 dual feasibility/complementary slackness/bijectivity and the `d^2 <= n` dense separator guard (`150/150` release tests pass, `0` warnings).
+- Added unit tests for reverse-orientation MC64 dual feasibility/complementary slackness/bijectivity, the `d^2 <= n` dense separator guard, and dense `n = 2000` ND leaf fallback (`151/151` release tests pass, `0` warnings).
 
-### 8-Thread Server Certifications (`native-lu 1.1.0` vs Intel oneMKL PARDISO 2026.3, 60 s timeout, strict 3v3 refactors)
+### 8-Thread Server Certifications (`native-lu 1.1.0` vs Intel oneMKL PARDISO 2026.3, 60 s timeout, 3v3 refactors; 0 exceptions for default `iparm[23]=0`, 1 refactor iteration for `mkl_pardiso_8t_ip24_10` on held-out `torso3`)
 
 - **AMD EPYC 9B45 (Turin Zen 5, `c4d-standard-16`, 8C/16T, Ubuntu 24.04; `benches/amd_epyc_turin/EPYC_SUMMARY.md`)**:
   - Core 116 (`113/116` GOLD, `n=103` pairs): Cold **1.52x G / 1.21x W** (`18.01s vs 21.77s`, `90/103` wins); `T10` **1.63x G / 1.39x W** (`93/103` wins).
   - Validation 48 (`46/46` GOLD, `n=42` pairs): Cold **1.57x G / 1.28x W** (`10.89s vs 13.97s`, `36/42` wins); `T10` **1.52x G / 1.41x W** (`37/42` wins).
 - **Intel Xeon Platinum 8581C (Emerald Rapids, `c4-standard-16`, 8C/16T, Ubuntu 24.04, MKL AVX-512 verified; `benches/intel_xeon_8581c/INTEL_SUMMARY.md`)**:
-  - Core 116 (`113/116` GOLD, `n=102` pairs): Cold **1.27x G / 1.01x W** (`25.79s vs 25.93s`, `60/102` wins — flipped summed wall time above `1.00x`); `T10` **1.23x G / 1.04x W** (`124.59s vs 128.91s`, `67/102` wins).
+  - Core 116 (`113/116` GOLD, `n=102` pairs): Cold **1.27x G / 1.01x W** (`25.79s vs 25.93s`, `60/102` wins — at parity / slightly ahead in summed wall time); `T10` **1.23x G / 1.03x W** (`124.59s vs 128.91s`, `67/102` wins).
   - Validation 48 (`46/46` GOLD, `n=43` pairs): Cold **1.32x G / 1.04x W** (`14.48s vs 15.00s`, `23/43` wins); `T10` **1.19x G / 1.06x W** (`92.08s vs 97.98s`, `26/43` wins).
 
 ## [1.0.0] - 2026-12-26
