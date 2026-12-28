@@ -21,27 +21,33 @@ use crate::types::LuError;
 /// Default hard upper limit on any single frontal matrix (`ld * n_f * 8` bytes): 4 GiB.
 pub const DEFAULT_MAX_FRONT_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
-/// Minimum rectangular contribution-block element count (512 KiB) eligible for shared
-/// `CbBufferPool` recycling.
-pub(crate) const CB_POOL_MIN_ELEMS: usize = 65_536;
+/// Maximum small CB buffer size (128 KiB) recycled in per-thread `FrontWorkspace::cb_freelist`.
+pub(crate) const TLS_CB_FREELIST_MAX_BYTES: usize = 128 * 1024;
+
+/// Minimum rectangular contribution-block element count (128 KiB = 16,384 `f64`s) eligible for
+/// shared `CbBufferPool` recycling, derived directly from `TLS_CB_FREELIST_MAX_BYTES` to close
+/// the 128 KiB-512 KiB recycling gap.
+pub(crate) const CB_POOL_MIN_ELEMS: usize = TLS_CB_FREELIST_MAX_BYTES / size_of::<f64>();
 
 /// Maximum rectangular contribution-block element count (512 MiB) cached in `CbBufferPool`.
 pub(crate) const CB_POOL_MAX_ELEMS: usize = 64 * 1024 * 1024;
 
-/// Maximum small CB buffer size (128 KiB) recycled in per-thread `FrontWorkspace::cb_freelist`.
-pub(crate) const TLS_CB_FREELIST_MAX_BYTES: usize = 128 * 1024;
+/// Maximum aggregate bytes retained in active per-factorization pools.
+pub(crate) const ACTIVE_CB_POOL_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const ACTIVE_LARGE_FRONT_POOL_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum cached small CB buffers per thread.
 pub(crate) const TLS_CB_FREELIST_CAP: usize = 8;
 
-/// Number of consecutive small fronts before shrinking an oversized per-thread front buffer.
+/// Number of consecutive small fronts before releasing an oversized per-thread front buffer
+/// into `LargeFrontPool`.
 pub(crate) const SHRINK_COOLDOWN_FRONTS: usize = 12;
 
 /// Maximum total bytes retained across `factor()` calls in global CB / large-front caches.
 /// Keeps RSS strictly bounded while eliminating Windows `VirtualFree` TLB shootdowns and
 /// demand-zero page faults across repeated `refactor_values()` calls.
-pub(crate) const GLOBAL_CB_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const GLOBAL_CB_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const CALLER_ROOT_RETAIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 // ============================================================================
@@ -115,6 +121,18 @@ impl AlignedFrontBuffer {
     /// Ensure capacity for at least `needed` initialized `f64` elements, enforcing
     /// `max_front_bytes` and returning `LuError::AllocationFailed` on budget breach or OOM.
     pub fn try_ensure_len(&mut self, needed: usize, max_front_bytes: usize) -> Result<(), LuError> {
+        self.try_ensure_len_with_status(needed, max_front_bytes)
+            .map(|_| ())
+    }
+
+    /// Internal variant returning `Ok(true)` iff a fresh `alloc_zeroed` slab was allocated
+    /// (guaranteeing all `0..needed` elements are already zero without UB), and `Ok(false)` when
+    /// reusing existing capacity (including pooled buffers or growth within capacity).
+    pub(crate) fn try_ensure_len_with_status(
+        &mut self,
+        needed: usize,
+        max_front_bytes: usize,
+    ) -> Result<bool, LuError> {
         let req_bytes = needed.checked_mul(size_of::<f64>()).ok_or_else(|| {
             LuError::AllocationFailed(format!(
                 "frontal buffer byte count overflow for {needed} f64 elements"
@@ -128,6 +146,7 @@ impl AlignedFrontBuffer {
             )));
         }
 
+        let mut freshly_allocated = false;
         if needed > self.cap {
             let max_elems = max_front_bytes / size_of::<f64>();
             let grown = self
@@ -167,9 +186,10 @@ impl AlignedFrontBuffer {
             }
             self.ptr = new_ptr;
             self.cap = new_cap;
+            freshly_allocated = true;
         }
         self.len = needed;
-        Ok(())
+        Ok(freshly_allocated)
     }
 
     /// Release the backing slab if its capacity exceeds `max_elems`.
@@ -343,32 +363,145 @@ impl SyncConstPtr {
 static GLOBAL_CB_POOL: Mutex<Vec<Vec<f64>>> = Mutex::new(Vec::new());
 static GLOBAL_LARGE_FRONT_POOL: Mutex<Vec<AlignedFrontBuffer>> = Mutex::new(Vec::new());
 
-/// Thread-safe recycling pool for dense rectangular contribution blocks (`>= 512 KiB`).
-pub(crate) struct CbBufferPool {
-    buffers: Mutex<Vec<Vec<f64>>>,
+/// Insert `item` (with capacity `item_bytes`) into `buffers` subject to `max_cached` slots and
+/// `max_bytes` aggregate capacity. If the pool is full, evicts the smallest strictly-smaller
+/// cached buffers only when doing so makes room for `item`.
+fn insert_with_eviction<T>(
+    buffers: &mut Vec<T>,
+    total_bytes: &mut usize,
+    item: T,
+    item_bytes: usize,
     max_cached: usize,
+    max_bytes: usize,
+    bytes_of: impl Fn(&T) -> usize,
+) -> bool {
+    if max_cached == 0 || item_bytes == 0 || item_bytes > max_bytes {
+        return false;
+    }
+    if buffers.len() < max_cached && total_bytes.saturating_add(item_bytes) <= max_bytes {
+        *total_bytes += item_bytes;
+        buffers.push(item);
+        return true;
+    }
+
+    // Collect strictly smaller buffers sorted ascending by capacity bytes.
+    let mut smaller: Vec<(usize, usize)> = buffers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let b_bytes = bytes_of(b);
+            (b_bytes < item_bytes).then_some((i, b_bytes))
+        })
+        .collect();
+    if smaller.is_empty() {
+        return false;
+    }
+    smaller.sort_unstable_by_key(|&(_, b_bytes)| b_bytes);
+
+    let mut sim_len = buffers.len();
+    let mut sim_bytes = *total_bytes;
+    let mut evict_count = 0usize;
+    for &(_, b_bytes) in &smaller {
+        if sim_len < max_cached && sim_bytes.saturating_add(item_bytes) <= max_bytes {
+            break;
+        }
+        sim_len -= 1;
+        sim_bytes = sim_bytes.saturating_sub(b_bytes);
+        evict_count += 1;
+    }
+    if sim_len >= max_cached || sim_bytes.saturating_add(item_bytes) > max_bytes {
+        return false;
+    }
+
+    // Remove evicted indices in descending order so `swap_remove` never invalidates earlier ones.
+    let mut evict_indices: Vec<usize> = smaller[..evict_count].iter().map(|&(i, _)| i).collect();
+    evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in evict_indices {
+        let removed = buffers.swap_remove(idx);
+        *total_bytes = total_bytes.saturating_sub(bytes_of(&removed));
+    }
+    *total_bytes += item_bytes;
+    buffers.push(item);
+    true
+}
+
+struct CbPoolState {
+    buffers: Vec<Vec<f64>>,
+    total_bytes: usize,
+}
+
+/// Thread-safe recycling pool for dense rectangular contribution blocks (`>= 128 KiB`).
+pub(crate) struct CbBufferPool {
+    state: Mutex<CbPoolState>,
+    max_cached: usize,
+    max_bytes: usize,
 }
 
 impl CbBufferPool {
     pub(crate) fn new(max_cached: usize) -> Self {
+        Self::with_limits(max_cached, ACTIVE_CB_POOL_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_cached: usize, max_bytes: usize) -> Self {
         let mut seeded = {
             let mut global = GLOBAL_CB_POOL.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *global)
         };
-        if seeded.capacity() < max_cached {
-            seeded.reserve(max_cached - seeded.len());
+        let mut buffers = Vec::with_capacity(max_cached);
+        let mut total_bytes = 0usize;
+        // Prefer retaining the largest buffers if global cache exceeded active limits.
+        seeded.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+        for mut buf in seeded {
+            let bytes = buf.capacity().saturating_mul(size_of::<f64>());
+            buf.clear();
+            let _ = insert_with_eviction(
+                &mut buffers,
+                &mut total_bytes,
+                buf,
+                bytes,
+                max_cached,
+                max_bytes,
+                |v| v.capacity().saturating_mul(size_of::<f64>()),
+            );
         }
         Self {
-            buffers: Mutex::new(seeded),
+            state: Mutex::new(CbPoolState {
+                buffers,
+                total_bytes,
+            }),
             max_cached,
+            max_bytes,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_empty_with_limits(max_cached: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(CbPoolState {
+                buffers: Vec::with_capacity(max_cached),
+                total_bytes: 0,
+            }),
+            max_cached,
+            max_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_stats(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.buffers.len(), state.total_bytes)
+    }
+
     pub(crate) fn return_to_global(self) {
-        let local = self.buffers.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut local = self
+            .state
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers;
         if local.is_empty() {
             return;
         }
+        local.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
         let mut global = GLOBAL_CB_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_bytes: usize = global
             .iter()
@@ -376,24 +509,28 @@ impl CbBufferPool {
             .sum();
         for mut buf in local {
             let bytes = buf.capacity().saturating_mul(size_of::<f64>());
-            if global.len() < self.max_cached
-                && bytes <= GLOBAL_CB_CACHE_MAX_BYTES
-                && total_bytes.saturating_add(bytes) <= GLOBAL_CB_CACHE_MAX_BYTES
-            {
+            if bytes <= GLOBAL_CB_CACHE_MAX_BYTES {
                 buf.clear();
-                total_bytes += bytes;
-                global.push(buf);
+                let _ = insert_with_eviction(
+                    &mut global,
+                    &mut total_bytes,
+                    buf,
+                    bytes,
+                    self.max_cached,
+                    GLOBAL_CB_CACHE_MAX_BYTES,
+                    |v| v.capacity().saturating_mul(size_of::<f64>()),
+                );
             }
         }
     }
 
     pub(crate) fn try_acquire_with_capacity(&self, req_len: usize) -> Result<Vec<f64>, LuError> {
         if req_len >= CB_POOL_MIN_ELEMS {
-            let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut best_idx = None;
             let mut best_cap = usize::MAX;
             let max_ok = req_len.saturating_mul(5) / 2;
-            for (i, v) in pool.iter().enumerate() {
+            for (i, v) in state.buffers.iter().enumerate() {
                 let cap = v.capacity();
                 if cap >= req_len && cap <= max_ok && cap < best_cap {
                     best_cap = cap;
@@ -401,7 +538,9 @@ impl CbBufferPool {
                 }
             }
             if let Some(i) = best_idx {
-                let mut v = pool.swap_remove(i);
+                let mut v = state.buffers.swap_remove(i);
+                let bytes = v.capacity().saturating_mul(size_of::<f64>());
+                state.total_bytes = state.total_bytes.saturating_sub(bytes);
                 v.clear();
                 return Ok(v);
             }
@@ -419,81 +558,155 @@ impl CbBufferPool {
 
     pub(crate) fn release(&self, mut buf: Vec<f64>) {
         let cap = buf.capacity();
-        if cap >= CB_POOL_MIN_ELEMS && cap <= CB_POOL_MAX_ELEMS {
-            let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < self.max_cached {
-                buf.clear();
-                pool.push(buf);
-            }
+        let bytes = cap.saturating_mul(size_of::<f64>());
+        if cap >= CB_POOL_MIN_ELEMS && cap <= CB_POOL_MAX_ELEMS && bytes <= self.max_bytes {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            buf.clear();
+            let state = &mut *state;
+            let _ = insert_with_eviction(
+                &mut state.buffers,
+                &mut state.total_bytes,
+                buf,
+                bytes,
+                self.max_cached,
+                self.max_bytes,
+                |v| v.capacity().saturating_mul(size_of::<f64>()),
+            );
         }
     }
 }
 
-/// Thread-safe recycling pool of `AlignedFrontBuffer`s for single-child `DirectDense` handoff.
+struct LargeFrontPoolState {
+    buffers: Vec<AlignedFrontBuffer>,
+    total_bytes: usize,
+}
+
+/// Thread-safe recycling pool of `AlignedFrontBuffer`s for single-child `DirectDense` handoff
+/// and oversized TLS front recycling.
 pub(crate) struct LargeFrontPool {
-    buffers: Mutex<Vec<AlignedFrontBuffer>>,
+    state: Mutex<LargeFrontPoolState>,
     max_cached: usize,
+    max_bytes: usize,
 }
 
 impl LargeFrontPool {
     pub(crate) fn new(max_cached: usize) -> Self {
+        Self::with_limits(max_cached, ACTIVE_LARGE_FRONT_POOL_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_cached: usize, max_bytes: usize) -> Self {
         let mut seeded = {
             let mut global = GLOBAL_LARGE_FRONT_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *global)
         };
-        if seeded.capacity() < max_cached {
-            seeded.reserve(max_cached - seeded.len());
+        let mut buffers = Vec::with_capacity(max_cached);
+        let mut total_bytes = 0usize;
+        seeded.sort_unstable_by_key(|b| std::cmp::Reverse(b.capacity_bytes()));
+        for buf in seeded {
+            let bytes = buf.capacity_bytes();
+            let _ = insert_with_eviction(
+                &mut buffers,
+                &mut total_bytes,
+                buf,
+                bytes,
+                max_cached,
+                max_bytes,
+                |b| b.capacity_bytes(),
+            );
         }
         Self {
-            buffers: Mutex::new(seeded),
+            state: Mutex::new(LargeFrontPoolState {
+                buffers,
+                total_bytes,
+            }),
             max_cached,
+            max_bytes,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_empty_with_limits(max_cached: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(LargeFrontPoolState {
+                buffers: Vec::with_capacity(max_cached),
+                total_bytes: 0,
+            }),
+            max_cached,
+            max_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_stats(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.buffers.len(), state.total_bytes)
+    }
+
     pub(crate) fn return_to_global(self) {
-        let local = self.buffers.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut local = self
+            .state
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers;
         if local.is_empty() {
             return;
         }
+        local.sort_unstable_by_key(|b| std::cmp::Reverse(b.capacity_bytes()));
         let mut global = GLOBAL_LARGE_FRONT_POOL
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut total_bytes: usize = global.iter().map(|b| b.capacity_bytes()).sum();
         for buf in local {
             let bytes = buf.capacity_bytes();
-            if global.len() < self.max_cached
-                && bytes <= GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES
-                && total_bytes.saturating_add(bytes) <= GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES
-            {
-                total_bytes += bytes;
-                global.push(buf);
+            if bytes <= GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES {
+                let _ = insert_with_eviction(
+                    &mut global,
+                    &mut total_bytes,
+                    buf,
+                    bytes,
+                    self.max_cached,
+                    GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES,
+                    |b| b.capacity_bytes(),
+                );
             }
         }
     }
 
     pub(crate) fn acquire_best_fit(&self, min_elems: usize) -> Option<AlignedFrontBuffer> {
-        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut best_idx = None;
         let mut best_cap = usize::MAX;
         let max_ok = min_elems.saturating_mul(3);
-        for (i, b) in pool.iter().enumerate() {
+        for (i, b) in state.buffers.iter().enumerate() {
             let cap = b.capacity();
             if cap >= min_elems && cap <= max_ok && cap < best_cap {
                 best_cap = cap;
                 best_idx = Some(i);
             }
         }
-        best_idx.map(|i| pool.swap_remove(i))
+        best_idx.map(|i| {
+            let buf = state.buffers.swap_remove(i);
+            state.total_bytes = state.total_bytes.saturating_sub(buf.capacity_bytes());
+            buf
+        })
     }
 
     pub(crate) fn release(&self, buf: AlignedFrontBuffer) {
-        if buf.capacity_bytes() >= 1024 * 1024 {
-            let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < self.max_cached {
-                pool.push(buf);
-            }
+        let bytes = buf.capacity_bytes();
+        if bytes >= 1024 * 1024 && bytes <= self.max_bytes {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *state;
+            let _ = insert_with_eviction(
+                &mut state.buffers,
+                &mut state.total_bytes,
+                buf,
+                bytes,
+                self.max_cached,
+                self.max_bytes,
+                |b| b.capacity_bytes(),
+            );
         }
     }
 }
@@ -569,13 +782,15 @@ impl FrontWorkspace {
     }
 
     /// Ensure `self.front` has capacity for `ld * n_f` elements within `max_front_bytes`.
+    /// Returns `Ok(true)` iff `self.front` was freshly allocated via `alloc_zeroed` (already zeroed),
+    /// and `Ok(false)` if an existing TLS or pooled buffer was reused (must be zeroed before assembly).
     pub(crate) fn prepare_front(
         &mut self,
         ld: usize,
         n_f: usize,
         max_front_bytes: usize,
         large_front_pool: &LargeFrontPool,
-    ) -> Result<(), LuError> {
+    ) -> Result<bool, LuError> {
         let front_elems = ld.checked_mul(n_f).ok_or_else(|| {
             LuError::AllocationFailed(format!("front dims {ld}x{n_f} overflow usize"))
         })?;
@@ -602,7 +817,8 @@ impl FrontWorkspace {
             }
         }
 
-        self.front.try_ensure_len(front_elems, max_front_bytes)
+        self.front
+            .try_ensure_len_with_status(front_elems, max_front_bytes)
     }
 
     #[inline]
@@ -647,23 +863,23 @@ impl FrontWorkspace {
     }
 
     #[inline]
-    pub(crate) fn trim_to_cap(&mut self, cap_bytes: usize) {
-        let cap_elems = cap_bytes / size_of::<f64>();
-        if self.front.capacity() > cap_elems {
-            self.front.shrink_to(cap_elems);
+    pub(crate) fn trim_to_cap(&mut self, cap_bytes: usize, large_front_pool: &LargeFrontPool) {
+        if self.front.capacity_bytes() > cap_bytes {
+            let old = std::mem::take(&mut self.front);
+            large_front_pool.release(old);
             self.oversized_idle_fronts = 0;
         }
     }
 
     #[inline]
-    pub(crate) fn release_and_trim(&mut self) {
-        let soft_elems = self.soft_retain_bytes / size_of::<f64>();
-        if self.front.capacity() > soft_elems {
+    pub(crate) fn release_and_trim(&mut self, large_front_pool: &LargeFrontPool) {
+        if self.front.capacity_bytes() > self.soft_retain_bytes {
             if self.last_front_bytes <= self.soft_retain_bytes {
                 self.oversized_idle_fronts += 1;
             }
             if self.oversized_idle_fronts >= SHRINK_COOLDOWN_FRONTS {
-                self.front.shrink_to(soft_elems);
+                let old = std::mem::take(&mut self.front);
+                large_front_pool.release(old);
                 self.oversized_idle_fronts = 0;
             }
         }
@@ -1159,5 +1375,193 @@ impl FactorWorkspace {
         } else {
             self.max_front_bytes
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matrix::TripletMatrix;
+    use crate::numeric::multifrontal::{hybrid_analyze, hybrid_factor, hybrid_refactor_values};
+    use crate::types::{BtfMode, LuOptions};
+
+    #[test]
+    fn cb_reuse_at_boundary_sizes() {
+        assert_eq!(CB_POOL_MIN_ELEMS, 16_384);
+        let cb_pool = CbBufferPool::new_empty_with_limits(24, ACTIVE_CB_POOL_MAX_BYTES);
+        let mut fws = FrontWorkspace::new(8 * 1024 * 1024);
+
+        // 16,383 -> TLS freelist (below CB_POOL_MIN_ELEMS).
+        let buf_small = fws.acquire_cb_buf(16_383, &cb_pool).unwrap();
+        let ptr_small = buf_small.as_ptr();
+        let cap_small = buf_small.capacity();
+        fws.recycle_cb_buf(buf_small, &cb_pool);
+        assert_eq!(cb_pool.cached_stats().0, 0);
+        let buf_small2 = fws.acquire_cb_buf(16_383, &cb_pool).unwrap();
+        assert_eq!(buf_small2.as_ptr(), ptr_small);
+        assert_eq!(buf_small2.capacity(), cap_small);
+
+        // 16,384 / 16,385 / 32,768 / 65,536 -> CbBufferPool (zero gap!).
+        for &sz in &[16_384usize, 16_385, 32_768, 65_536] {
+            let buf = fws.acquire_cb_buf(sz, &cb_pool).unwrap();
+            let ptr = buf.as_ptr();
+            let cap = buf.capacity();
+            fws.recycle_cb_buf(buf, &cb_pool);
+            assert_eq!(cb_pool.cached_stats().0, 1, "size {sz} must enter CbBufferPool");
+            let reused = fws.acquire_cb_buf(sz, &cb_pool).unwrap();
+            assert_eq!(reused.as_ptr(), ptr, "size {sz} must reuse exact allocation");
+            assert_eq!(reused.capacity(), cap);
+            assert_eq!(cb_pool.cached_stats().0, 0);
+        }
+    }
+
+    #[test]
+    fn dirty_nan_pooled_front_cleared_and_fresh_status_exact() {
+        let lfp = LargeFrontPool::new_empty_with_limits(4, ACTIVE_LARGE_FRONT_POOL_MAX_BYTES);
+        let mut fws = FrontWorkspace::new(1024 * 1024);
+        let ld = 512usize;
+        let n_f = 512usize; // 512 * 512 * 8 = 2 MiB >= 1 MiB
+
+        // 1. Fresh allocation returns `true` and is already zeroed via `alloc_zeroed`.
+        let fresh1 = fws
+            .prepare_front(ld, n_f, DEFAULT_MAX_FRONT_BYTES, &lfp)
+            .unwrap();
+        assert!(fresh1, "first allocation must report fresh=true");
+        assert!(fws.front.as_slice().iter().all(|&v| v == 0.0));
+
+        // 2. Dirty with NaN and release via `trim_to_cap` -> enters LargeFrontPool (not deallocated).
+        fws.front.as_mut_slice().fill(f64::NAN);
+        let ptr_before = fws.front.as_slice().as_ptr();
+        fws.trim_to_cap(1024 * 1024, &lfp);
+        assert_eq!(fws.front.capacity(), 0);
+        assert_eq!(lfp.cached_stats().0, 1);
+
+        // 3. Re-acquire pooled NaN-filled front -> must report `fresh == false`!
+        let fresh2 = fws
+            .prepare_front(ld, n_f, DEFAULT_MAX_FRONT_BYTES, &lfp)
+            .unwrap();
+        assert!(!fresh2, "pooled buffer must report fresh=false so assembly zeroes it");
+        assert_eq!(fws.front.as_slice().as_ptr(), ptr_before);
+        assert!(fws.front.as_slice()[0].is_nan());
+        fws.front.as_mut_slice().fill(0.0);
+        assert!(fws.front.as_slice().iter().all(|&v| v == 0.0));
+
+        // 4. Shrink len then grow within existing capacity -> must report `fresh == false`.
+        let fresh3 = fws
+            .prepare_front(256, 256, DEFAULT_MAX_FRONT_BYTES, &lfp)
+            .unwrap();
+        assert!(!fresh3);
+        let fresh4 = fws
+            .prepare_front(ld, n_f, DEFAULT_MAX_FRONT_BYTES, &lfp)
+            .unwrap();
+        assert!(!fresh4, "growth within existing capacity must report fresh=false");
+    }
+
+    #[test]
+    fn pool_eviction_and_byte_budget_enforcement() {
+        // CB pool: max 3 slots, 1 MiB byte budget.
+        let cb_pool = CbBufferPool::new_empty_with_limits(3, 1024 * 1024);
+        let make_vec = |elems: usize| -> Vec<f64> {
+            let mut v = Vec::new();
+            v.reserve_exact(elems);
+            v
+        };
+        // Insert 3 buffers of 32K elems (256 KiB each) = 768 KiB total.
+        for _ in 0..3 {
+            cb_pool.release(make_vec(32_768));
+        }
+        assert_eq!(cb_pool.cached_stats(), (3, 768 * 1024));
+
+        // Insert a 64K elem (512 KiB) buffer: evicting one 256 KiB buffer leaves
+        // 2 * 256 KiB + 512 KiB = 1024 KiB (3 slots, exact byte budget).
+        cb_pool.release(make_vec(65_536));
+        assert_eq!(cb_pool.cached_stats(), (3, 1024 * 1024));
+
+        // Insert a 96K elem (768 KiB) buffer: must evict both 256 KiB buffers and the 512 KiB
+        // buffer (all strictly smaller) to stay within the 1 MiB aggregate budget.
+        cb_pool.release(make_vec(98_304));
+        assert_eq!(cb_pool.cached_stats(), (1, 768 * 1024));
+
+        // Buffer exceeding max_bytes (2 MiB > 1 MiB) must be rejected without evicting existing.
+        cb_pool.release(make_vec(262_144));
+        assert_eq!(cb_pool.cached_stats(), (1, 768 * 1024));
+
+        // LargeFrontPool: max 2 slots, 4 MiB byte budget.
+        let lfp = LargeFrontPool::new_empty_with_limits(2, 4 * 1024 * 1024);
+        let make_front = |elems: usize| -> AlignedFrontBuffer {
+            let mut b = AlignedFrontBuffer::new();
+            b.try_ensure_len(elems, DEFAULT_MAX_FRONT_BYTES).unwrap();
+            b
+        };
+        // Two 1.5 MiB fronts = 3 MiB total.
+        lfp.release(make_front(196_608));
+        lfp.release(make_front(196_608));
+        assert_eq!(lfp.cached_stats(), (2, 3 * 1024 * 1024));
+
+        // Releasing a 3 MiB front evicts both 1.5 MiB fronts (3 MiB <= 4 MiB).
+        lfp.release(make_front(393_216));
+        assert_eq!(lfp.cached_stats(), (1, 3 * 1024 * 1024));
+
+        // Releasing a 2 MiB front when 3 MiB is cached cannot evict larger 3 MiB -> rejected.
+        lfp.release(make_front(262_144));
+        assert_eq!(lfp.cached_stats(), (1, 3 * 1024 * 1024));
+    }
+
+    #[test]
+    fn repeated_refactors_with_singular_failure_and_recovery() {
+        let n = 48usize;
+        let mut t = TripletMatrix::new(n, n);
+        for i in 0..n {
+            t.push(i, i, 5.0 + (i as f64) * 0.1);
+            if i + 1 < n {
+                t.push(i + 1, i, -1.0);
+                t.push(i, i + 1, -0.8);
+            }
+            if i + 4 < n {
+                t.push(i + 4, i, 0.25);
+                t.push(i, i + 4, -0.2);
+            }
+        }
+        let mat = t.to_csc().unwrap();
+        let opts = LuOptions {
+            btf: BtfMode::Off,
+            ..LuOptions::default()
+        };
+        let pool = DagPool::new(2);
+        let analysis = hybrid_analyze(&mat, &opts, &pool).unwrap();
+        let mut factors = hybrid_factor(&mat, &analysis, &opts, &pool).unwrap();
+
+        let rhs: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 19) as f64 - 9.0).collect();
+
+        // Refactor 1: valid perturbed values.
+        let vals_ok1: Vec<f64> = mat.values.iter().map(|&v| v * 1.15).collect();
+        hybrid_refactor_values(&vals_ok1, &analysis, &mut factors, &opts, &pool).unwrap();
+
+        // Refactor 2: singular mutation (zero out column 10).
+        let mut vals_sing = vals_ok1.clone();
+        for v in &mut vals_sing[mat.col_ptr[10]..mat.col_ptr[11]] {
+            *v = 0.0;
+        }
+        let err = hybrid_refactor_values(&vals_sing, &analysis, &mut factors, &opts, &pool);
+        assert!(err.is_err(), "singular refactor must return Err");
+
+        // Refactor 3: recovery with valid values must succeed with exact residual.
+        let vals_ok2: Vec<f64> = mat.values.iter().map(|&v| v * 0.85).collect();
+        hybrid_refactor_values(&vals_ok2, &analysis, &mut factors, &opts, &pool).unwrap();
+        let mut mat2 = mat.clone();
+        mat2.values = vals_ok2;
+        let mut x = vec![0.0_f64; n];
+        factors.solve_once_into(&rhs, &mut x).unwrap();
+        let mut max_res = 0.0_f64;
+        let mut ax = vec![0.0_f64; n];
+        for j in 0..n {
+            for k in mat2.col_ptr[j]..mat2.col_ptr[j + 1] {
+                ax[mat2.row_idx[k]] += mat2.values[k] * x[j];
+            }
+        }
+        for i in 0..n {
+            max_res = max_res.max((ax[i] - rhs[i]).abs());
+        }
+        assert!(max_res < 1e-11, "recovery residual too large: {max_res:e}");
     }
 }

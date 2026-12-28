@@ -33,10 +33,8 @@ use crate::ordering::btf::{
 };
 use crate::ordering::compute_ordering_with_matching;
 use crate::parallel::DagPool;
-use crate::preproc::{
-    Mc64Workspace, apply_scaling_in_place, apply_scaling_values,
-    preprocess_matrix_with_workspace,
-};
+use crate::preproc::equilibrate::preprocess_matrix_with_workspace_and_pool;
+use crate::preproc::{Mc64Workspace, apply_scaling_in_place, apply_scaling_values};
 use crate::symbolic::etree::NO_PARENT;
 use crate::symbolic::{SymbolicLu, analyze_symbolic};
 use crate::types::{
@@ -1696,7 +1694,7 @@ fn factor_multifrontal_core(
             ) {
                 abort_guard.record_error(err);
             }
-            fws.trim_to_cap(root_retain_bytes);
+            fws.trim_to_cap(root_retain_bytes, &large_front_pool);
         });
     } else if total_flops < SMALL_MATRIX_1T_FLOP_THRESHOLD || pool.num_threads() <= 1 {
         TLS_FRONT_WS.with(|cell| {
@@ -1729,8 +1727,9 @@ fn factor_multifrontal_core(
                     abort_guard.record_error(err);
                     break;
                 }
+                fws.release_and_trim(&large_front_pool);
             }
-            fws.release_and_trim();
+            fws.trim_to_cap(root_retain_bytes, &large_front_pool);
         });
     } else {
         // Defer large root supernodes to run on caller thread with full top-level parallelism
@@ -1794,7 +1793,14 @@ fn factor_multifrontal_core(
                     ) {
                         abort_guard.record_error(err);
                     }
-                    fws.release_and_trim();
+                    let is_terminal_dag_node = sym.is_root(s)
+                        || is_deferred_root_ref[sym.snode_parent[s]]
+                        || abort_guard.is_aborted();
+                    if is_terminal_dag_node {
+                        fws.trim_to_cap(soft_retain_bytes, &large_front_pool);
+                    } else {
+                        fws.release_and_trim(&large_front_pool);
+                    }
                 });
             },
         );
@@ -1832,7 +1838,7 @@ fn factor_multifrontal_core(
                         break;
                     }
                 }
-                fws.trim_to_cap(root_retain_bytes);
+                fws.trim_to_cap(root_retain_bytes, &large_front_pool);
             });
         }
     }
@@ -2108,7 +2114,7 @@ fn factor_supernode(
             fws.last_front_bytes = fws.front.capacity_bytes();
         } else if exact_match {
             // Single-pass parallel compaction directly into `fws.front` when stride shrunk >2x.
-            fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
+            let _ = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
             direct_compact_rect_par(
                 child_buf.as_slice(),
                 child_ld,
@@ -2122,8 +2128,10 @@ fn factor_supernode(
             large_front_pool.release(child_buf);
         } else {
             // Unpacked direct extend-add skipping `pack_cb`.
-            fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
-            zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
+            let fresh = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
+            if !fresh {
+                zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
+            }
             extend_add_rect_unpacked_par(
                 fws.front.as_mut_slice(),
                 ld,
@@ -2139,8 +2147,10 @@ fn factor_supernode(
         }
         true
     } else {
-        fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
-        zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
+        let fresh = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
+        if !fresh {
+            zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
+        }
         false
     };
 
@@ -3471,7 +3481,8 @@ fn preanalyze_mf_block(
     // Let `preprocess_matrix_with_workspace` dispatch `opts.scaling` directly (under
     // `ScalingMode::Auto`, this runs fast 10-sweep post-Ruiz diagonal dominance verification and
     // falls back to full MC64 only when needed, avoiding redundant double MC64 on BTF blocks).
-    let local_matching = preprocess_matrix_with_workspace(block_mat, opts.scaling, mc64_ws)?;
+    let local_matching =
+        preprocess_matrix_with_workspace_and_pool(block_mat, opts.scaling, mc64_ws, pool)?;
     if !local_matching.is_full_rank() {
         return Err(LuError::StructurallySingular {
             rank: local_matching.structural_rank,
@@ -3581,6 +3592,10 @@ impl LargeBlockFactor for MultifrontalBlockFactor {
     #[inline]
     fn num_supernodes(&self) -> usize {
         self.factors.stats.num_supernodes
+    }
+    #[inline]
+    fn symbolic_est_flops(&self) -> Option<f64> {
+        Some(self.symbolic.est_flops)
     }
 
     fn solve_into(&self, rhs: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<(), LuError> {
@@ -3995,23 +4010,62 @@ fn finalize_btf_klu_analysis(
             }
         }
     } else if !mf_candidates.is_empty() {
-        let slots: DisjointVec<Option<Result<Option<PreAnalyzedMfBlock>, LuError>>> =
-            DisjointVec::from_vec((0..mf_candidates.len()).map(|_| None).collect());
-        pool.parallel_for_weighted(&mf_weights, |idx| {
-            let matrix = mf_candidates[idx];
-            let res = TLS_MC64_WS.with(|cell| match cell.try_borrow_mut() {
-                Ok(mut ws) => preanalyze_mf_block(matrix, opts, &mut ws, None),
-                Err(_) => {
-                    let mut local_ws = Mc64Workspace::new();
-                    preanalyze_mf_block(matrix, opts, &mut local_ws, None)
-                }
-            });
-            // SAFETY: each `idx` is processed by at most one task.
-            unsafe {
-                slots.write(idx, Some(res));
+        let n_threads_f = pool.num_threads() as f64;
+        let total_mf_weight: f64 = mf_weights.iter().sum();
+        let mut dominant: Vec<usize> = Vec::new();
+        let mut remainder: Vec<usize> = Vec::new();
+        for idx in 0..mf_candidates.len() {
+            if mf_weights[idx] * n_threads_f >= total_mf_weight {
+                dominant.push(idx);
+            } else {
+                remainder.push(idx);
             }
-        });
-        for slot in slots.into_vec() {
+        }
+        dominant.sort_unstable_by(|&a, &b| mf_weights[b].total_cmp(&mf_weights[a]));
+
+        let mut slots_vec: Vec<Option<Result<Option<PreAnalyzedMfBlock>, LuError>>> =
+            (0..mf_candidates.len()).map(|_| None).collect();
+
+        // Run dominant candidates on the calling thread at depth 0 with `Some(pool)`.
+        let mut dom_aborted = false;
+        for idx in dominant {
+            let res = preanalyze_mf_block(mf_candidates[idx], opts, mc64_ws, Some(pool));
+            let is_err = res.is_err();
+            slots_vec[idx] = Some(res);
+            if is_err {
+                dom_aborted = true;
+                break;
+            }
+        }
+
+        // Run residual candidates with `None` (inline if single, parallel if multiple).
+        if !dom_aborted && !remainder.is_empty() {
+            if remainder.len() == 1 {
+                let idx = remainder[0];
+                slots_vec[idx] = Some(preanalyze_mf_block(mf_candidates[idx], opts, mc64_ws, None));
+            } else {
+                let slots = DisjointVec::from_vec(slots_vec);
+                let rem_weights: Vec<f64> = remainder.iter().map(|&idx| mf_weights[idx]).collect();
+                pool.parallel_for_weighted(&rem_weights, |rem_i| {
+                    let idx = remainder[rem_i];
+                    let matrix = mf_candidates[idx];
+                    let res = TLS_MC64_WS.with(|cell| match cell.try_borrow_mut() {
+                        Ok(mut ws) => preanalyze_mf_block(matrix, opts, &mut ws, None),
+                        Err(_) => {
+                            let mut local_ws = Mc64Workspace::new();
+                            preanalyze_mf_block(matrix, opts, &mut local_ws, None)
+                        }
+                    });
+                    // SAFETY: each `idx` is unique and processed by at most one task.
+                    unsafe {
+                        slots.write(idx, Some(res));
+                    }
+                });
+                slots_vec = slots.into_vec();
+            }
+        }
+
+        for slot in slots_vec {
             if let Some(res) = slot {
                 if let Some(pre) = res? {
                     used_ord = pre.ordering_used;
@@ -4031,6 +4085,13 @@ fn finalize_btf_klu_analysis(
     let t_plan0 = Instant::now();
     let mut plan = klu_plan_blocks(extracted, opts, pool, Some(&gp_only_order));
     plan.bind_source_values(&mat.values);
+    plan.bind_mf_est_flops(|block_mat| {
+        let addr = block_mat.col_ptr.as_ptr() as usize;
+        pre_mf_blocks
+            .iter()
+            .find(|b| b.col_ptr_addr == addr)
+            .map(|b| b.symbolic.est_flops)
+    });
     crate::symbolic::profile_log(
         "hybrid_btf",
         &[
@@ -4119,7 +4180,8 @@ pub fn hybrid_analyze_with_mc64_ws(
 
     // 2. Preprocessing: MC64 maximum-product matching + dual scaling / Ruiz equilibration.
     let t_pre_start = Instant::now();
-    let matching = preprocess_matrix_with_workspace(mat, opts.scaling, mc64_ws)?;
+    let matching =
+        preprocess_matrix_with_workspace_and_pool(mat, opts.scaling, mc64_ws, Some(pool))?;
     let t_mc64 = t_pre_start.elapsed().as_secs_f64() * 1e3;
     crate::symbolic::profile_log("mc64", &[("match_scale", t_mc64)]);
     if !matching.is_full_rank() {

@@ -15,22 +15,27 @@ All notable changes to `native-lu` are documented in this file.
 - **End-to-end Python changing-values refactor benchmark (`benches/bench_python_refactor.py`, `benches/results_python_refactor.csv`, `benches/amd_epyc_turin/results_python_refactor_epyc.csv`)**:
   - Measures 10 changing-value solves (including Python update/conversion, factorization/refactorization, and solve) on a 4-size deterministic nonsymmetric Jacobian family and all 22 chemical-process matrices (`OPENBLAS=MKL=OMP=1`).
   - On AMD Ryzen 7 9800X3D (Windows): `native_lu_refactor_8t` leads `scipy_splu_rebuild` by **6.92x G / 9.52x W** (`0.34s vs 3.23s`, `4/4` wins) on generated Jacobians and **5.83x G / 12.77x W** (`11.07s vs 141.28s`, `20/20` wins; SciPy timed out on 2/22) on `chem_22`, and beats `native_lu_rebuild_8t` by **4.20x G / 4.28x W** (generated) and **3.76x G / 2.78x W** (`chem_22`).
-  - On AMD EPYC 9B45 Turin (Linux): `native_lu_refactor_8t` leads `scipy_splu_rebuild` by **8.28x G / 11.89x W** (`0.26s vs 3.05s`, `4/4` wins) on generated Jacobians and **6.71x G / 16.11x W** (`8.51s vs 137.07s`, `20/20` wins) on `chem_22`.
+  - On AMD EPYC 9B45 Turin (Linux): `native_lu_refactor_8t` leads `scipy_splu_rebuild` by **8.41x G / 12.05x W** (`0.25s vs 3.07s`, `4/4` wins) on generated Jacobians and **7.32x G / 17.67x W** (`7.80s vs 137.85s`, `20/20` wins) on `chem_22`.
 
-### Preprocessing & Ordering Improvements
+### Performance, Preprocessing, and Ordering Improvements
 
-- **MC64 budgeted reverse-orientation (`A^T`) probe (`src/preproc/mc64.rs`)**: When warmed Dijkstra spends more than 2 full matrix scans with more than 50% of augmentations remaining, probes `A^T` under a 4-scan budget and swaps duals/permutations back when full rank (`mosfet2` Dijkstra scans drop `62.7M -> 1.9M`).
+- **Front & contribution-block recycling with zero-UB fresh-allocation tracking (`src/numeric/workspace.rs`, `src/numeric/multifrontal.rs`)**:
+  - Closed the `128 KiB-512 KiB` CB recycling gap (`CB_POOL_MIN_ELEMS = 16,384`), added capacity-based byte accounting and smaller-buffer eviction under pool mutexes (`512 MiB` active CB / large-front pools; `128 MiB` global idle CB / `256 MiB` global idle large-front caches), replaced destructive TLS `shrink_to()` with `LargeFrontPool::release(...)`, and skipped redundant `zero_rect_par` on freshly `alloc_zeroed` slabs (`matrix-new_3` page faults `-52.1%`, `sys` CPU `-53.7%`; `pre2` page faults `-46.6%`, `sys` CPU `-48.8%`).
+- **BTF depth-0 fair-share multifrontal dispatch (`src/numeric/klu_block.rs`, `src/numeric/multifrontal.rs`)**:
+  - Dispatches dominant multifrontal BTF blocks (`weight * num_threads >= total_work`) directly on the calling thread at pool depth 0 across all three numeric dispatch sites (`klu_factor_blocks`, `klu_factor_with_plan`, `KluBlockFactors::refactor_values`) and multi-candidate preanalysis, unlocking full `execute_tree_dag` + `TopLevel` intra-front parallelism while running smaller blocks in parallel.
+- **Deterministic parallel MC64 + lazy Ruiz + seeded reverse probe (`src/preproc/mc64.rs`, `src/preproc/equilibrate.rs`)**:
+  - Added pool-aware MC64 parallel passes (`pass1`, raw row maxima, Ruiz sweeps, scaled maxima, costs) for `nnz >= 500_000` with fixed nnz-balanced partitions and `64 MiB` row-scratch cap, raised parallel immediate-warm threshold from `1e12` to `1e18` with underflow-triggered warm retry, and seeded the reverse-orientation (`A^T`) probe with swapped forward Ruiz scales (`RuizSeed`) to skip redundant Ruiz sweeps.
 - **Adaptive ND dense-separator guard (`src/ordering/nd_aat.rs`)**: Applies bulk dense-row stripping only when `dense_count^2 <= g.n`, avoiding oversized trailing hub separators (`pre2` L+U nonzeros `-19.4%`, FLOPs `-38.5%`).
-- Added unit tests for reverse-orientation MC64 dual feasibility/complementary slackness/bijectivity, the `d^2 <= n` dense separator guard, and dense `n = 2000` ND leaf fallback (`151/151` release tests pass, `0` warnings).
+- Added unit tests for CB boundary recycling, NaN-filled pooled front clearing, pool eviction/budgets, singular refactor recovery, BTF depth-0 dispatch and worker participation, parallel MC64 bit-exact 1T/2T/4T/8T repeatability, seeded reverse duals, spread boundaries, and underflow retry (`159/159` release tests pass, `0` warnings).
 
 ### 8-Thread Server Certifications (`native-lu 1.1.0` vs Intel oneMKL PARDISO 2026.3, 60 s timeout, 3v3 refactors; 0 exceptions for default `iparm[23]=0`, 1 refactor iteration for `mkl_pardiso_8t_ip24_10` on held-out `torso3`)
 
 - **AMD EPYC 9B45 (Turin Zen 5, `c4d-standard-16`, 8C/16T, Ubuntu 24.04; `benches/amd_epyc_turin/EPYC_SUMMARY.md`)**:
-  - Core 116 (`113/116` GOLD, `n=103` pairs): Cold **1.52x G / 1.21x W** (`18.01s vs 21.77s`, `90/103` wins); `T10` **1.63x G / 1.39x W** (`93/103` wins).
-  - Validation 48 (`46/46` GOLD, `n=42` pairs): Cold **1.57x G / 1.28x W** (`10.89s vs 13.97s`, `36/42` wins); `T10` **1.52x G / 1.41x W** (`37/42` wins).
+  - Core 116 (`113/116` GOLD, `n=103` pairs): Cold **1.53x G / 1.30x W** (`16.73s vs 21.73s`, `90/103` wins); `T10` **1.71x G / 1.53x W** (`75.58s vs 115.31s`, `97/103` wins).
+  - Validation 48 (`46/46` GOLD, `n=42` pairs): Cold **1.59x G / 1.39x W** (`10.07s vs 14.02s`, `37/42` wins); `T10` **1.61x G / 1.50x W** (`63.93s vs 95.70s`, `40/42` wins).
 - **Intel Xeon Platinum 8581C (Emerald Rapids, `c4-standard-16`, 8C/16T, Ubuntu 24.04, MKL AVX-512 verified; `benches/intel_xeon_8581c/INTEL_SUMMARY.md`)**:
-  - Core 116 (`113/116` GOLD, `n=102` pairs): Cold **1.27x G / 1.01x W** (`25.79s vs 25.93s`, `60/102` wins — at parity / slightly ahead in summed wall time); `T10` **1.23x G / 1.03x W** (`124.59s vs 128.91s`, `67/102` wins).
-  - Validation 48 (`46/46` GOLD, `n=43` pairs): Cold **1.32x G / 1.04x W** (`14.48s vs 15.00s`, `23/43` wins); `T10` **1.19x G / 1.06x W** (`92.08s vs 97.98s`, `26/43` wins).
+  - Core 116 (`113/116` GOLD, `n=102` pairs): Cold **1.32x G / 1.10x W** (`20.70s vs 22.79s`, `68/102` wins); `T10` **1.33x G / 1.20x W** (`87.75s vs 105.23s`, `80/102` wins).
+  - Validation 48 (`46/46` GOLD, `n=43` pairs): Cold **1.36x G / 1.16x W** (`12.42s vs 14.36s`, `30/43` wins); `T10` **1.29x G / 1.19x W** (`71.78s vs 85.27s`, `31/43` wins).
 
 ## [1.0.0] - 2026-12-26
 

@@ -5,8 +5,9 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::matrix::CscMatrix;
+use crate::parallel::DagPool;
 use crate::preproc::mc64::{
-    Mc64Options, Mc64Workspace, mc64_match_and_scale_with_workspace, round_to_pow2,
+    Mc64Options, Mc64Workspace, mc64_match_and_scale_with_workspace_and_pool, round_to_pow2,
 };
 use crate::types::{LuError, MatchingResult, ScalingMode};
 
@@ -840,6 +841,17 @@ pub fn preprocess_matrix_with_workspace(
     mode: ScalingMode,
     ws: &mut Mc64Workspace,
 ) -> Result<MatchingResult, LuError> {
+    preprocess_matrix_with_workspace_and_pool(csc, mode, ws, None)
+}
+
+/// Internal pool-aware preprocessing entry point threading `pool` into MC64 (including
+/// `ScalingMode::Auto` fallbacks).
+pub(crate) fn preprocess_matrix_with_workspace_and_pool(
+    csc: &CscMatrix,
+    mode: ScalingMode,
+    ws: &mut Mc64Workspace,
+    pool: Option<&DagPool>,
+) -> Result<MatchingResult, LuError> {
     if !csc.is_square() {
         return Err(LuError::DimensionMismatch(format!(
             "preprocessing requires a square matrix, got {}x{}",
@@ -864,9 +876,16 @@ pub fn preprocess_matrix_with_workspace(
                 col_scale,
             })
         }
-        ScalingMode::Mc64 => mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws),
+        ScalingMode::Mc64 => {
+            mc64_match_and_scale_with_workspace_and_pool(csc, Mc64Options::default(), ws, pool)
+        }
         ScalingMode::Mc64ThenRuiz => {
-            let mut res = mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws)?;
+            let mut res = mc64_match_and_scale_with_workspace_and_pool(
+                csc,
+                Mc64Options::default(),
+                ws,
+                pool,
+            )?;
             ruiz_equilibrate_from(
                 csc,
                 &mut res.row_scale,
@@ -983,10 +1002,20 @@ pub fn preprocess_matrix_with_workspace(
                         col_scale,
                     })
                 } else {
-                    mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws)
+                    mc64_match_and_scale_with_workspace_and_pool(
+                        csc,
+                        Mc64Options::default(),
+                        ws,
+                        pool,
+                    )
                 }
             } else {
-                mc64_match_and_scale_with_workspace(csc, Mc64Options::default(), ws)
+                mc64_match_and_scale_with_workspace_and_pool(
+                    csc,
+                    Mc64Options::default(),
+                    ws,
+                    pool,
+                )
             }
         }
     }

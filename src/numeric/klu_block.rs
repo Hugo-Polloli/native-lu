@@ -46,6 +46,10 @@ pub trait LargeBlockFactor: Send + Sync + fmt::Debug {
     fn tiny_pivots(&self) -> usize;
     fn delayed_pivots(&self) -> usize;
     fn num_supernodes(&self) -> usize;
+    /// Optional symbolic FLOP estimate for fair-share depth-0 dispatch gating.
+    fn symbolic_est_flops(&self) -> Option<f64> {
+        None
+    }
     fn solve_into(&self, rhs: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<(), LuError>;
     fn solve_transpose_into(
         &self,
@@ -305,6 +309,8 @@ pub struct KluBlockPlan {
     pub source_values: Vec<f64>,
     /// Pre-computed column ordering (`col_perm[new_c] = local_old_c`) per non-singleton task.
     pub task_col_perms: Vec<Option<Vec<usize>>>,
+    /// Optional pre-analyzed multifrontal symbolic FLOP estimate per non-singleton task.
+    pub task_mf_est_flops: Vec<Option<f64>>,
     /// Pre-computed dense arena offsets per non-singleton task (`Some` iff `2 <= dim <= small_limit`).
     task_dense_meta: Vec<Option<DenseTaskMeta>>,
     /// Block IDs of all non-singleton blocks in order.
@@ -328,6 +334,17 @@ impl KluBlockPlan {
     pub fn bind_source_values(&mut self, a_values: &[f64]) {
         self.source_values.clear();
         self.source_values.extend_from_slice(a_values);
+    }
+
+    /// Record known symbolic FLOP estimates for pre-analyzed multifrontal blocks so small
+    /// MF blocks (`est_flops < SMALL_MATRIX_1T_FLOP_THRESHOLD`) stay in the parallel remainder.
+    pub fn bind_mf_est_flops(&mut self, mut est_flops_of: impl FnMut(&CscMatrix) -> Option<f64>) {
+        self.task_mf_est_flops.resize(self.non_singleton_ids.len(), None);
+        for (task_idx, &block_id) in self.non_singleton_ids.iter().enumerate() {
+            if let BtfBlock::Block { matrix, .. } = &self.extracted.blocks[block_id] {
+                self.task_mf_est_flops[task_idx] = est_flops_of(matrix);
+            }
+        }
     }
 }
 
@@ -423,11 +440,14 @@ pub fn klu_plan_blocks(
         }
     }
 
+    let task_mf_est_flops = vec![None; non_singleton_ids.len()];
+
     KluBlockPlan {
         btf: Arc::new(btf),
         extracted: Arc::new(extracted),
         source_values: Vec::new(),
         task_col_perms,
+        task_mf_est_flops,
         task_dense_meta,
         non_singleton_ids,
         non_singleton_weights,
@@ -1017,6 +1037,69 @@ struct DenseTaskMeta {
     ipiv_offset: usize,
 }
 
+/// Partition BTF non-singleton tasks so dominant multifrontal blocks run directly on the
+/// calling thread at pool depth 0 (unlocking full `execute_tree_dag` + `TopLevel` intra-front
+/// parallelism across all workers) while smaller blocks execute in parallel via `DagPool`.
+fn dispatch_btf_tasks<F, P>(
+    num_tasks: usize,
+    weights: &[f64],
+    total_work: f64,
+    pool: &DagPool,
+    aborted: &AtomicBool,
+    mut is_mf_eligible: P,
+    run_task: F,
+) where
+    F: Fn(usize) + Sync,
+    P: FnMut(usize) -> bool,
+{
+    if num_tasks == 0 {
+        return;
+    }
+    let n_threads = pool.num_threads();
+    if num_tasks <= 1 || n_threads <= 1 || total_work < KLU_PAR_WORK_THRESHOLD {
+        for task_idx in 0..num_tasks {
+            if aborted.load(Ordering::Acquire) {
+                break;
+            }
+            run_task(task_idx);
+        }
+        return;
+    }
+
+    let n_threads_f = n_threads as f64;
+    let mut dominant: Vec<usize> = Vec::new();
+    let mut remainder: Vec<usize> = Vec::new();
+    for task_idx in 0..num_tasks {
+        let is_mf = is_mf_eligible(task_idx);
+        let dom = is_mf && weights[task_idx] * n_threads_f >= total_work;
+        if dom {
+            dominant.push(task_idx);
+        } else {
+            remainder.push(task_idx);
+        }
+    }
+
+    dominant.sort_unstable_by(|&a, &b| weights[b].total_cmp(&weights[a]));
+    for task_idx in dominant {
+        if aborted.load(Ordering::Acquire) {
+            break;
+        }
+        run_task(task_idx);
+    }
+
+    if aborted.load(Ordering::Acquire) || remainder.is_empty() {
+        return;
+    }
+    if remainder.len() == 1 {
+        run_task(remainder[0]);
+    } else {
+        let rem_weights: Vec<f64> = remainder.iter().map(|&idx| weights[idx]).collect();
+        pool.parallel_for_weighted(&rem_weights, |rem_i| {
+            run_task(remainder[rem_i]);
+        });
+    }
+}
+
 #[inline]
 fn estimate_block_weight(mat: &CscMatrix, small_limit: usize) -> f64 {
     let dim = mat.n_cols;
@@ -1277,13 +1360,24 @@ pub fn klu_factor_blocks(
         }
     };
 
-    if num_tasks <= 1 || pool.num_threads() <= 1 || total_non_singleton_work < KLU_PAR_WORK_THRESHOLD {
-        for task_idx in 0..num_tasks {
-            run_task(task_idx);
-        }
-    } else {
-        pool.parallel_for_weighted(&weights, run_task);
-    }
+    dispatch_btf_tasks(
+        num_tasks,
+        &weights,
+        total_non_singleton_work,
+        pool,
+        &aborted,
+        |task_idx| {
+            if dense_meta[task_idx].is_some() || hooks.large_block.is_none() {
+                return false;
+            }
+            let block_id = non_singleton_ids[task_idx];
+            match &extracted.blocks[block_id] {
+                BtfBlock::Block { matrix, .. } => should_dispatch_multifrontal(matrix),
+                BtfBlock::Singleton { .. } => false,
+            }
+        },
+        run_task,
+    );
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
@@ -1586,16 +1680,29 @@ pub fn klu_factor_with_plan(
             }
         };
 
-        if num_tasks <= 1
-            || pool.num_threads() <= 1
-            || plan.total_non_singleton_work < KLU_PAR_WORK_THRESHOLD
-        {
-            for task_idx in 0..num_tasks {
-                run_task(task_idx);
-            }
-        } else {
-            pool.parallel_for_weighted(&plan.non_singleton_weights, run_task);
-        }
+        dispatch_btf_tasks(
+            num_tasks,
+            &plan.non_singleton_weights,
+            plan.total_non_singleton_work,
+            pool,
+            &aborted,
+            |task_idx| {
+                if plan.task_dense_meta[task_idx].is_some() || large_block.is_none() {
+                    return false;
+                }
+                if let Some(est) = plan.task_mf_est_flops.get(task_idx).and_then(|&v| v)
+                    && est < crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD
+                {
+                    return false;
+                }
+                let block_id = plan.non_singleton_ids[task_idx];
+                match &extracted.blocks[block_id] {
+                    BtfBlock::Block { matrix, .. } => should_dispatch_multifrontal(matrix),
+                    BtfBlock::Singleton { .. } => false,
+                }
+            },
+            run_task,
+        );
     }
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -1848,16 +1955,29 @@ impl KluBlockFactors {
             }
         };
 
-        if num_tasks <= 1
-            || pool.num_threads() <= 1
-            || self.total_non_singleton_work < KLU_PAR_WORK_THRESHOLD
-        {
-            for task_idx in 0..num_tasks {
-                run_task(task_idx);
-            }
-        } else {
-            pool.parallel_for_weighted(weights, run_task);
-        }
+        // Precompute MF eligibility before mutable `block_slots` borrow is used in `run_task`.
+        let mf_eligible: Vec<bool> = (0..num_tasks)
+            .map(|task_idx| {
+                let block_id = non_singleton_ids[task_idx];
+                // SAFETY: `self.blocks` is not mutated until `dispatch_btf_tasks` invokes `run_task`.
+                match unsafe { &*block_slots.get_mut(block_id) } {
+                    BlockFactor::Multifrontal(mf) => mf.symbolic_est_flops().is_none_or(|est| {
+                        est >= crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD
+                    }),
+                    _ => false,
+                }
+            })
+            .collect();
+
+        dispatch_btf_tasks(
+            num_tasks,
+            weights,
+            self.total_non_singleton_work,
+            pool,
+            &aborted,
+            |task_idx| mf_eligible[task_idx],
+            run_task,
+        );
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
@@ -2600,5 +2720,232 @@ mod tests {
             );
             assert!(berr < 1e-10, "{name} berr too large: {berr:e}");
         }
+    }
+
+    #[test]
+    fn btf_depth0_dispatch_partition_and_worker_participation() {
+        use std::collections::HashSet;
+
+        let pool = DagPool::new(4);
+        let aborted = AtomicBool::new(false);
+
+        // 1. Dominant MF + dense/GP blocks: dominant MF runs on caller at depth 0 and engages workers.
+        let weights = [100_000.0, 1_000.0, 2_000.0, 1_500.0];
+        let total: f64 = weights.iter().sum();
+        let caller_tid = std::thread::current().id();
+        let dom_on_caller = AtomicBool::new(false);
+        let worker_count = AtomicUsize::new(0);
+        let executed = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        dispatch_btf_tasks(
+            weights.len(),
+            &weights,
+            total,
+            &pool,
+            &aborted,
+            |idx| idx == 0,
+            |idx| {
+                executed[idx].fetch_add(1, Ordering::Relaxed);
+                if idx == 0 {
+                    dom_on_caller.store(
+                        std::thread::current().id() == caller_tid,
+                        Ordering::Relaxed,
+                    );
+                    let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+                    pool.parallel_for(64, |_| {
+                        std::thread::yield_now();
+                        seen.lock().unwrap().insert(std::thread::current().id());
+                    });
+                    worker_count.store(seen.lock().unwrap().len(), Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(dom_on_caller.load(Ordering::Relaxed));
+        assert!(
+            worker_count.load(Ordering::Relaxed) >= 2,
+            "depth-0 dominant MF block must engage multiple pool workers, saw {}",
+            worker_count.load(Ordering::Relaxed)
+        );
+        for (i, c) in executed.iter().enumerate() {
+            assert_eq!(c.load(Ordering::Relaxed), 1, "task {i} must run once");
+        }
+
+        // 2. Two dominant MF + 1 remainder (runs largest first on caller, single remainder inline).
+        let weights2 = [40_000.0, 60_000.0, 5_000.0];
+        let total2: f64 = weights2.iter().sum();
+        let order: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        dispatch_btf_tasks(
+            weights2.len(),
+            &weights2,
+            total2,
+            &pool,
+            &aborted,
+            |idx| idx == 0 || idx == 1,
+            |idx| {
+                order.lock().unwrap().push(idx);
+            },
+        );
+        assert_eq!(*order.lock().unwrap(), vec![1, 0, 2]);
+
+        // 3. Balanced MF blocks (8 equal blocks on 4 threads: each weight * 4 < total -> all remainder).
+        let weights3 = [10_000.0; 8];
+        let total3: f64 = weights3.iter().sum();
+        let count3 = AtomicUsize::new(0);
+        dispatch_btf_tasks(
+            weights3.len(),
+            &weights3,
+            total3,
+            &pool,
+            &aborted,
+            |_| true,
+            |_| {
+                count3.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(count3.load(Ordering::Relaxed), 8);
+
+        // 4. GP-only (is_mf = false for all tasks): runs via parallel remainder.
+        let count4 = AtomicUsize::new(0);
+        dispatch_btf_tasks(
+            weights.len(),
+            &weights,
+            total,
+            &pool,
+            &aborted,
+            |_| false,
+            |_| {
+                count4.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(count4.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn btf_depth0_exact_residual_parity_factor_refactor_transpose_multi_rhs() {
+        use crate::matrix::TripletMatrix;
+        use crate::numeric::multifrontal::{hybrid_analyze, hybrid_factor, hybrid_refactor_values};
+        use crate::types::BtfMode;
+
+        // Build a block-upper-triangular matrix with 1 large dense-ish MF block (n=600, band=8)
+        // plus 12 small dense/GP blocks (sizes 8..40) and upper-triangular coupling.
+        let block_sizes: Vec<usize> = std::iter::once(600)
+            .chain((0..12).map(|k| 12 + (k % 5) * 6))
+            .collect();
+        let mut offsets = Vec::with_capacity(block_sizes.len() + 1);
+        offsets.push(0usize);
+        for &sz in &block_sizes {
+            offsets.push(*offsets.last().unwrap() + sz);
+        }
+        let n = *offsets.last().unwrap();
+        let mut t = TripletMatrix::new(n, n);
+        for (bi, &sz) in block_sizes.iter().enumerate() {
+            let off = offsets[bi];
+            let band = if bi == 0 { 8usize } else { 3usize };
+            for j in 0..sz {
+                t.push(off + j, off + j, 25.0 + (j % 7) as f64);
+                for d in 1..=band {
+                    if j + d < sz {
+                        t.push(off + j + d, off + j, -0.4 / d as f64);
+                        t.push(off + j, off + j + d, 0.3 / d as f64);
+                    }
+                }
+            }
+            // Upper-triangular coupling to next block (strictly block-upper-triangular).
+            if bi + 1 < block_sizes.len() {
+                let next_off = offsets[bi + 1];
+                let next_sz = block_sizes[bi + 1];
+                for c in 0..next_sz.min(8) {
+                    t.push(off + (c * 3) % sz, next_off + c, 0.15);
+                }
+            }
+        }
+        let mat = t.to_csc().unwrap();
+        let opts = LuOptions {
+            btf: BtfMode::Force,
+            ..LuOptions::default()
+        };
+
+        let pool_seq = DagPool::new(1);
+        let pool_par = DagPool::new(4);
+
+        let an_seq = hybrid_analyze(&mat, &opts, &pool_seq).unwrap();
+        let an_par = hybrid_analyze(&mat, &opts, &pool_par).unwrap();
+        let mut fac_seq = hybrid_factor(&mat, &an_seq, &opts, &pool_seq).unwrap();
+        let mut fac_par = hybrid_factor(&mat, &an_par, &opts, &pool_par).unwrap();
+
+        let rhs: Vec<f64> = (0..n).map(|i| ((i * 13 + 5) % 23) as f64 - 11.0).collect();
+        let mut x_seq = vec![0.0_f64; n];
+        let mut x_par = vec![0.0_f64; n];
+        fac_seq.solve_once_into(&rhs, &mut x_seq).unwrap();
+        fac_par.solve_once_into(&rhs, &mut x_par).unwrap();
+        assert!(mat.backward_error(&x_par, &rhs) < 1e-12);
+        let diff_fwd = x_seq
+            .iter()
+            .zip(&x_par)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff_fwd < 1e-11, "forward parity diff {diff_fwd:e}");
+
+        // Transpose solve parity.
+        let mut xt_seq = vec![0.0_f64; n];
+        let mut xt_par = vec![0.0_f64; n];
+        fac_seq.solve_transpose_once_into(&rhs, &mut xt_seq).unwrap();
+        fac_par.solve_transpose_once_into(&rhs, &mut xt_par).unwrap();
+        let diff_tr = xt_seq
+            .iter()
+            .zip(&xt_par)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff_tr < 1e-11, "transpose parity diff {diff_tr:e}");
+
+        // Multi-RHS parity (nrhs = 3).
+        let nrhs = 3usize;
+        let mut b_multi = vec![0.0_f64; n * nrhs];
+        for c in 0..nrhs {
+            for i in 0..n {
+                b_multi[c * n + i] = rhs[i] * (1.0 + 0.3 * c as f64) + (c as f64);
+            }
+        }
+        let mut xm_seq = vec![0.0_f64; n * nrhs];
+        let mut xm_par = vec![0.0_f64; n * nrhs];
+        fac_seq
+            .solve_multi_rhs_once_into(&b_multi, &mut xm_seq, nrhs)
+            .unwrap();
+        fac_par
+            .solve_multi_rhs_once_into(&b_multi, &mut xm_par, nrhs)
+            .unwrap();
+        let diff_multi = xm_seq
+            .iter()
+            .zip(&xm_par)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff_multi < 1e-11, "multi-RHS parity diff {diff_multi:e}");
+
+        // Refactor parity.
+        let vals2: Vec<f64> = mat
+            .values
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| v * (1.0 + 0.05 * ((k % 5) as f64)))
+            .collect();
+        hybrid_refactor_values(&vals2, &an_seq, &mut fac_seq, &opts, &pool_seq).unwrap();
+        hybrid_refactor_values(&vals2, &an_par, &mut fac_par, &opts, &pool_par).unwrap();
+        let mut mat2 = mat.clone();
+        mat2.values = vals2;
+        let mut xr_seq = vec![0.0_f64; n];
+        let mut xr_par = vec![0.0_f64; n];
+        fac_seq.solve_once_into(&rhs, &mut xr_seq).unwrap();
+        fac_par.solve_once_into(&rhs, &mut xr_par).unwrap();
+        assert!(mat2.backward_error(&xr_par, &rhs) < 1e-12);
+        let diff_ref = xr_seq
+            .iter()
+            .zip(&xr_par)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff_ref < 1e-11, "refactor parity diff {diff_ref:e}");
     }
 }

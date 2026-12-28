@@ -34,8 +34,8 @@ For another right-hand side, call `lu.solve(b)` again inside the block. If the v
 |---|---|---:|---:|
 | AMD Ryzen 7 9800X3D (Windows) | Generated Jacobian (4) | [6.92x / 9.52x](benches/results_python_refactor.csv) (`0.34s vs 3.23s`, 4/4) | 4.20x / 4.28x (4/4) |
 | AMD Ryzen 7 9800X3D (Windows) | Chemical Process (`chem_22`) | [5.83x / 12.77x](benches/results_python_refactor.csv) (`11.07s vs 141.28s`, 20/20; SciPy 2 TO) | 3.76x / 2.78x (22/22) |
-| AMD EPYC 9B45 Turin (Linux) | Generated Jacobian (4) | [8.28x / 11.89x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`0.26s vs 3.05s`, 4/4) | 4.14x / 4.62x (4/4) |
-| AMD EPYC 9B45 Turin (Linux) | Chemical Process (`chem_22`) | [6.71x / 16.11x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`8.51s vs 137.07s`, 20/20; SciPy 2 TO) | 3.83x / 2.90x (22/22) |
+| AMD EPYC 9B45 Turin (Linux) | Generated Jacobian (4) | [8.41x / 12.05x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`0.25s vs 3.07s`, 4/4) | 4.18x / 4.65x (4/4) |
+| AMD EPYC 9B45 Turin (Linux) | Chemical Process (`chem_22`) | [7.32x / 17.67x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`7.80s vs 137.85s`, 20/20; SciPy 2 TO) | 4.17x / 2.84x (22/22) |
 
 On cold single-thread rebuilds (`native_lu_rebuild_1t`), SciPy SuperLU is faster on some medium sparse matrices (for example `bayer01` `705 ms` vs `1190 ms` on Ryzen), while reusing the symbolic analysis with `lu.refactor` beats SciPy on every matrix SciPy completed across both sets (SciPy timed out on 2/22 `chem_22` matrices; `386 ms` 1T / `356 ms` 8T on `bayer01`).
 
@@ -45,12 +45,12 @@ Cold time includes analysis, factorization and one solve in FP64 (`A + F + S`); 
 
 | SuiteSparse set | AMD Ryzen 7 9800X3D (1.0.0) | AMD EPYC 9B45 Turin (1.1.0, 8T) | Intel Xeon Platinum 8581C (1.1.0, 8T) |
 |---|---:|---:|---:|
-| Core 116 (Cold) | [1.29x / 1.05x](benches/results_116_v10.csv) · 102 pairs | [1.52x / 1.21x](benches/amd_epyc_turin/lu_116_epyc.csv) · 103 pairs | [1.27x / 1.01x](benches/intel_xeon_8581c/lu_116_intel.csv) · 102 pairs |
-| Core 116 (`T10`) | - | [1.63x / 1.39x](benches/amd_epyc_turin/lu_116_epyc.csv) · 93/103 wins | [1.23x / 1.03x](benches/intel_xeon_8581c/lu_116_intel.csv) · 67/102 wins |
-| Validation 48 (Cold) | [1.56x / 1.26x](benches/results_heldout_v10.csv) · 42 pairs | [1.57x / 1.28x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 42 pairs | [1.32x / 1.04x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 43 pairs |
-| Validation 48 (`T10`) | - | [1.52x / 1.41x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 37/42 wins | [1.19x / 1.06x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 26/43 wins |
+| Core 116 (Cold) | [1.29x / 1.05x](benches/results_116_v10.csv) · 102 pairs | [1.53x / 1.30x](benches/amd_epyc_turin/lu_116_epyc.csv) · 103 pairs | [1.32x / 1.10x](benches/intel_xeon_8581c/lu_116_intel.csv) · 102 pairs |
+| Core 116 (`T10`) | - | [1.71x / 1.53x](benches/amd_epyc_turin/lu_116_epyc.csv) · 97/103 wins | [1.33x / 1.20x](benches/intel_xeon_8581c/lu_116_intel.csv) · 80/102 wins |
+| Validation 48 (Cold) | [1.56x / 1.26x](benches/results_heldout_v10.csv) · 42 pairs | [1.59x / 1.39x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 42 pairs | [1.36x / 1.16x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 43 pairs |
+| Validation 48 (`T10`) | - | [1.61x / 1.50x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 40/42 wins | [1.29x / 1.19x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 31/43 wins |
 
-On Intel Xeon 8581C (`MKL_VERBOSE=1` verified AVX-512 DGEMM), Native LU `1.1.0` leads MKL `iparm[23]=0` in geometric mean and is at parity / slightly ahead in summed wall time on Core 116 Cold (`1.01x`, `25.79 s` vs `25.93 s`, `60/102` wins), and ahead on both geometric mean and summed wall time on Core 116 `T10` (`1.03x`, `124.59 s` vs `128.91 s`) and Validation 48 (`14.48 s` vs `15.00 s` Cold; `92.08 s` vs `97.98 s` `T10`). Against MKL's two-level parallel setting (`iparm[23]=10`), Xeon Core measured `1.29x / 1.02x` Cold (`1.22x / 1.10x` `T10`) on 91 pairs and Validation measured `1.33x / 1.07x` Cold (`1.13x / 1.11x` `T10`) on 38 pairs (note: on `torso3`, `mkl_pardiso_8t_ip24_10` ran 1 refactor iteration on both Xeon and EPYC held-out CSVs; default `iparm[23]=0` has 0 exceptions). On AMD Ryzen 9800X3D and AMD EPYC 9B45 Turin, MKL dispatches non-AVX-512 kernels while Native LU uses native Zen 5 AVX-512.
+On Intel Xeon 8581C (`MKL_VERBOSE=1` verified AVX-512 DGEMM), Native LU `1.1.0` leads MKL `iparm[23]=0` on both geometric mean and summed wall time across Core 116 Cold (`1.32x / 1.10x`, `20.70 s` vs `22.79 s`, `68/102` wins), Core 116 `T10` (`1.33x / 1.20x`, `87.75 s` vs `105.23 s`, `80/102` wins), Validation 48 Cold (`1.36x / 1.16x`, `12.42 s` vs `14.36 s`, `30/43` wins), and Validation 48 `T10` (`1.29x / 1.19x`, `71.78 s` vs `85.27 s`, `31/43` wins). Against MKL's two-level parallel setting (`iparm[23]=10`), Xeon Core measured `1.36x / 1.14x` Cold (`1.32x / 1.27x` `T10`) on 91 pairs and Validation measured `1.41x / 1.20x` Cold (`1.25x / 1.28x` `T10`) on 38 pairs (note: on `torso3`, `mkl_pardiso_8t_ip24_10` ran 1 refactor iteration on both Xeon and EPYC held-out CSVs; default `iparm[23]=0` has 0 exceptions). On AMD Ryzen 9800X3D and AMD EPYC 9B45 Turin, MKL dispatches non-AVX-512 kernels while Native LU uses native Zen 5 AVX-512.
 
 On all three CPUs Native LU reached GOLD (`<= 1e-12` normwise backward error) on 113/116 Core matrices and 46/46 nonsingular Validation matrices. It rejected two singular matrices in each set and timed out on Core's `cage12` at 60 s.
 

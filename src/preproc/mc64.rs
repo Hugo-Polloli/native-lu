@@ -19,6 +19,7 @@
 //!    reverse-component dual repair for structurally rank-deficient matrices.
 
 use crate::matrix::CscMatrix;
+use crate::parallel::DagPool;
 use crate::types::{LuError, MatchingResult};
 
 const UNMATCHED: u32 = u32::MAX;
@@ -27,6 +28,55 @@ const DEFAULT_MAX_LOG_SCALE: f64 = 650.0;
 /// Unwarmed Dijkstra edge-scan budget is `SCAN_BUDGET_FACTOR * nnz + SCAN_BUDGET_FLOOR`.
 const SCAN_BUDGET_FACTOR: u64 = 40;
 const SCAN_BUDGET_FLOOR: u64 = 200_000;
+/// Minimum nonzeros before engaging deterministic parallel column passes in MC64.
+const MC64_PAR_NNZ_THRESHOLD: usize = 500_000;
+/// Aggregate cap (64 MiB) on per-chunk private row-max / row-active scratch in parallel MC64.
+const MC64_PAR_ROW_SCRATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Pre-computed Ruiz scaling factors passed from a forward warm MC64 run into its reverse probe
+/// on `A^T` (swapped: `row = pre_col_scale`, `col = pre_row_scale`).
+#[derive(Clone, Copy)]
+struct RuizSeed<'a> {
+    row: &'a [f64],
+    col: &'a [f64],
+}
+
+struct SyncMutPtr<T>(*mut T);
+// SAFETY: Used exclusively for strictly disjoint per-chunk slices inside `DagPool::parallel_for`.
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+/// Partition `0..n_cols` into `n_chunks` deterministic, contiguous, nnz-balanced column ranges.
+fn partition_cols_by_nnz(
+    col_ptr: &[usize],
+    n_cols: usize,
+    n_chunks: usize,
+) -> Vec<(usize, usize)> {
+    let nnz = col_ptr[n_cols];
+    let mut ranges = Vec::with_capacity(n_chunks);
+    let mut prev = 0usize;
+    for t in 1..n_chunks {
+        let target = (nnz * t) / n_chunks;
+        let next = col_ptr[prev..=n_cols]
+            .partition_point(|&p| p < target)
+            .saturating_add(prev)
+            .min(n_cols);
+        if next > prev {
+            ranges.push((prev, next));
+            prev = next;
+        }
+    }
+    if prev < n_cols {
+        ranges.push((prev, n_cols));
+    }
+    ranges
+}
 
 /// Configuration options for Duff-Koster MC64 matching and dual scaling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,7 +351,18 @@ pub fn mc64_match_and_scale_with_workspace(
     options: Mc64Options,
     ws: &mut Mc64Workspace,
 ) -> Result<MatchingResult, LuError> {
-    match_direction(csc, options, ws, false)
+    mc64_match_and_scale_with_workspace_and_pool(csc, options, ws, None)
+}
+
+/// Internal pool-aware MC64 entry point enabling deterministic parallel O(nnz) preprocessing
+/// passes when `nnz >= 500_000` and `pool` has `>= 2` threads.
+pub(crate) fn mc64_match_and_scale_with_workspace_and_pool(
+    csc: &CscMatrix,
+    options: Mc64Options,
+    ws: &mut Mc64Workspace,
+    pool: Option<&DagPool>,
+) -> Result<MatchingResult, LuError> {
+    match_direction(csc, options, ws, false, None, pool)
 }
 
 // A and A^T have the same maximum-product assignment objective. Their
@@ -311,6 +372,8 @@ fn match_direction(
     options: Mc64Options,
     ws: &mut Mc64Workspace,
     reverse_probe: bool,
+    ruiz_seed: Option<RuizSeed<'_>>,
+    pool: Option<&DagPool>,
 ) -> Result<MatchingResult, LuError> {
     if !csc.is_square() {
         return Err(LuError::DimensionMismatch(format!(
@@ -340,11 +403,38 @@ fn match_direction(
         )));
     }
 
+    let valid_seed = ruiz_seed.filter(|s| {
+        s.row.len() == n
+            && s.col.len() == n
+            && s.row.iter().all(|&x| x.is_finite() && x > 0.0)
+            && s.col.iter().all(|&x| x.is_finite() && x > 0.0)
+    });
+
     let eff_zero_tol = options.zero_tol.max(f64::MIN_POSITIVE);
     let col_ptr = &csc.col_ptr;
     let row_idx = &csc.row_idx;
     let values = &csc.values;
     let nnz = values.len();
+
+    let has_parallel_pool = pool.is_some_and(|p| p.num_threads() >= 2);
+    let par_ctx: Option<(&DagPool, Vec<(usize, usize)>)> = if nnz >= MC64_PAR_NNZ_THRESHOLD {
+        pool.and_then(|p| {
+            let nt = p.num_threads();
+            if nt < 2 {
+                return None;
+            }
+            let bytes_per_chunk = n.saturating_mul(std::mem::size_of::<f64>() + 1).max(1);
+            let max_by_mem = (MC64_PAR_ROW_SCRATCH_MAX_BYTES / bytes_per_chunk).max(1);
+            let eff = nt.min(max_by_mem);
+            if eff < 2 {
+                return None;
+            }
+            let ranges = partition_cols_by_nnz(col_ptr, n, eff);
+            (ranges.len() >= 2).then_some((p, ranges))
+        })
+    } else {
+        None
+    };
 
     let mut lap = Lap::new();
     ws.prepare_basic(n);
@@ -355,46 +445,140 @@ fn match_direction(
     let mut total_active_nnz = 0usize;
     let mut max_col_deg = 0usize;
 
-    for j in 0..n {
-        let start = col_ptr[j];
-        let end = col_ptr[j + 1];
-        let mut cmax = 0.0_f64;
-        let mut diag_abs = 0.0_f64;
-        let mut deg = 0u32;
+    if let Some((p, ref ranges)) = par_ctx {
+        let n_chunks = ranges.len();
+        let mut chunk_stats: Vec<(bool, usize, usize, usize, Option<LuError>)> =
+            (0..n_chunks).map(|_| (true, 0, 0, 0, None)).collect();
+        let cm_ptr = SyncMutPtr(ws.col_max.as_mut_ptr());
+        let deg_ptr = SyncMutPtr(ws.col_active_deg.as_mut_ptr());
+        let st_ptr = SyncMutPtr(chunk_stats.as_mut_ptr());
+        let check_diag = options.fast_diagonal_check;
 
-        for k in start..end {
-            let v = values[k];
-            if !v.is_finite() {
-                return Err(LuError::InvalidMatrix(format!(
-                    "non-finite value {v} at ({}, {j})",
-                    row_idx[k]
-                )));
+        p.parallel_for(n_chunks, |tid| {
+            let (c_start, c_end) = ranges[tid];
+            let mut local_diag_opt = check_diag;
+            let mut local_active = 0usize;
+            let mut local_nnz = 0usize;
+            let mut local_max_deg = 0usize;
+            let mut local_err: Option<LuError> = None;
+
+            // SAFETY: `[c_start..c_end)` is strictly disjoint per chunk `tid`.
+            let cm_slice =
+                unsafe { std::slice::from_raw_parts_mut(cm_ptr.as_ptr().add(c_start), c_end - c_start) };
+            let deg_slice =
+                unsafe { std::slice::from_raw_parts_mut(deg_ptr.as_ptr().add(c_start), c_end - c_start) };
+
+            for (off, j) in (c_start..c_end).enumerate() {
+                let start = col_ptr[j];
+                let end = col_ptr[j + 1];
+                let mut cmax = 0.0_f64;
+                let mut diag_abs = 0.0_f64;
+                let mut deg = 0u32;
+
+                for k in start..end {
+                    let v = values[k];
+                    if !v.is_finite() {
+                        local_err = Some(LuError::InvalidMatrix(format!(
+                            "non-finite value {v} at ({}, {j})",
+                            row_idx[k]
+                        )));
+                        break;
+                    }
+                    let a = v.abs();
+                    if a >= eff_zero_tol && a > options.zero_tol {
+                        deg += 1;
+                        if a > cmax {
+                            cmax = a;
+                        }
+                        if row_idx[k] == j {
+                            diag_abs = a;
+                        }
+                    }
+                }
+                if local_err.is_some() {
+                    break;
+                }
+
+                cm_slice[off] = cmax;
+                deg_slice[off] = deg;
+                if deg > 0 {
+                    local_active += 1;
+                    local_nnz += deg as usize;
+                    if deg as usize > local_max_deg {
+                        local_max_deg = deg as usize;
+                    }
+                    if local_diag_opt && diag_abs < cmax {
+                        local_diag_opt = false;
+                    }
+                } else {
+                    local_diag_opt = false;
+                }
             }
-            let a = v.abs();
-            if a >= eff_zero_tol && a > options.zero_tol {
-                deg += 1;
-                if a > cmax {
-                    cmax = a;
-                }
-                if row_idx[k] == j {
-                    diag_abs = a;
-                }
+            // SAFETY: `tid` is unique per task in `0..n_chunks`.
+            unsafe {
+                *st_ptr.as_ptr().add(tid) = (
+                    local_diag_opt,
+                    local_active,
+                    local_nnz,
+                    local_max_deg,
+                    local_err,
+                );
+            }
+        });
+
+        for (d_opt, act, act_nnz, mdeg, err) in chunk_stats {
+            if let Some(e) = err {
+                return Err(e);
+            }
+            all_diag_optimal &= d_opt;
+            n_active_cols += act;
+            total_active_nnz += act_nnz;
+            if mdeg > max_col_deg {
+                max_col_deg = mdeg;
             }
         }
+    } else {
+        for j in 0..n {
+            let start = col_ptr[j];
+            let end = col_ptr[j + 1];
+            let mut cmax = 0.0_f64;
+            let mut diag_abs = 0.0_f64;
+            let mut deg = 0u32;
 
-        ws.col_max[j] = cmax;
-        ws.col_active_deg[j] = deg;
-        if deg > 0 {
-            n_active_cols += 1;
-            total_active_nnz += deg as usize;
-            if deg as usize > max_col_deg {
-                max_col_deg = deg as usize;
+            for k in start..end {
+                let v = values[k];
+                if !v.is_finite() {
+                    return Err(LuError::InvalidMatrix(format!(
+                        "non-finite value {v} at ({}, {j})",
+                        row_idx[k]
+                    )));
+                }
+                let a = v.abs();
+                if a >= eff_zero_tol && a > options.zero_tol {
+                    deg += 1;
+                    if a > cmax {
+                        cmax = a;
+                    }
+                    if row_idx[k] == j {
+                        diag_abs = a;
+                    }
+                }
             }
-            if all_diag_optimal && diag_abs < cmax {
+
+            ws.col_max[j] = cmax;
+            ws.col_active_deg[j] = deg;
+            if deg > 0 {
+                n_active_cols += 1;
+                total_active_nnz += deg as usize;
+                if deg as usize > max_col_deg {
+                    max_col_deg = deg as usize;
+                }
+                if all_diag_optimal && diag_abs < cmax {
+                    all_diag_optimal = false;
+                }
+            } else {
                 all_diag_optimal = false;
             }
-        } else {
-            all_diag_optimal = false;
         }
     }
 
@@ -435,59 +619,119 @@ fn match_direction(
 
     lap.mark("pass1");
 
-    // Compute row maxima (deferred past the fast-diagonal path to keep Pass 1 purely sequential)
-    // and check row/column norm spread. On badly scaled matrices (spread > 1e4) the first attempt
-    // runs WITHOUT Ruiz warm start under a Dijkstra edge-scan budget (most circuit/power matrices
-    // finish well inside it and save the 3 warm-start sweeps). If the budget is exhausted (e.g.
-    // TCAD `mosfet2`: 4 s unwarmed vs 0.3 s warmed), the second attempt warm-starts with 4 O(nnz)
-    // Ruiz sweeps, which shrinks Dijkstra search depth 7-14x. The optimum is identical either way.
-    ws.row_max.clear();
-    ws.row_max.resize(n, 0.0);
-    for j in 0..n {
-        if ws.col_active_deg[j] == 0 {
-            continue;
-        }
-        for k in col_ptr[j]..col_ptr[j + 1] {
-            let a = values[k].abs();
-            if a >= eff_zero_tol && a > options.zero_tol {
-                let i = row_idx[k];
-                if a > ws.row_max[i] {
-                    ws.row_max[i] = a;
+    // Reusable per-chunk private row scratch (allocated once if parallel passes are active).
+    let mut par_row_buf: Vec<f64> = if let Some((_, ref ranges)) = par_ctx {
+        vec![0.0_f64; ranges.len() * n]
+    } else {
+        Vec::new()
+    };
+
+    // Compute row maxima (deferred past the fast-diagonal path to keep Pass 1 purely sequential
+    // when small) and check row/column norm spread. Skipped when seeded from a warm forward run.
+    let (spread_big, spread_extreme) = if valid_seed.is_some() {
+        (true, true)
+    } else {
+        ws.row_max.clear();
+        ws.row_max.resize(n, 0.0);
+        if let Some((p, ref ranges)) = par_ctx {
+            let n_chunks = ranges.len();
+            let par_rm_ptr = SyncMutPtr(par_row_buf.as_mut_ptr());
+            let deg_ref: &[u32] = &ws.col_active_deg;
+            p.parallel_for(n_chunks, |tid| {
+                let (c_start, c_end) = ranges[tid];
+                // SAFETY: chunk `tid` owns `[tid * n..(tid + 1) * n)`.
+                let rm_local =
+                    unsafe { std::slice::from_raw_parts_mut(par_rm_ptr.as_ptr().add(tid * n), n) };
+                rm_local.fill(0.0);
+                for j in c_start..c_end {
+                    if deg_ref[j] == 0 {
+                        continue;
+                    }
+                    for k in col_ptr[j]..col_ptr[j + 1] {
+                        let a = values[k].abs();
+                        if a >= eff_zero_tol && a > options.zero_tol {
+                            let i = row_idx[k];
+                            if a > rm_local[i] {
+                                rm_local[i] = a;
+                            }
+                        }
+                    }
+                }
+            });
+            let rm_out_ptr = SyncMutPtr(ws.row_max.as_mut_ptr());
+            let par_rm_ro: &[f64] = &par_row_buf;
+            p.parallel_for(n_chunks, |tid| {
+                let r_start = (n * tid) / n_chunks;
+                let r_end = (n * (tid + 1)) / n_chunks;
+                // SAFETY: `[r_start..r_end)` is strictly disjoint per chunk `tid`.
+                let rm_out = unsafe {
+                    std::slice::from_raw_parts_mut(rm_out_ptr.as_ptr().add(r_start), r_end - r_start)
+                };
+                for (off, i) in (r_start..r_end).enumerate() {
+                    let mut mx = par_rm_ro[i];
+                    for c in 1..n_chunks {
+                        let v = par_rm_ro[c * n + i];
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    rm_out[off] = mx;
+                }
+            });
+        } else {
+            for j in 0..n {
+                if ws.col_active_deg[j] == 0 {
+                    continue;
+                }
+                for k in col_ptr[j]..col_ptr[j + 1] {
+                    let a = values[k].abs();
+                    if a >= eff_zero_tol && a > options.zero_tol {
+                        let i = row_idx[k];
+                        if a > ws.row_max[i] {
+                            ws.row_max[i] = a;
+                        }
+                    }
                 }
             }
         }
-    }
-    let mut min_norm = f64::INFINITY;
-    let mut max_norm = 0.0_f64;
-    for i in 0..n {
-        let rm = ws.row_max[i];
-        if rm > 0.0 {
-            min_norm = min_norm.min(rm);
-            max_norm = max_norm.max(rm);
+        let mut min_norm = f64::INFINITY;
+        let mut max_norm = 0.0_f64;
+        for i in 0..n {
+            let rm = ws.row_max[i];
+            if rm > 0.0 {
+                min_norm = min_norm.min(rm);
+                max_norm = max_norm.max(rm);
+            }
+            let cm = ws.col_max[i];
+            if cm > 0.0 {
+                min_norm = min_norm.min(cm);
+                max_norm = max_norm.max(cm);
+            }
         }
-        let cm = ws.col_max[i];
-        if cm > 0.0 {
-            min_norm = min_norm.min(cm);
-            max_norm = max_norm.max(cm);
+        let spread = if min_norm.is_finite() && min_norm > 0.0 {
+            max_norm / min_norm
+        } else {
+            1.0
+        };
+        if lap.on {
+            lap.parts.push(("log10_spread", spread.log10()));
         }
-    }
-    let spread = if min_norm.is_finite() && min_norm > 0.0 {
-        max_norm / min_norm
-    } else {
-        1.0
+        let immediate_warm_thresh = if has_parallel_pool { 1e18 } else { 1e12 };
+        (spread > 1e4, spread > immediate_warm_thresh)
     };
-    let spread_big = spread > 1e4;
-    let spread_extreme = spread > 1e12;
-    if lap.on {
-        lap.parts.push(("log10_spread", spread.log10()));
-    }
     let scan_budget_unwarmed = (SCAN_BUDGET_FACTOR * nnz as u64).saturating_add(SCAN_BUDGET_FLOOR);
 
     let mut tried_reverse = false;
-    let mut attempt = if spread_extreme { 1u32 } else { 0u32 };
+    let mut force_warm_retry = false;
+    let mut attempt = if valid_seed.is_some() || spread_extreme {
+        1u32
+    } else {
+        0u32
+    };
     let (matched, dead_components, use_ruiz_warm) = loop {
-        let use_ruiz_warm = spread_big && attempt == 1;
-        let scan_budget = if spread_big && attempt == 0 {
+        let use_ruiz_warm =
+            valid_seed.is_some() || ((spread_big || force_warm_retry) && attempt == 1);
+        let scan_budget = if valid_seed.is_none() && spread_big && attempt == 0 {
             scan_budget_unwarmed
         } else {
             u64::MAX
@@ -515,95 +759,223 @@ fn match_direction(
             };
         }
         if use_ruiz_warm {
-            // Sweep 0 reuses Pass 1 row_max/col_max directly (zero extra scan).
-            for i in 0..n {
-                let rm = ws.row_max[i];
-                if rm >= eff_zero_tol && rm.is_finite() {
-                    ws.pre_row_scale[i] = (1.0 / rm.sqrt()).clamp(1e-250, 1e250);
+            if let Some(seed) = valid_seed {
+                // Copy validated Ruiz scales from the forward run AFTER `prepare_full()`,
+                // skipping initial Ruiz + 4 sweeps on the transpose.
+                ws.pre_row_scale.copy_from_slice(seed.row);
+                ws.pre_col_scale.copy_from_slice(seed.col);
+            } else {
+                // Sweep 0 reuses Pass 1 row_max/col_max directly (zero extra scan).
+                for i in 0..n {
+                    let rm = ws.row_max[i];
+                    if rm >= eff_zero_tol && rm.is_finite() {
+                        ws.pre_row_scale[i] = (1.0 / rm.sqrt()).clamp(1e-250, 1e250);
+                    }
+                    let cm = ws.col_max[i];
+                    if cm >= eff_zero_tol && cm.is_finite() {
+                        ws.pre_col_scale[i] = (1.0 / cm.sqrt()).clamp(1e-250, 1e250);
+                    }
                 }
-                let cm = ws.col_max[i];
-                if cm >= eff_zero_tol && cm.is_finite() {
-                    ws.pre_col_scale[i] = (1.0 / cm.sqrt()).clamp(1e-250, 1e250);
+                for _sweep in 0..4 {
+                    let max_dev = if let Some((p, ref ranges)) = par_ctx {
+                        let n_chunks = ranges.len();
+                        let mut chunk_cdev = vec![0.0_f64; n_chunks];
+                        let mut chunk_rdev = vec![0.0_f64; n_chunks];
+                        let par_rm_ptr = SyncMutPtr(par_row_buf.as_mut_ptr());
+                        let cm_ptr = SyncMutPtr(ws.col_max.as_mut_ptr());
+                        let cdev_ptr = SyncMutPtr(chunk_cdev.as_mut_ptr());
+                        let prs_ro: &[f64] = &ws.pre_row_scale;
+                        let pcs_ro: &[f64] = &ws.pre_col_scale;
+
+                        p.parallel_for(n_chunks, |tid| {
+                            let (c_start, c_end) = ranges[tid];
+                            let rm_local = unsafe {
+                                std::slice::from_raw_parts_mut(par_rm_ptr.as_ptr().add(tid * n), n)
+                            };
+                            let cm_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    cm_ptr.as_ptr().add(c_start),
+                                    c_end - c_start,
+                                )
+                            };
+                            rm_local.fill(0.0);
+                            let mut local_dev = 0.0_f64;
+                            for (off, j) in (c_start..c_end).enumerate() {
+                                let cj = pcs_ro[j];
+                                let mut cmax = 0.0_f64;
+                                for k in col_ptr[j]..col_ptr[j + 1] {
+                                    let a0 = values[k].abs();
+                                    if a0 >= eff_zero_tol && a0 > options.zero_tol {
+                                        let i = row_idx[k];
+                                        let a = (prs_ro[i] * a0) * cj;
+                                        if a.is_finite() {
+                                            if a > cmax {
+                                                cmax = a;
+                                            }
+                                            if a > rm_local[i] {
+                                                rm_local[i] = a;
+                                            }
+                                        }
+                                    }
+                                }
+                                cm_slice[off] = cmax;
+                                if cmax >= eff_zero_tol {
+                                    let dev = (1.0 - cmax).abs();
+                                    if dev > local_dev {
+                                        local_dev = dev;
+                                    }
+                                }
+                            }
+                            unsafe {
+                                *cdev_ptr.as_ptr().add(tid) = local_dev;
+                            }
+                        });
+
+                        let rm_out_ptr = SyncMutPtr(ws.row_max.as_mut_ptr());
+                        let rdev_ptr = SyncMutPtr(chunk_rdev.as_mut_ptr());
+                        let par_rm_ro: &[f64] = &par_row_buf;
+                        p.parallel_for(n_chunks, |tid| {
+                            let r_start = (n * tid) / n_chunks;
+                            let r_end = (n * (tid + 1)) / n_chunks;
+                            let rm_out = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    rm_out_ptr.as_ptr().add(r_start),
+                                    r_end - r_start,
+                                )
+                            };
+                            let mut local_dev = 0.0_f64;
+                            for (off, i) in (r_start..r_end).enumerate() {
+                                let mut mx = par_rm_ro[i];
+                                for c in 1..n_chunks {
+                                    let v = par_rm_ro[c * n + i];
+                                    if v > mx {
+                                        mx = v;
+                                    }
+                                }
+                                rm_out[off] = mx;
+                                if mx >= eff_zero_tol {
+                                    let dev = (1.0 - mx).abs();
+                                    if dev > local_dev {
+                                        local_dev = dev;
+                                    }
+                                }
+                            }
+                            unsafe {
+                                *rdev_ptr.as_ptr().add(tid) = local_dev;
+                            }
+                        });
+
+                        let mut md = 0.0_f64;
+                        for &d in chunk_cdev.iter().chain(chunk_rdev.iter()) {
+                            if d > md {
+                                md = d;
+                            }
+                        }
+                        md
+                    } else {
+                        ws.row_max.fill(0.0);
+                        let mut md = 0.0_f64;
+                        for j in 0..n {
+                            let cj = ws.pre_col_scale[j];
+                            let mut cmax = 0.0_f64;
+                            for k in col_ptr[j]..col_ptr[j + 1] {
+                                let a0 = values[k].abs();
+                                if a0 >= eff_zero_tol && a0 > options.zero_tol {
+                                    let i = row_idx[k];
+                                    let a = (ws.pre_row_scale[i] * a0) * cj;
+                                    if a.is_finite() {
+                                        if a > cmax {
+                                            cmax = a;
+                                        }
+                                        if a > ws.row_max[i] {
+                                            ws.row_max[i] = a;
+                                        }
+                                    }
+                                }
+                            }
+                            ws.col_max[j] = cmax;
+                            if cmax >= eff_zero_tol {
+                                let dev = (1.0 - cmax).abs();
+                                if dev > md {
+                                    md = dev;
+                                }
+                            }
+                        }
+                        for &rm in &ws.row_max {
+                            if rm >= eff_zero_tol {
+                                let dev = (1.0 - rm).abs();
+                                if dev > md {
+                                    md = dev;
+                                }
+                            }
+                        }
+                        md
+                    };
+                    if max_dev <= 1e-2 {
+                        break;
+                    }
+                    for i in 0..n {
+                        let rm = ws.row_max[i];
+                        if rm >= eff_zero_tol && rm.is_finite() {
+                            ws.pre_row_scale[i] =
+                                (ws.pre_row_scale[i] / rm.sqrt()).clamp(1e-250, 1e250);
+                        }
+                        let cm = ws.col_max[i];
+                        if cm >= eff_zero_tol && cm.is_finite() {
+                            ws.pre_col_scale[i] =
+                                (ws.pre_col_scale[i] / cm.sqrt()).clamp(1e-250, 1e250);
+                        }
+                    }
                 }
             }
-            for _sweep in 0..4 {
-                ws.row_max.fill(0.0);
-                let mut max_dev = 0.0_f64;
+            // Recompute exact scaled column maxima for `B = D_r0 * A * D_c0`.
+            if let Some((p, ref ranges)) = par_ctx {
+                let n_chunks = ranges.len();
+                let cm_ptr = SyncMutPtr(ws.col_max.as_mut_ptr());
+                let deg_ro: &[u32] = &ws.col_active_deg;
+                let prs_ro: &[f64] = &ws.pre_row_scale;
+                let pcs_ro: &[f64] = &ws.pre_col_scale;
+                p.parallel_for(n_chunks, |tid| {
+                    let (c_start, c_end) = ranges[tid];
+                    let cm_slice = unsafe {
+                        std::slice::from_raw_parts_mut(cm_ptr.as_ptr().add(c_start), c_end - c_start)
+                    };
+                    for (off, j) in (c_start..c_end).enumerate() {
+                        if deg_ro[j] == 0 {
+                            continue;
+                        }
+                        let cj = pcs_ro[j];
+                        let mut cmax = 0.0_f64;
+                        for k in col_ptr[j]..col_ptr[j + 1] {
+                            let a0 = values[k].abs();
+                            if a0 >= eff_zero_tol && a0 > options.zero_tol {
+                                let mag = scaled_mag(prs_ro[row_idx[k]], a0, cj);
+                                if mag > cmax {
+                                    cmax = mag;
+                                }
+                            }
+                        }
+                        cm_slice[off] = cmax;
+                    }
+                });
+            } else {
                 for j in 0..n {
+                    if ws.col_active_deg[j] == 0 {
+                        continue;
+                    }
                     let cj = ws.pre_col_scale[j];
                     let mut cmax = 0.0_f64;
                     for k in col_ptr[j]..col_ptr[j + 1] {
                         let a0 = values[k].abs();
                         if a0 >= eff_zero_tol && a0 > options.zero_tol {
-                            let i = row_idx[k];
-                            let a = (ws.pre_row_scale[i] * a0) * cj;
-                            if a.is_finite() {
-                                if a > cmax {
-                                    cmax = a;
-                                }
-                                if a > ws.row_max[i] {
-                                    ws.row_max[i] = a;
-                                }
+                            let mag = scaled_mag(ws.pre_row_scale[row_idx[k]], a0, cj);
+                            if mag > cmax {
+                                cmax = mag;
                             }
                         }
                     }
                     ws.col_max[j] = cmax;
-                    if cmax >= eff_zero_tol {
-                        let dev = (1.0 - cmax).abs();
-                        if dev > max_dev {
-                            max_dev = dev;
-                        }
-                    }
                 }
-                for &rm in &ws.row_max {
-                    if rm >= eff_zero_tol {
-                        let dev = (1.0 - rm).abs();
-                        if dev > max_dev {
-                            max_dev = dev;
-                        }
-                    }
-                }
-                if max_dev <= 1e-2 {
-                    break;
-                }
-                for i in 0..n {
-                    let rm = ws.row_max[i];
-                    if rm >= eff_zero_tol && rm.is_finite() {
-                        ws.pre_row_scale[i] =
-                            (ws.pre_row_scale[i] / rm.sqrt()).clamp(1e-250, 1e250);
-                    }
-                    let cm = ws.col_max[i];
-                    if cm >= eff_zero_tol && cm.is_finite() {
-                        ws.pre_col_scale[i] =
-                            (ws.pre_col_scale[i] / cm.sqrt()).clamp(1e-250, 1e250);
-                    }
-                }
-            }
-            // Recompute exact scaled column maxima for `B = D_r0 * A * D_c0`.
-            for j in 0..n {
-                if ws.col_active_deg[j] == 0 {
-                    continue;
-                }
-                let cj = ws.pre_col_scale[j];
-                let mut cmax = 0.0_f64;
-                for k in col_ptr[j]..col_ptr[j + 1] {
-                    let a0 = values[k].abs();
-                    if a0 >= eff_zero_tol && a0 > options.zero_tol {
-                        let i = row_idx[k];
-                        let a = (ws.pre_row_scale[i] * a0) * cj;
-                        let mag = if a.is_finite() && a > 0.0 {
-                            a
-                        } else {
-                            (ws.pre_row_scale[i].ln() + a0.ln() + cj.ln())
-                                .clamp(-700.0, 700.0)
-                                .exp()
-                        };
-                        if mag > cmax {
-                            cmax = mag;
-                        }
-                    }
-                }
-                ws.col_max[j] = cmax;
             }
         }
 
@@ -611,37 +983,134 @@ fn match_direction(
         // Pass A (ratio domain, no `ln` per entry): row maxima of the column-normalized magnitudes
         // `r_i = max_j |b_ij| / cmax_j` give the initial row duals `u_i = -ln r_i` (the minimum of
         // `c_ij = ln(cmax_j / |b_ij|)` over the row), with one `ln` per row instead of per entry.
-        for j in 0..n {
-            if ws.col_active_deg[j] == 0 {
-                continue;
-            }
-            let cmax = ws.col_max[j];
-            ws.col_max_log[j] = cmax.ln();
-            let inv_c = 1.0 / cmax;
-            let cj = ws.pre_col_scale[j];
-            for k in col_ptr[j]..col_ptr[j + 1] {
-                let a0 = values[k].abs();
-                if a0 >= eff_zero_tol && a0 > options.zero_tol {
-                    let i = row_idx[k];
-                    ws.row_active[i] = true;
-                    let b = if use_ruiz_warm {
-                        scaled_mag(ws.pre_row_scale[i], a0, cj)
-                    } else {
-                        a0
-                    };
-                    let t = b * inv_c;
-                    if t > ws.row_ratio[i] {
-                        ws.row_ratio[i] = t;
+        if let Some((p, ref ranges)) = par_ctx {
+            let n_chunks = ranges.len();
+            let mut par_row_active = vec![0u8; n_chunks * n];
+            let par_rr_ptr = SyncMutPtr(par_row_buf.as_mut_ptr());
+            let par_ra_ptr = SyncMutPtr(par_row_active.as_mut_ptr());
+            let cml_ptr = SyncMutPtr(ws.col_max_log.as_mut_ptr());
+            let deg_ro: &[u32] = &ws.col_active_deg;
+            let cm_ro: &[f64] = &ws.col_max;
+            let prs_ro: &[f64] = &ws.pre_row_scale;
+            let pcs_ro: &[f64] = &ws.pre_col_scale;
+
+            p.parallel_for(n_chunks, |tid| {
+                let (c_start, c_end) = ranges[tid];
+                let rr_local = unsafe {
+                    std::slice::from_raw_parts_mut(par_rr_ptr.as_ptr().add(tid * n), n)
+                };
+                let ra_local = unsafe {
+                    std::slice::from_raw_parts_mut(par_ra_ptr.as_ptr().add(tid * n), n)
+                };
+                let cml_slice = unsafe {
+                    std::slice::from_raw_parts_mut(cml_ptr.as_ptr().add(c_start), c_end - c_start)
+                };
+                rr_local.fill(0.0);
+                for (off, j) in (c_start..c_end).enumerate() {
+                    if deg_ro[j] == 0 {
+                        continue;
+                    }
+                    let cmax = cm_ro[j];
+                    cml_slice[off] = cmax.ln();
+                    let inv_c = 1.0 / cmax;
+                    let cj = pcs_ro[j];
+                    for k in col_ptr[j]..col_ptr[j + 1] {
+                        let a0 = values[k].abs();
+                        if a0 >= eff_zero_tol && a0 > options.zero_tol {
+                            let i = row_idx[k];
+                            ra_local[i] = 1;
+                            let b = if use_ruiz_warm {
+                                scaled_mag(prs_ro[i], a0, cj)
+                            } else {
+                                a0
+                            };
+                            let t = b * inv_c;
+                            if t > rr_local[i] {
+                                rr_local[i] = t;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let rr_out_ptr = SyncMutPtr(ws.row_ratio.as_mut_ptr());
+            let ra_out_ptr = SyncMutPtr(ws.row_active.as_mut_ptr());
+            let par_rr_ro: &[f64] = &par_row_buf;
+            let par_ra_ro: &[u8] = &par_row_active;
+            p.parallel_for(n_chunks, |tid| {
+                let r_start = (n * tid) / n_chunks;
+                let r_end = (n * (tid + 1)) / n_chunks;
+                let rr_out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        rr_out_ptr.as_ptr().add(r_start),
+                        r_end - r_start,
+                    )
+                };
+                let ra_out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ra_out_ptr.as_ptr().add(r_start),
+                        r_end - r_start,
+                    )
+                };
+                for (off, i) in (r_start..r_end).enumerate() {
+                    let mut mx = par_rr_ro[i];
+                    let mut act = par_ra_ro[i];
+                    for c in 1..n_chunks {
+                        let v = par_rr_ro[c * n + i];
+                        if v > mx {
+                            mx = v;
+                        }
+                        act |= par_ra_ro[c * n + i];
+                    }
+                    rr_out[off] = mx;
+                    ra_out[off] = act != 0;
+                }
+            });
+        } else {
+            for j in 0..n {
+                if ws.col_active_deg[j] == 0 {
+                    continue;
+                }
+                let cmax = ws.col_max[j];
+                ws.col_max_log[j] = cmax.ln();
+                let inv_c = 1.0 / cmax;
+                let cj = ws.pre_col_scale[j];
+                for k in col_ptr[j]..col_ptr[j + 1] {
+                    let a0 = values[k].abs();
+                    if a0 >= eff_zero_tol && a0 > options.zero_tol {
+                        let i = row_idx[k];
+                        ws.row_active[i] = true;
+                        let b = if use_ruiz_warm {
+                            scaled_mag(ws.pre_row_scale[i], a0, cj)
+                        } else {
+                            a0
+                        };
+                        let t = b * inv_c;
+                        if t > ws.row_ratio[i] {
+                            ws.row_ratio[i] = t;
+                        }
                     }
                 }
             }
         }
+        let mut active_row_underflow = false;
         for i in 0..n {
             if ws.row_active[i] {
                 let r = ws.row_ratio[i];
+                let inv_r = 1.0 / r;
+                if !(r > 0.0 && r.is_finite() && inv_r.is_finite()) {
+                    active_row_underflow = true;
+                    break;
+                }
                 ws.u[i] = (-r.ln()).max(0.0);
-                ws.row_ratio[i] = 1.0 / r;
+                ws.row_ratio[i] = inv_r;
             }
+        }
+        if active_row_underflow && !use_ruiz_warm {
+            force_warm_retry = true;
+            attempt = 1;
+            lap.mark("underflow_retry");
+            continue;
         }
 
         lap.mark("costs");
@@ -920,11 +1389,17 @@ fn match_direction(
                 {
                     tried_reverse = true;
                     lap.mark("forward_probe");
+                    let seed = RuizSeed {
+                        row: &ws.pre_col_scale,
+                        col: &ws.pre_row_scale,
+                    };
                     if let Ok(mut m) = match_direction(
                         &csc.transpose(),
                         options,
                         &mut Mc64Workspace::new(),
                         true,
+                        Some(seed),
+                        pool,
                     ) && m.structural_rank == n
                     {
                         std::mem::swap(&mut m.row_to_col, &mut m.col_to_row);
@@ -1936,6 +2411,8 @@ mod tests {
                 Mc64Options::default(),
                 &mut Mc64Workspace::new(),
                 true,
+                None,
+                None,
             )
             .unwrap();
             assert_eq!(rev.structural_rank, n);
@@ -1968,6 +2445,167 @@ mod tests {
                 (lp_fwd - lp_rev).abs() <= 1e-9 * (1.0 + lp_fwd.abs()),
                 "trial {trial}: forward log_prod {lp_fwd} != reverse log_prod {lp_rev}"
             );
+
+            // Seeded reverse-orientation solution on A^T using forward Ruiz scales
+            let (dr_ruiz, dc_ruiz) = crate::preproc::ruiz_equilibrate(&m);
+            let seed = RuizSeed {
+                row: &dc_ruiz,
+                col: &dr_ruiz,
+            };
+            let mut seeded_rev = match_direction(
+                &m.transpose(),
+                Mc64Options::default(),
+                &mut Mc64Workspace::new(),
+                true,
+                Some(seed),
+                None,
+            )
+            .unwrap();
+            assert_eq!(seeded_rev.structural_rank, n);
+            std::mem::swap(&mut seeded_rev.row_to_col, &mut seeded_rev.col_to_row);
+            std::mem::swap(&mut seeded_rev.row_scale, &mut seeded_rev.col_scale);
+            assert_mc64_duals(&m, &seeded_rev, 1e-11);
+            let lp_seeded = log_prod(&seeded_rev);
+            assert!(
+                (lp_fwd - lp_seeded).abs() <= 1e-9 * (1.0 + lp_fwd.abs()),
+                "trial {trial}: forward log_prod {lp_fwd} != seeded reverse log_prod {lp_seeded}"
+            );
         }
+    }
+
+    #[test]
+    fn mc64_1t_and_parallel_2t_4t_8t_bit_exact_repeatability() {
+        // Construct a zero-diagonal ill-scaled matrix with nnz >= 500_000 (50_000 * 11 = 550_000)
+        // so parallel MC64 passes (pass1, raw row maxima, Ruiz sweeps, scaled maxima, costs) run.
+        let n = 50_000usize;
+        let offsets = [1usize, 3, 7, 19, 53, 131, 311, 701, 1601, 3511, 7919];
+        let mut col_ptr = Vec::with_capacity(n + 1);
+        let mut row_idx = Vec::with_capacity(n * offsets.len());
+        let mut values = Vec::with_capacity(n * offsets.len());
+        col_ptr.push(0);
+        let mut rows_tmp = [0usize; 11];
+        for j in 0..n {
+            // Spread > 1e20 so both 1T (>1e12) and parallel (>1e18) take the warm Ruiz path.
+            let base = 10.0_f64.powf(-11.0 + 22.0 * (j as f64) / (n as f64));
+            for (idx, &off) in offsets.iter().enumerate() {
+                rows_tmp[idx] = (j + off) % n;
+            }
+            rows_tmp.sort_unstable();
+            for (idx, &r) in rows_tmp.iter().enumerate() {
+                row_idx.push(r);
+                let w = base * (1.0 + 0.17 * idx as f64) * if idx == 0 { 1e3 } else { 1.0 };
+                values.push(if (r + j) % 2 == 0 { w } else { -w });
+            }
+            col_ptr.push(row_idx.len());
+        }
+        let m = CscMatrix::new(n, n, col_ptr, row_idx, values).unwrap();
+        assert!(m.nnz() >= MC64_PAR_NNZ_THRESHOLD);
+
+        let mut ws = Mc64Workspace::new();
+        let r_none = mc64_match_and_scale_with_workspace_and_pool(
+            &m,
+            Mc64Options::default(),
+            &mut ws,
+            None,
+        )
+        .unwrap();
+        let pool1 = DagPool::new(1);
+        let r_1t = mc64_match_and_scale_with_workspace_and_pool(
+            &m,
+            Mc64Options::default(),
+            &mut ws,
+            Some(&pool1),
+        )
+        .unwrap();
+        assert_eq!(r_none, r_1t, "1T pool must match pool-less bit-for-bit");
+        assert_eq!(r_1t.structural_rank, n);
+
+        let pool2 = DagPool::new(2);
+        let r_2t = mc64_match_and_scale_with_workspace_and_pool(
+            &m,
+            Mc64Options::default(),
+            &mut ws,
+            Some(&pool2),
+        )
+        .unwrap();
+        let pool4 = DagPool::new(4);
+        let r_4t = mc64_match_and_scale_with_workspace_and_pool(
+            &m,
+            Mc64Options::default(),
+            &mut ws,
+            Some(&pool4),
+        )
+        .unwrap();
+        let pool8 = DagPool::new(8);
+        let r_8t = mc64_match_and_scale_with_workspace_and_pool(
+            &m,
+            Mc64Options::default(),
+            &mut ws,
+            Some(&pool8),
+        )
+        .unwrap();
+
+        assert_eq!(r_2t, r_1t, "2T parallel MC64 must match 1T bit-for-bit");
+        assert_eq!(r_4t, r_2t, "4T parallel MC64 must match 2T bit-for-bit");
+        assert_eq!(r_8t, r_2t, "8T parallel MC64 must match 2T bit-for-bit");
+        assert_mc64_duals(&m, &r_2t, 1e-11);
+    }
+
+    #[test]
+    fn mc64_spread_boundaries_and_forced_underflow_retry() {
+        let pool2 = DagPool::new(2);
+        let mut ws = Mc64Workspace::new();
+
+        // Test exact spread boundaries: 1e4, 1e12, 1e18 (below and above each threshold).
+        for &exp in &[3.5_f64, 4.5, 11.5, 12.5, 17.5, 18.5] {
+            let n = 40usize;
+            let mut t = TripletMatrix::new(n, n);
+            for j in 0..n {
+                let s = 10.0_f64.powf(exp * (j as f64) / ((n - 1) as f64));
+                t.push((j + 1) % n, j, s);
+                t.push((j + 7) % n, j, -0.3 * s);
+            }
+            let m = t.to_csc().unwrap();
+            let r_ser = mc64_match_and_scale_with_workspace_and_pool(
+                &m,
+                Mc64Options::default(),
+                &mut ws,
+                None,
+            )
+            .unwrap();
+            let r_par = mc64_match_and_scale_with_workspace_and_pool(
+                &m,
+                Mc64Options::default(),
+                &mut ws,
+                Some(&pool2),
+            )
+            .unwrap();
+            assert_eq!(r_ser.structural_rank, n);
+            assert_eq!(r_par.structural_rank, n);
+            assert_mc64_duals(&m, &r_ser, 1e-11);
+            assert_mc64_duals(&m, &r_par, 1e-11);
+        }
+
+        // Forced unwarmed retry when an active row max underflows (`b * inv_c == 0.0`):
+        // Row 0 only has entry 1e-200 in column 0, while column 0's max is 1e200 (ratio 1e-400 -> 0.0).
+        let mut t = TripletMatrix::new(3, 3);
+        t.push(0, 0, 1e-200);
+        t.push(1, 0, 1e200);
+        t.push(1, 1, 1e200);
+        t.push(2, 1, 1.0);
+        t.push(2, 2, 1.0);
+        t.push(1, 2, 0.5);
+        let m_underflow = t.to_csc().unwrap();
+        let r_u = mc64_match_and_scale_with_workspace_and_pool(
+            &m_underflow,
+            Mc64Options::default(),
+            &mut ws,
+            Some(&pool2),
+        )
+        .unwrap();
+        assert_eq!(r_u.structural_rank, 3);
+        assert_eq!(r_u.col_to_row, vec![0, 1, 2]);
+        assert!(r_u.row_scale.iter().all(|s| s.is_finite() && *s > 0.0));
+        assert!(r_u.col_scale.iter().all(|s| s.is_finite() && *s > 0.0));
     }
 }
