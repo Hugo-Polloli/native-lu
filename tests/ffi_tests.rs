@@ -91,7 +91,7 @@ fn test_c_abi_full_lifecycle_i32_i64_aliasing_refactor_and_errors() {
     unsafe {
         // Version & SIMD query
         let ver = CStr::from_ptr(native_lu_version()).to_str().unwrap();
-        assert_eq!(ver, "1.0.0");
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
         let simd = native_lu_simd_level();
         assert!((0..=2).contains(&simd), "unexpected simd level {simd}");
 
@@ -358,7 +358,7 @@ sys.path.insert(0, os.path.abspath("python"))
 from native_lu import _ffi
 
 # 0. Stdlib-only ctypes C-ABI smoke test (runs even on bare CI runners without numpy/scipy)
-assert _ffi.version() == "1.0.0"
+assert _ffi.version() == "1.1.0"
 assert _ffi.simd_level() in ("scalar", "avx2", "avx512")
 
 # 3x3 unsymmetric matrix with a zero diagonal:

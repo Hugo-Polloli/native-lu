@@ -1,5 +1,7 @@
 """`native-lu`: Pure-Rust, AVX-512 + multi-threaded general unsymmetric sparse LU solver."""
 
+__version__ = "1.1.0"
+
 from ._ffi import (
     NATIVE_LU_ERR_INVALID_ARGS,
     NATIVE_LU_ERR_NOT_FACTORED,
@@ -25,6 +27,7 @@ from ._ffi import (
     NativeLuStructurallySingularError,
     last_error,
     load_library,
+    loaded_library_path,
     simd_level,
     version,
 )
@@ -37,6 +40,7 @@ except ImportError:  # pragma: no cover (stdlib-only ctypes mode without numpy/s
     spsolve = None  # type: ignore[assignment]
 
 __all__ = [
+    "__version__",
     "splu",
     "spsolve",
     "factorized",
@@ -64,6 +68,7 @@ __all__ = [
     "NATIVE_LU_ERR_NOT_SUPPORTED",
     "NATIVE_LU_ERR_PANIC",
     "load_library",
+    "loaded_library_path",
     "version",
     "simd_level",
     "last_error",

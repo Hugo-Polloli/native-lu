@@ -1,0 +1,37 @@
+[project]
+name = "native-lu"
+version = "1.1.0"
+description = "Pure-Rust, zero-dependency, AVX-512 + multi-threaded general unsymmetric sparse direct LU solver (PAQ = LU)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [
+    { name = "Hugo Polloli", email = "Hugo-Polloli@users.noreply.github.com" },
+]
+keywords = ["sparse", "linear-algebra", "lu", "solver", "scipy", "avx512", "rust"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/Hugo-Polloli/native-lu"
+Repository = "https://github.com/Hugo-Polloli/native-lu"
+Changelog = "https://github.com/Hugo-Polloli/native-lu/blob/main/CHANGELOG.md"
+
+[tool.native-lu.wheel]
+package-dir = "python/native_lu"
+windows-platform-tag = "win_amd64"
+linux-platform-tag = "manylinux_2_28_x86_64"

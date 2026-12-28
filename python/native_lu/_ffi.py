@@ -222,6 +222,12 @@ def _platform_lib_names() -> List[str]:
 
 
 def _default_lib_candidates() -> List[Path]:
+    """Return shared-library search candidates in strict precedence order:
+    1. Explicit `NATIVE_LU_LIB` environment override
+    2. Bundled wheel/package `native_lu/_libs/` (and adjacent package directory)
+    3. Developer `target/release/` (and `target/debug/`) fallback
+    4. System library search (`ctypes.util.find_library`)
+    """
     names = _platform_lib_names()
     candidates: List[Path] = []
     seen: set[Path] = set()
@@ -235,21 +241,26 @@ def _default_lib_candidates() -> List[Path]:
             seen.add(rp)
             candidates.append(p)
 
+    # 1. Explicit NATIVE_LU_LIB override
     env_path = os.environ.get("NATIVE_LU_LIB")
     if env_path:
         _add(Path(env_path))
 
     here = Path(__file__).resolve().parent
+    # 2. Bundled wheel/package native_lu/_libs/ (and package root)
+    for name in names:
+        _add(here / "_libs" / name)
+        _add(here / name)
+
+    # 3. Developer target/release/ (and target/debug/) fallback
     # python/native_lu/_ffi.py -> repo root is 2 levels up
-    search_roots = [here.parent.parent, here.parent, here, Path.cwd().resolve()]
-    for base in search_roots:
+    dev_roots = [here.parent.parent, here.parent, Path.cwd().resolve()]
+    for base in dev_roots:
         for profile in ("release", "debug"):
             for name in names:
                 _add(base / "target" / profile / name)
-        for name in names:
-            _add(base / "_libs" / name)
-            _add(base / name)
 
+    # 4. System library lookup
     sys_found = ctypes.util.find_library("native_lu")
     if sys_found:
         _add(Path(sys_found))
@@ -406,6 +417,14 @@ def _get_last_error(lib: Optional[ctypes.CDLL]) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8", errors="replace")
     return str(raw)
+
+
+def loaded_library_path(
+    lib_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Path:
+    """Return the resolved filesystem path of the loaded `native_lu` shared library."""
+    lib = load_library(lib_path)
+    return Path(lib._name).resolve()
 
 
 def version(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
@@ -1016,6 +1035,7 @@ __all__ = [
     "NativeLuPanicError",
     "NativeLuSolver",
     "load_library",
+    "loaded_library_path",
     "version",
     "simd_level",
     "last_error",

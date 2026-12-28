@@ -1,0 +1,6 @@
+package_file = /tmp/wheel-verify-linux/venv/lib/python3.12/site-packages/native_lu/__init__.py
+loaded_lib   = /tmp/wheel-verify-linux/venv/lib/python3.12/site-packages/native_lu/_libs/libnative_lu.so
+pkg_version  = 1.1.0
+native_ver   = 1.1.0
+simd_level   = avx512
+WHEEL_VERIFY_OK: all 10 checks passed.

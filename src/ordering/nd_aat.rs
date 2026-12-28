@@ -955,7 +955,10 @@ fn nd_step(
             }
         }
 
-        if dense_count > 0 {
+        // Avoid reserving an oversized hub separator. If the dense
+        // trailing block alone could require more than n entries,
+        // let the normal ND partitioner place these vertices instead.
+        if dense_count > 0 && dense_count.saturating_mul(dense_count) <= g.n {
             if dense_count >= (g.n * 3) / 4 || g.n - dense_count <= 1 {
                 order_leaf(g, orig_ids, out);
                 return StepResult::Done;
@@ -4123,6 +4126,69 @@ mod tests {
             "expected interior vertex eliminated first under Halo-MD, got {} (perm={:?})",
             out[0],
             out
+        );
+    }
+
+    #[test]
+    fn test_dense_separator_sqrt_n_guard() {
+        // 120x120 grid (14400 vertices) + 130 high-degree vertices (deg = 75 > min_floor = 64).
+        // Because 130 < 1% of n = 14530, p99(deg) stays at the grid degree (thr = 64),
+        // so all 130 hubs exceed dense_thresh, yet 130^2 = 16900 > 14530 = n.
+        // The d^2 <= n guard must therefore skip bulk dense stripping rather than forcing
+        // all 130 hubs into a single trailing separator.
+        let side = 120usize;
+        let grid_n = side * side;
+        let hubs = 130usize;
+        let n = grid_n + hubs;
+        let mut edges = Vec::with_capacity(grid_n * 2 + hubs * 75);
+        for y in 0..side {
+            for x in 0..side {
+                let u = y * side + x;
+                if x + 1 < side {
+                    edges.push((u, u + 1));
+                }
+                if y + 1 < side {
+                    edges.push((u, u + side));
+                }
+            }
+        }
+        // Place each hub locally on either the left or right half of the grid with degree 75
+        // so normal ND can keep them inside their respective subdomains instead of a single
+        // 130-vertex top separator.
+        for h in 0..hubs {
+            let hub_node = grid_n + h;
+            let x_base = if h < hubs / 2 { 0 } else { side - 15 };
+            for k in 0..75 {
+                let x = x_base + (k % 15);
+                let y = (h * 3 + k / 15) % side;
+                edges.push((hub_node, y * side + x));
+            }
+        }
+        let (cp, ri) = build_symmetric_csc(n, &edges);
+        let g = Graph::from_csc(n, &cp, &ri);
+        let (thr, max_deg) = compute_dense_threshold(&g);
+        let dense_count = (0..n).filter(|&u| g.degree(u) > thr).count();
+        assert!(
+            max_deg > thr,
+            "expected hubs (max_deg={max_deg}) to exceed dense threshold (thr={thr})"
+        );
+        assert!(
+            dense_count * dense_count > n,
+            "expected dense_count^2 ({}) > n ({n})",
+            dense_count * dense_count
+        );
+
+        let p1 = compute_nested_dissection_par(n, &cp, &ri, 1);
+        let p4 = compute_nested_dissection_par(n, &cp, &ri, 4);
+        assert_bijection(&p1, n);
+        assert_eq!(p1, p4);
+
+        // If bulk dense stripping had fired, all `hubs` nodes would occupy `p1[n - hubs..]`.
+        let tail = &p1[n - hubs..];
+        let hubs_in_tail = (0..hubs).filter(|&h| tail.contains(&(grid_n + h))).count();
+        assert!(
+            hubs_in_tail < hubs,
+            "d^2 <= n guard should prevent all {hubs} hubs from being forced into the top separator"
         );
     }
 }

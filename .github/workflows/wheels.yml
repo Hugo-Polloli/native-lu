@@ -1,0 +1,114 @@
+name: Wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  wheel-windows-amd64:
+    name: Build & Verify Wheel (win_amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build portable win_amd64 wheel
+        shell: pwsh
+        run: |
+          python scripts/build_wheel.py --platform-tag win_amd64 --target-cpu x86-64 --out-dir dist
+
+      - name: Clean-venv install & verify outside repo checkout
+        shell: pwsh
+        run: |
+          $wheel = (Get-ChildItem dist\native_lu-*-py3-none-win_amd64.whl | Select-Object -First 1).FullName
+          $verify = (Resolve-Path scripts/verify_wheel.py).Path
+          $repo = (Resolve-Path .).Path
+          $tmp = Join-Path $env:RUNNER_TEMP "wheel-test-win"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          Remove-Item Env:NATIVE_LU_LIB -ErrorAction SilentlyContinue
+          Set-Location $tmp
+          python -m venv venv
+          .\venv\Scripts\python.exe -m pip install --upgrade pip
+          .\venv\Scripts\python.exe -m pip install $wheel
+          .\venv\Scripts\python.exe $verify --expected-version 1.1.0 --repo-root $repo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-win_amd64
+          path: dist/*.whl
+
+  wheel-linux-manylinux-x86_64:
+    name: Build & Verify Wheel (manylinux_2_28_x86_64)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build portable manylinux_2_28_x86_64 wheel
+        run: |
+          /opt/python/cp312-cp312/bin/python scripts/build_wheel.py \
+            --platform-tag manylinux_2_28_x86_64 \
+            --target-cpu x86-64 \
+            --out-dir dist
+
+      - name: Audit GLIBC symbol ceiling (<= 2.28)
+        run: |
+          /opt/python/cp312-cp312/bin/python - <<'PY'
+          import re, subprocess, sys, zipfile
+          from pathlib import Path
+          whl = next(Path("dist").glob("native_lu-*-py3-none-manylinux_2_28_x86_64.whl"))
+          with zipfile.ZipFile(whl) as zf:
+              data = zf.read("native_lu/_libs/libnative_lu.so")
+          tmp_so = Path("/tmp/audit_libnative_lu.so")
+          tmp_so.write_bytes(data)
+          out = subprocess.check_output(["objdump", "-T", str(tmp_so)], text=True)
+          vers = {(int(a), int(b)) for a, b in re.findall(r"GLIBC_(\d+)\.(\d+)", out)}
+          highest = max(vers) if vers else (0, 0)
+          print(f"Max GLIBC symbol version: GLIBC_{highest[0]}.{highest[1]}")
+          assert highest <= (2, 28), f"GLIBC symbol {highest} exceeds manylinux_2_28"
+          PY
+
+      - name: Clean-venv install & verify outside repo checkout
+        run: |
+          WHEEL="$(realpath dist/native_lu-*-py3-none-manylinux_2_28_x86_64.whl)"
+          VERIFY="$(realpath scripts/verify_wheel.py)"
+          REPO="$(realpath .)"
+          mkdir -p /tmp/wheel-test-linux
+          cd /tmp/wheel-test-linux
+          unset PYTHONPATH NATIVE_LU_LIB
+          /opt/python/cp312-cp312/bin/python -m venv venv
+          ./venv/bin/python -m pip install --upgrade pip
+          ./venv/bin/python -m pip install "$WHEEL"
+          ./venv/bin/python "$VERIFY" --expected-version 1.1.0 --repo-root "$REPO"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-manylinux_2_28_x86_64
+          path: dist/*.whl

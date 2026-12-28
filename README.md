@@ -6,7 +6,14 @@ Native LU is a Rust solver for real, unsymmetric sparse systems that can reuse t
 
 ## Try it in Python
 
-From the repository root, with stable Rust, Python, NumPy and SciPy installed, run `cargo build --release --offline`, then `cd python` and start Python.
+Build a self-contained wheel (bundling the portable `x86-64` Rust library with runtime AVX2/AVX-512 dispatch) and install it with `pip`:
+
+```bash
+python scripts/build_wheel.py --out-dir dist
+pip install dist/native_lu-1.1.0-py3-none-*.whl
+```
+
+Or run directly from a source checkout after `cargo build --release --offline` (`cd python` and start Python).
 
 ```python
 from native_lu import splu
@@ -17,24 +24,37 @@ with splu(A) as lu:
     print(lu.solve([5., 10.]))  # [1. 2.]
 ```
 
-For another right-hand side, call `lu.solve(b)` again inside the block. If the values change but the CSC pattern stays fixed, call `lu.refactor(A.data * 2.0)` before solving the doubled system.
+For another right-hand side, call `lu.solve(b)` again inside the block. If the values change but the CSC pattern stays fixed, call `lu.refactor(A.data * 2.0)` before solving the doubled system. See [examples/refactor.py](examples/refactor.py) and [examples/refactor.rs](examples/refactor.rs).
+
+### Changing-Values Python Refactor Benchmark (10 Solves)
+
+`benches/bench_python_refactor.py` measures 10 changing-value solves end-to-end in Python (including array updates, CSC handling, factorization/refactorization, and solve, `OPENBLAS=MKL=OMP=1`) on 4 generated 2D convection-diffusion Jacobians (`n = 2,500..90,000`) and the 22 SuiteSparse chemical-process matrices (`chem_22`):
+
+| Platform | Workload | `native_lu_refactor_8t` vs `scipy_splu_rebuild` (`G` / `W`, Wins) | `native_lu_refactor_8t` vs `native_lu_rebuild_8t` (`G` / `W`, Wins) |
+|---|---|---:|---:|
+| AMD Ryzen 7 9800X3D (Windows) | Generated Jacobian (4) | [6.92x / 9.52x](benches/results_python_refactor.csv) (`0.34s vs 3.23s`, 4/4) | 4.20x / 4.28x (4/4) |
+| AMD Ryzen 7 9800X3D (Windows) | Chemical Process (`chem_22`) | [5.83x / 12.77x](benches/results_python_refactor.csv) (`11.07s vs 141.28s`, 20/20; SciPy 2 TO) | 3.76x / 2.78x (22/22) |
+| AMD EPYC 9B45 Turin (Linux) | Generated Jacobian (4) | [8.28x / 11.89x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`0.26s vs 3.05s`, 4/4) | 4.14x / 4.62x (4/4) |
+| AMD EPYC 9B45 Turin (Linux) | Chemical Process (`chem_22`) | [6.71x / 16.11x](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (`8.51s vs 137.07s`, 20/20; SciPy 2 TO) | 3.83x / 2.90x (22/22) |
+
+On cold single-thread rebuilds (`native_lu_rebuild_1t`), SciPy SuperLU is faster on some medium sparse matrices (for example `bayer01` `705 ms` vs `1190 ms` on Ryzen), while reusing the symbolic analysis with `lu.refactor` beats SciPy on every matrix in both sets (`386 ms` 1T / `356 ms` 8T on `bayer01`).
 
 ## Eight threads against Intel oneMKL PARDISO
 
-Cold time includes analysis, factorization and one solve in FP64. Each cell gives **geometric mean / summed time ratio** on matrices both solvers passed. Both ratios divide MKL time by Native LU time. Above 1 favors Native LU.
+Cold time includes analysis, factorization and one solve in FP64 (`A + F + S`); reuse `T10` adds 10 refactors and solves (`A + F + S + 10 * (R + S)`). Each cell gives **geometric mean / summed time ratio (`G` / `W`)** on matrices both solvers passed (`mkl / native_lu`, above `1.00x` favors Native LU).
 
-| SuiteSparse set | AMD Ryzen 7 9800X3D | Intel Xeon Platinum 8581C |
-|---|---:|---:|
-| Core, 116 matrices | [1.29x / 1.05x](benches/results_116_v10.csv) · 102 pairs | [1.20x / 0.96x](benches/intel_xeon_8581c/lu_116_intel.csv) · 102 pairs |
-| Validation, 48 matrices | [1.56x / 1.26x](benches/results_heldout_v10.csv) · 42 pairs | [1.27x / 1.03x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 43 pairs |
+| SuiteSparse set | AMD Ryzen 7 9800X3D (1.0.0) | AMD EPYC 9B45 Turin (1.1.0, 8T) | Intel Xeon Platinum 8581C (1.1.0, 8T) |
+|---|---:|---:|---:|
+| Core 116 (Cold) | [1.29x / 1.05x](benches/results_116_v10.csv) · 102 pairs | [1.52x / 1.21x](benches/amd_epyc_turin/lu_116_epyc.csv) · 103 pairs | [1.27x / 1.01x](benches/intel_xeon_8581c/lu_116_intel.csv) · 102 pairs |
+| Core 116 (`T10`) | - | [1.63x / 1.39x](benches/amd_epyc_turin/lu_116_epyc.csv) · 93/103 wins | [1.23x / 1.04x](benches/intel_xeon_8581c/lu_116_intel.csv) · 67/102 wins |
+| Validation 48 (Cold) | [1.56x / 1.26x](benches/results_heldout_v10.csv) · 42 pairs | [1.57x / 1.28x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 42 pairs | [1.32x / 1.04x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 43 pairs |
+| Validation 48 (`T10`) | - | [1.52x / 1.41x](benches/amd_epyc_turin/lu_heldout48_epyc.csv) · 37/42 wins | [1.19x / 1.06x](benches/intel_xeon_8581c/lu_heldout48_intel.csv) · 26/43 wins |
 
-On Xeon Core, Native LU won 53 of 102 comparisons. MKL finished the full set of pairs sooner, 25.93 s against 27.00 s. The MKL DGEMM check showed AVX2 on Ryzen and AVX-512 on Xeon. Native LU used AVX-512 on both.
+On Intel Xeon 8581C (`MKL_VERBOSE=1` verified AVX-512 DGEMM), Native LU `1.1.0` beats MKL `iparm[23]=0` on both geometric mean and summed wall time across Core 116 (`25.79 s` vs `25.93 s` Cold, `60/102` wins; `124.59 s` vs `128.91 s` `T10`) and Validation 48 (`14.48 s` vs `15.00 s` Cold; `92.08 s` vs `97.98 s` `T10`). Against MKL's two-level parallel setting (`iparm[23]=10`), Xeon Core measured `1.29x / 1.02x` Cold (`1.22x / 1.10x` `T10`) on 91 pairs and Validation measured `1.33x / 1.07x` Cold (`1.13x / 1.11x` `T10`) on 38 pairs. On AMD Ryzen 9800X3D and AMD EPYC 9B45 Turin, MKL dispatches non-AVX-512 kernels while Native LU uses native Zen 5 AVX-512.
 
-On both CPUs Native LU reached GOLD on 113/116 Core matrices and 46/46 nonsingular Validation matrices. It rejected two singular matrices in each set and timed out on Core's `cage12`. GOLD means normwise backward error at most `1e-12`. The timing pairs use PASS at `1e-10`. An ill-conditioned system can still have large forward error.
+On all three CPUs Native LU reached GOLD (`<= 1e-12` normwise backward error) on 113/116 Core matrices and 46/46 nonsingular Validation matrices. It rejected two singular matrices in each set and timed out on Core's `cage12` at 60 s.
 
-The table uses MKL `iparm[23]=0`. Against the two-level setting (`iparm[23]=10`), Xeon Core measured 1.25x / 1.01x on 91 pairs and Validation measured 1.27x / 1.07x on 38. The validation files are distinct, though eight share a Core sparsity pattern.
-
-[Benchmark protocol](BENCHMARK_REPORT.md) · [Xeon run at `2f5ce6b`](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
+[Benchmark protocol](BENCHMARK_REPORT.md) · [AMD EPYC Turin (`1.1.0`)](benches/amd_epyc_turin/EPYC_SUMMARY.md) · [Intel Xeon (`1.1.0`)](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
 
 Authorship: the solver, tests, scripts and documentation were written by AI coding agents.
 

@@ -84,3 +84,8 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --release --offline
+
+      - name: Run refactor example
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo run --release --offline --example refactor

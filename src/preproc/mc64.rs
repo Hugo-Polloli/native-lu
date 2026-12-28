@@ -301,6 +301,17 @@ pub fn mc64_match_and_scale_with_workspace(
     options: Mc64Options,
     ws: &mut Mc64Workspace,
 ) -> Result<MatchingResult, LuError> {
+    match_direction(csc, options, ws, false)
+}
+
+// A and A^T have the same maximum-product assignment objective. Their
+// shortest augmenting paths can have very different search costs.
+fn match_direction(
+    csc: &CscMatrix,
+    options: Mc64Options,
+    ws: &mut Mc64Workspace,
+    reverse_probe: bool,
+) -> Result<MatchingResult, LuError> {
     if !csc.is_square() {
         return Err(LuError::DimensionMismatch(format!(
             "mc64 requires a square matrix, got {}x{}",
@@ -472,6 +483,7 @@ pub fn mc64_match_and_scale_with_workspace(
     }
     let scan_budget_unwarmed = (SCAN_BUDGET_FACTOR * nnz as u64).saturating_add(SCAN_BUDGET_FLOOR);
 
+    let mut tried_reverse = false;
     let mut attempt = if spread_extreme { 1u32 } else { 0u32 };
     let (matched, dead_components, use_ruiz_warm) = loop {
         let use_ruiz_warm = spread_big && attempt == 1;
@@ -887,6 +899,41 @@ pub fn mc64_match_and_scale_with_workspace(
                 let j0 = j0_u32 as usize;
                 if ws.col_match[j0] != UNMATCHED || ws.col_active_deg[j0] == 0 {
                     continue;
+                }
+                // Probe once only after the warm search has spent two full
+                // matrix scans with most augmentations still outstanding.
+                // Keep the forward state so the fallback resumes in place.
+                let scan_unit = (nnz as u64).max(SCAN_BUDGET_FLOOR);
+                if reverse_probe && edge_scans > 4 * scan_unit {
+                    return Err(LuError::NumericalBreakdown(
+                        "reverse matching probe exhausted scan budget".into(),
+                    ));
+                }
+                if !reverse_probe
+                    && !tried_reverse
+                    && use_ruiz_warm
+                    && searches * 2 < unmatched_total
+                    && edge_scans > 2 * scan_unit
+                    && dead_components.is_empty()
+                    // Approximate temporary storage guard for transpose + scratch.
+                    && nnz.saturating_mul(32).saturating_add(n.saturating_mul(320)) <= 256 << 20
+                {
+                    tried_reverse = true;
+                    lap.mark("forward_probe");
+                    if let Ok(mut m) = match_direction(
+                        &csc.transpose(),
+                        options,
+                        &mut Mc64Workspace::new(),
+                        true,
+                    ) && m.structural_rank == n
+                    {
+                        std::mem::swap(&mut m.row_to_col, &mut m.col_to_row);
+                        std::mem::swap(&mut m.row_scale, &mut m.col_scale);
+                        lap.mark("reverse_used");
+                        lap.flush();
+                        return Ok(m);
+                    }
+                    lap.mark("reverse_rejected");
                 }
                 // Early abort of the unwarmed attempt: hard cap, or linear projection of the total
                 // scan count from the average cost of the searches so far (needs >= 16 samples).
@@ -1839,5 +1886,88 @@ mod tests {
             m.nnz(),
             res.structural_rank
         );
+    }
+
+    #[test]
+    fn test_mc64_reverse_orientation_duals_and_permutations() {
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f64 = |s: &mut u64| -> f64 { (next_u64(s) >> 11) as f64 / ((1u64 << 53) as f64) };
+
+        let n = 64usize;
+        for trial in 0..8 {
+            // Build a full-rank unsymmetric matrix with extreme scaling spread and random row/col perms.
+            let mut row_perm: Vec<usize> = (0..n).collect();
+            let mut col_perm: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let r = (next_u64(&mut rng) as usize) % (i + 1);
+                row_perm.swap(i, r);
+                let c = (next_u64(&mut rng) as usize) % (i + 1);
+                col_perm.swap(i, c);
+            }
+
+            let mut t = TripletMatrix::with_capacity(n, n, n * 6);
+            for k in 0..n {
+                let base = 10.0_f64.powf(-18.0 + 36.0 * (k as f64) / (n as f64));
+                let sgn = if (k + trial) % 2 == 0 { 1.0 } else { -1.0 };
+                t.push(row_perm[k], col_perm[k], sgn * base);
+                for off in [1usize, 3, 7, 19] {
+                    let r2 = row_perm[(k + off) % n];
+                    let w2 = base * 10.0_f64.powf(-4.0 + 8.0 * next_f64(&mut rng));
+                    let s2 = if next_u64(&mut rng) & 1 == 0 { 1.0 } else { -1.0 };
+                    t.push(r2, col_perm[k], s2 * w2);
+                }
+            }
+            let m = t.to_csc().unwrap();
+
+            // Forward solution
+            let fwd = mc64_match_and_scale(&m).unwrap();
+            assert_eq!(fwd.structural_rank, n);
+            assert_mc64_duals(&m, &fwd, 1e-11);
+
+            // Reverse-orientation solution on A^T swapped back to A
+            let mut rev = match_direction(
+                &m.transpose(),
+                Mc64Options::default(),
+                &mut Mc64Workspace::new(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(rev.structural_rank, n);
+            std::mem::swap(&mut rev.row_to_col, &mut rev.col_to_row);
+            std::mem::swap(&mut rev.row_scale, &mut rev.col_scale);
+
+            // Verify permutation bijectivity and inverse consistency
+            for i in 0..n {
+                assert_eq!(rev.col_to_row[rev.row_to_col[i]], i);
+                assert_eq!(rev.row_to_col[rev.col_to_row[i]], i);
+            }
+            // Verify dual feasibility and complementary slackness on A
+            assert_mc64_duals(&m, &rev, 1e-11);
+
+            // Verify equal maximum-product assignment objective
+            let log_prod = |res: &MatchingResult| -> f64 {
+                let mut sum = 0.0;
+                for j in 0..n {
+                    let r = res.col_to_row[j];
+                    let s = m.col_ptr[j];
+                    let e = m.col_ptr[j + 1];
+                    let idx = m.row_idx[s..e].binary_search(&r).unwrap();
+                    sum += m.values[s + idx].abs().ln();
+                }
+                sum
+            };
+            let lp_fwd = log_prod(&fwd);
+            let lp_rev = log_prod(&rev);
+            assert!(
+                (lp_fwd - lp_rev).abs() <= 1e-9 * (1.0 + lp_fwd.abs()),
+                "trial {trial}: forward log_prod {lp_fwd} != reverse log_prod {lp_rev}"
+            );
+        }
     }
 }

@@ -1,0 +1,71 @@
+{
+  "cpu": "AMD EPYC 9B45",
+  "mkl_lib": "libmkl_rt.so.3",
+  "mkl_version": "Intel(R) oneAPI Math Kernel Library Version 2026.3-Product Build 20261215 for Intel(R) 64 architecture applications",
+  "mkl_verbose_header": [
+    "MKL_VERBOSE oneMKL 2026 Update 3 Product build 20261215 for Intel(R) 64 architecture Intel(R) Architecture processors, Lnx 2.70GHz lp64 intel_thread",
+    "MKL_VERBOSE oneMKL 2026 Update 3 Product build 20261215 for Intel(R) 64 architecture Intel(R) Architecture processors, Lnx 4.13GHz lp64 intel_thread"
+  ],
+  "mkl_cblas_dgemm": [
+    {
+      "threads": 1,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "median_ms": 1.274,
+      "best_ms": 1.245,
+      "median_gflops": 421.43,
+      "best_gflops": 431.15
+    },
+    {
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "median_ms": 12.097,
+      "best_ms": 12.036,
+      "median_gflops": 355.05,
+      "best_gflops": 356.83
+    },
+    {
+      "threads": 1,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "median_ms": 47.938,
+      "best_ms": 47.888,
+      "median_gflops": 358.37,
+      "best_gflops": 358.75
+    },
+    {
+      "threads": 8,
+      "m": 1024,
+      "n": 1024,
+      "k": 256,
+      "median_ms": 1.178,
+      "best_ms": 1.171,
+      "median_gflops": 455.76,
+      "best_gflops": 458.52
+    },
+    {
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 512,
+      "median_ms": 11.905,
+      "best_ms": 11.899,
+      "median_gflops": 360.78,
+      "best_gflops": 360.96
+    },
+    {
+      "threads": 8,
+      "m": 2048,
+      "n": 2048,
+      "k": 2048,
+      "median_ms": 48.057,
+      "best_ms": 47.91,
+      "median_gflops": 357.49,
+      "best_gflops": 358.59
+    }
+  ]
+}

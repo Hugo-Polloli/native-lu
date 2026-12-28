@@ -5,7 +5,10 @@ Byte Order:                              Little Endian
 CPU(s):                                  16
 On-line CPU(s) list:                     0-15
 Vendor ID:                               GenuineIntel
+BIOS Vendor ID:                          Google
 Model name:                              INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+BIOS Model name:                           CPU @ 2.0GHz
+BIOS CPU family:                         1
 CPU family:                              6
 Model:                                   207
 Thread(s) per core:                      2
