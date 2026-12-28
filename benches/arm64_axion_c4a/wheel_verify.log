@@ -1,0 +1,13 @@
+package_file = /tmp/wheel-verify-arm64/venv/lib/python3.12/site-packages/native_lu/__init__.py
+loaded_lib   = /tmp/wheel-verify-arm64/venv/lib/python3.12/site-packages/native_lu/_libs/libnative_lu.so
+pkg_version  = 1.1.0
+native_ver   = 1.1.0
+simd_level   = neon
+WHEEL_VERIFY_OK: all 10 checks passed.
+step 0 (initial factor): n=1024 nnz=4992 berr=1.590e-16
+step 1 (refactor 1D data): n=1024 nnz=4992 berr=1.444e-16
+step 2 (refactor CSC mat): n=1024 nnz=4992 berr=2.336e-16
+step 3 (refactor 1D data): n=1024 nnz=4992 berr=2.668e-16
+step 4 (refactor CSC mat): n=1024 nnz=4992 berr=2.203e-16
+step 5 (refactor 1D data): n=1024 nnz=4992 berr=3.788e-16
+OK: initial solve and 5 changing-value refactors all achieved berr <= 1e-12.

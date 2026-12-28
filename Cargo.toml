@@ -13,6 +13,9 @@ crate-type = ["rlib", "cdylib"]
 name = "native-lu-bench"
 path = "src/bin/bench_cli.rs"
 
+[features]
+bench-force-scalar = []
+
 [dependencies]
 
 [profile.release]

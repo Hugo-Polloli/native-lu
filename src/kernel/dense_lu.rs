@@ -77,6 +77,10 @@ fn argmax_abs_f64(level: SimdLevel, s: &[f64]) -> (usize, f64) {
     if level == SimdLevel::Avx512 && s.len() >= 16 {
         return unsafe { simd_f64::argmax_abs_avx512(s) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 8 {
+        return unsafe { neon_f64::argmax_abs_neon(s) };
+    }
     let _ = level;
     let mut best_i = 0usize;
     let mut best_v = -1.0f64;
@@ -101,6 +105,10 @@ fn max_abs_f64(level: SimdLevel, s: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if level == SimdLevel::Avx512 && s.len() >= 8 {
         return unsafe { simd_f64::max_abs_avx512(s) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 8 {
+        return unsafe { neon_f64::max_abs_neon(s) };
     }
     let _ = level;
     let mut m = 0.0f64;
@@ -133,6 +141,11 @@ fn scale_slice_f64(level: SimdLevel, s: &mut [f64], alpha: f64) {
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 4 {
+        unsafe { neon_f64::scale_neon(s, alpha) };
+        return;
+    }
     let _ = level;
     for x in s.iter_mut() {
         *x *= alpha;
@@ -155,6 +168,11 @@ unsafe fn axpy_sub_f64(level: SimdLevel, len: usize, alpha: f64, x: *const f64, 
             return;
         }
         _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && len >= 4 {
+        unsafe { neon_f64::axpy_sub_neon(len, alpha, x, y) };
+        return;
     }
     let _ = level;
     for i in 0..len {
@@ -179,6 +197,10 @@ unsafe fn dot_f64(level: SimdLevel, len: usize, a: *const f64, b: *const f64) ->
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && len >= 4 {
+        return unsafe { neon_f64::dot_neon(len, a, b) };
+    }
     let _ = level;
     let mut s = 0.0f64;
     for i in 0..len {
@@ -197,6 +219,10 @@ fn argmax_abs_f32(level: SimdLevel, s: &[f32]) -> (usize, f32) {
     #[cfg(target_arch = "x86_64")]
     if level == SimdLevel::Avx512 && s.len() >= 32 {
         return unsafe { simd_f32::argmax_abs_avx512(s) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 16 {
+        return unsafe { neon_f32::argmax_abs_neon(s) };
     }
     let _ = level;
     let mut best_i = 0usize;
@@ -222,6 +248,10 @@ fn max_abs_f32(level: SimdLevel, s: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if level == SimdLevel::Avx512 && s.len() >= 16 {
         return unsafe { simd_f32::max_abs_avx512(s) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 16 {
+        return unsafe { neon_f32::max_abs_neon(s) };
     }
     let _ = level;
     let mut m = 0.0f32;
@@ -254,6 +284,11 @@ fn scale_slice_f32(level: SimdLevel, s: &mut [f32], alpha: f32) {
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && s.len() >= 8 {
+        unsafe { neon_f32::scale_neon(s, alpha) };
+        return;
+    }
     let _ = level;
     for x in s.iter_mut() {
         *x *= alpha;
@@ -276,6 +311,11 @@ unsafe fn axpy_sub_f32(level: SimdLevel, len: usize, alpha: f32, x: *const f32, 
             return;
         }
         _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && len >= 8 {
+        unsafe { neon_f32::axpy_sub_neon(len, alpha, x, y) };
+        return;
     }
     let _ = level;
     for i in 0..len {
@@ -300,6 +340,10 @@ unsafe fn dot_f32(level: SimdLevel, len: usize, a: *const f32, b: *const f32) ->
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && len >= 8 {
+        return unsafe { neon_f32::dot_neon(len, a, b) };
+    }
     let _ = level;
     let mut s = 0.0f32;
     for i in 0..len {
@@ -308,6 +352,605 @@ unsafe fn dot_f32(level: SimdLevel, len: usize, a: *const f32, b: *const f32) ->
         }
     }
     s
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_f64 {
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn max_abs_neon(s: &[f64]) -> f64 {
+        unsafe {
+            let ptr = s.as_ptr();
+            let len = s.len();
+            let v_inf = vdupq_n_f64(f64::INFINITY);
+            let mut vmax0 = vdupq_n_f64(0.0);
+            let mut vmax1 = vdupq_n_f64(0.0);
+            let mut all_finite: u64 = u64::MAX;
+
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let a0 = vabsq_f64(vld1q_f64(ptr.add(i)));
+                let a1 = vabsq_f64(vld1q_f64(ptr.add(i + 2)));
+                let f0 = vcltq_f64(a0, v_inf);
+                let f1 = vcltq_f64(a1, v_inf);
+                let f = vandq_u64(f0, f1);
+                all_finite &= vgetq_lane_u64::<0>(f) & vgetq_lane_u64::<1>(f);
+                vmax0 = vmaxq_f64(vmax0, a0);
+                vmax1 = vmaxq_f64(vmax1, a1);
+                i += 4;
+            }
+            while i + 2 <= len {
+                let a0 = vabsq_f64(vld1q_f64(ptr.add(i)));
+                let f0 = vcltq_f64(a0, v_inf);
+                all_finite &= vgetq_lane_u64::<0>(f0) & vgetq_lane_u64::<1>(f0);
+                vmax0 = vmaxq_f64(vmax0, a0);
+                i += 2;
+            }
+            if all_finite != u64::MAX {
+                return f64::NAN;
+            }
+            let vm = vmaxq_f64(vmax0, vmax1);
+            let mut m = vgetq_lane_f64::<0>(vm).max(vgetq_lane_f64::<1>(vm));
+            while i < len {
+                let v = (*ptr.add(i)).abs();
+                if !v.is_finite() {
+                    return f64::NAN;
+                }
+                if v > m {
+                    m = v;
+                }
+                i += 1;
+            }
+            m
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn argmax_abs_neon(s: &[f64]) -> (usize, f64) {
+        let m = unsafe { max_abs_neon(s) };
+        if !m.is_finite() {
+            let mut best_i = 0usize;
+            let mut best_v = -1.0f64;
+            for (i, &x) in s.iter().enumerate() {
+                let v = x.abs();
+                if !v.is_finite() {
+                    return (i, f64::NAN);
+                }
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return (best_i, best_v.max(0.0));
+        }
+        unsafe {
+            let ptr = s.as_ptr();
+            let len = s.len();
+            let vm = vdupq_n_f64(m);
+            let mut i = 0usize;
+            while i + 2 <= len {
+                let a = vabsq_f64(vld1q_f64(ptr.add(i)));
+                let eq = vceqq_f64(a, vm);
+                if (vgetq_lane_u64::<0>(eq) | vgetq_lane_u64::<1>(eq)) != 0 {
+                    if vgetq_lane_u64::<0>(eq) != 0 {
+                        return (i, m);
+                    }
+                    return (i + 1, m);
+                }
+                i += 2;
+            }
+            while i < len {
+                if (*ptr.add(i)).abs() == m {
+                    return (i, m);
+                }
+                i += 1;
+            }
+        }
+        (0, m)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn scale_neon(s: &mut [f64], alpha: f64) {
+        unsafe {
+            let ptr = s.as_mut_ptr();
+            let len = s.len();
+            let va = vdupq_n_f64(alpha);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                vst1q_f64(ptr.add(i), vmulq_f64(vld1q_f64(ptr.add(i)), va));
+                vst1q_f64(ptr.add(i + 2), vmulq_f64(vld1q_f64(ptr.add(i + 2)), va));
+                vst1q_f64(ptr.add(i + 4), vmulq_f64(vld1q_f64(ptr.add(i + 4)), va));
+                vst1q_f64(ptr.add(i + 6), vmulq_f64(vld1q_f64(ptr.add(i + 6)), va));
+                i += 8;
+            }
+            while i + 2 <= len {
+                vst1q_f64(ptr.add(i), vmulq_f64(vld1q_f64(ptr.add(i)), va));
+                i += 2;
+            }
+            if i < len {
+                *ptr.add(i) *= alpha;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn axpy_sub_neon(len: usize, alpha: f64, x: *const f64, y: *mut f64) {
+        unsafe {
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let y0 = vfmsq_n_f64(vld1q_f64(y.add(i)), vld1q_f64(x.add(i)), alpha);
+                let y1 = vfmsq_n_f64(vld1q_f64(y.add(i + 2)), vld1q_f64(x.add(i + 2)), alpha);
+                let y2 = vfmsq_n_f64(vld1q_f64(y.add(i + 4)), vld1q_f64(x.add(i + 4)), alpha);
+                let y3 = vfmsq_n_f64(vld1q_f64(y.add(i + 6)), vld1q_f64(x.add(i + 6)), alpha);
+                vst1q_f64(y.add(i), y0);
+                vst1q_f64(y.add(i + 2), y1);
+                vst1q_f64(y.add(i + 4), y2);
+                vst1q_f64(y.add(i + 6), y3);
+                i += 8;
+            }
+            while i + 2 <= len {
+                let y0 = vfmsq_n_f64(vld1q_f64(y.add(i)), vld1q_f64(x.add(i)), alpha);
+                vst1q_f64(y.add(i), y0);
+                i += 2;
+            }
+            if i < len {
+                *y.add(i) = (-alpha).mul_add(*x.add(i), *y.add(i));
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_neon(len: usize, a: *const f64, b: *const f64) -> f64 {
+        unsafe {
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut acc2 = vdupq_n_f64(0.0);
+            let mut acc3 = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                acc0 = vfmaq_f64(acc0, vld1q_f64(a.add(i)), vld1q_f64(b.add(i)));
+                acc1 = vfmaq_f64(acc1, vld1q_f64(a.add(i + 2)), vld1q_f64(b.add(i + 2)));
+                acc2 = vfmaq_f64(acc2, vld1q_f64(a.add(i + 4)), vld1q_f64(b.add(i + 4)));
+                acc3 = vfmaq_f64(acc3, vld1q_f64(a.add(i + 6)), vld1q_f64(b.add(i + 6)));
+                i += 8;
+            }
+            while i + 2 <= len {
+                acc0 = vfmaq_f64(acc0, vld1q_f64(a.add(i)), vld1q_f64(b.add(i)));
+                i += 2;
+            }
+            let sum_v = vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3));
+            let mut s = vgetq_lane_f64::<0>(sum_v) + vgetq_lane_f64::<1>(sum_v);
+            if i < len {
+                s = (*a.add(i)).mul_add(*b.add(i), s);
+            }
+            s
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dgemv_n_sub_neon(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        x: *const f64,
+        y: *mut f64,
+    ) {
+        unsafe {
+            let mut cols: [*const f64; 4] = [std::ptr::null(); 4];
+            let mut xs: [f64; 4] = [0.0; 4];
+            let mut count = 0usize;
+
+            for j in 0..n {
+                let xj = *x.add(j);
+                if xj == 0.0 {
+                    continue;
+                }
+                cols[count] = a.add(j * lda);
+                xs[count] = xj;
+                count += 1;
+                if count == 4 {
+                    let (a0, a1, a2, a3) = (cols[0], cols[1], cols[2], cols[3]);
+                    let (x0, x1, x2, x3) = (xs[0], xs[1], xs[2], xs[3]);
+                    let mut i = 0usize;
+                    while i + 4 <= m {
+                        let mut y0 = vld1q_f64(y.add(i));
+                        let mut y1 = vld1q_f64(y.add(i + 2));
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a0.add(i)), x0);
+                        y1 = vfmsq_n_f64(y1, vld1q_f64(a0.add(i + 2)), x0);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a1.add(i)), x1);
+                        y1 = vfmsq_n_f64(y1, vld1q_f64(a1.add(i + 2)), x1);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a2.add(i)), x2);
+                        y1 = vfmsq_n_f64(y1, vld1q_f64(a2.add(i + 2)), x2);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a3.add(i)), x3);
+                        y1 = vfmsq_n_f64(y1, vld1q_f64(a3.add(i + 2)), x3);
+                        vst1q_f64(y.add(i), y0);
+                        vst1q_f64(y.add(i + 2), y1);
+                        i += 4;
+                    }
+                    while i + 2 <= m {
+                        let mut y0 = vld1q_f64(y.add(i));
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a0.add(i)), x0);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a1.add(i)), x1);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a2.add(i)), x2);
+                        y0 = vfmsq_n_f64(y0, vld1q_f64(a3.add(i)), x3);
+                        vst1q_f64(y.add(i), y0);
+                        i += 2;
+                    }
+                    if i < m {
+                        let mut yi = *y.add(i);
+                        yi = (-x0).mul_add(*a0.add(i), yi);
+                        yi = (-x1).mul_add(*a1.add(i), yi);
+                        yi = (-x2).mul_add(*a2.add(i), yi);
+                        yi = (-x3).mul_add(*a3.add(i), yi);
+                        *y.add(i) = yi;
+                    }
+                    count = 0;
+                }
+            }
+            for c in 0..count {
+                axpy_sub_neon(m, xs[c], cols[c], y);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dgemv_t_sub_neon(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        x: *const f64,
+        y: *mut f64,
+    ) {
+        unsafe {
+            let mut j = 0usize;
+            while j + 4 <= n {
+                let a0 = a.add(j * lda);
+                let a1 = a.add((j + 1) * lda);
+                let a2 = a.add((j + 2) * lda);
+                let a3 = a.add((j + 3) * lda);
+                let mut acc0 = vdupq_n_f64(0.0);
+                let mut acc1 = vdupq_n_f64(0.0);
+                let mut acc2 = vdupq_n_f64(0.0);
+                let mut acc3 = vdupq_n_f64(0.0);
+                let mut i = 0usize;
+                while i + 2 <= m {
+                    let xv = vld1q_f64(x.add(i));
+                    acc0 = vfmaq_f64(acc0, vld1q_f64(a0.add(i)), xv);
+                    acc1 = vfmaq_f64(acc1, vld1q_f64(a1.add(i)), xv);
+                    acc2 = vfmaq_f64(acc2, vld1q_f64(a2.add(i)), xv);
+                    acc3 = vfmaq_f64(acc3, vld1q_f64(a3.add(i)), xv);
+                    i += 2;
+                }
+                let mut s0 = vgetq_lane_f64::<0>(acc0) + vgetq_lane_f64::<1>(acc0);
+                let mut s1 = vgetq_lane_f64::<0>(acc1) + vgetq_lane_f64::<1>(acc1);
+                let mut s2 = vgetq_lane_f64::<0>(acc2) + vgetq_lane_f64::<1>(acc2);
+                let mut s3 = vgetq_lane_f64::<0>(acc3) + vgetq_lane_f64::<1>(acc3);
+                if i < m {
+                    let xi = *x.add(i);
+                    s0 = (*a0.add(i)).mul_add(xi, s0);
+                    s1 = (*a1.add(i)).mul_add(xi, s1);
+                    s2 = (*a2.add(i)).mul_add(xi, s2);
+                    s3 = (*a3.add(i)).mul_add(xi, s3);
+                }
+                *y.add(j) -= s0;
+                *y.add(j + 1) -= s1;
+                *y.add(j + 2) -= s2;
+                *y.add(j + 3) -= s3;
+                j += 4;
+            }
+            while j < n {
+                *y.add(j) -= dot_neon(m, a.add(j * lda), x);
+                j += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_f32 {
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn max_abs_neon(s: &[f32]) -> f32 {
+        unsafe {
+            let ptr = s.as_ptr();
+            let len = s.len();
+            let v_inf = vdupq_n_f32(f32::INFINITY);
+            let mut vmax0 = vdupq_n_f32(0.0);
+            let mut vmax1 = vdupq_n_f32(0.0);
+            let mut all_finite: u32 = u32::MAX;
+
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let a0 = vabsq_f32(vld1q_f32(ptr.add(i)));
+                let a1 = vabsq_f32(vld1q_f32(ptr.add(i + 4)));
+                let f = vandq_u32(vcltq_f32(a0, v_inf), vcltq_f32(a1, v_inf));
+                all_finite &= vminvq_u32(f);
+                vmax0 = vmaxq_f32(vmax0, a0);
+                vmax1 = vmaxq_f32(vmax1, a1);
+                i += 8;
+            }
+            while i + 4 <= len {
+                let a0 = vabsq_f32(vld1q_f32(ptr.add(i)));
+                let f0 = vcltq_f32(a0, v_inf);
+                all_finite &= vminvq_u32(f0);
+                vmax0 = vmaxq_f32(vmax0, a0);
+                i += 4;
+            }
+            if all_finite != u32::MAX {
+                return f32::NAN;
+            }
+            let vm = vmaxq_f32(vmax0, vmax1);
+            let mut m = vmaxvq_f32(vm);
+            while i < len {
+                let v = (*ptr.add(i)).abs();
+                if !v.is_finite() {
+                    return f32::NAN;
+                }
+                if v > m {
+                    m = v;
+                }
+                i += 1;
+            }
+            m
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn argmax_abs_neon(s: &[f32]) -> (usize, f32) {
+        let m = unsafe { max_abs_neon(s) };
+        if !m.is_finite() {
+            let mut best_i = 0usize;
+            let mut best_v = -1.0f32;
+            for (i, &x) in s.iter().enumerate() {
+                let v = x.abs();
+                if !v.is_finite() {
+                    return (i, f32::NAN);
+                }
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return (best_i, best_v.max(0.0));
+        }
+        unsafe {
+            let ptr = s.as_ptr();
+            let len = s.len();
+            let vm = vdupq_n_f32(m);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let a = vabsq_f32(vld1q_f32(ptr.add(i)));
+                let eq = vceqq_f32(a, vm);
+                if vmaxvq_u32(eq) != 0 {
+                    if vgetq_lane_u32::<0>(eq) != 0 {
+                        return (i, m);
+                    }
+                    if vgetq_lane_u32::<1>(eq) != 0 {
+                        return (i + 1, m);
+                    }
+                    if vgetq_lane_u32::<2>(eq) != 0 {
+                        return (i + 2, m);
+                    }
+                    return (i + 3, m);
+                }
+                i += 4;
+            }
+            while i < len {
+                if (*ptr.add(i)).abs() == m {
+                    return (i, m);
+                }
+                i += 1;
+            }
+        }
+        (0, m)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn scale_neon(s: &mut [f32], alpha: f32) {
+        unsafe {
+            let ptr = s.as_mut_ptr();
+            let len = s.len();
+            let va = vdupq_n_f32(alpha);
+            let mut i = 0usize;
+            while i + 16 <= len {
+                vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), va));
+                vst1q_f32(ptr.add(i + 4), vmulq_f32(vld1q_f32(ptr.add(i + 4)), va));
+                vst1q_f32(ptr.add(i + 8), vmulq_f32(vld1q_f32(ptr.add(i + 8)), va));
+                vst1q_f32(ptr.add(i + 12), vmulq_f32(vld1q_f32(ptr.add(i + 12)), va));
+                i += 16;
+            }
+            while i + 4 <= len {
+                vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), va));
+                i += 4;
+            }
+            while i < len {
+                *ptr.add(i) *= alpha;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn axpy_sub_neon(len: usize, alpha: f32, x: *const f32, y: *mut f32) {
+        unsafe {
+            let mut i = 0usize;
+            while i + 16 <= len {
+                let y0 = vfmsq_n_f32(vld1q_f32(y.add(i)), vld1q_f32(x.add(i)), alpha);
+                let y1 = vfmsq_n_f32(vld1q_f32(y.add(i + 4)), vld1q_f32(x.add(i + 4)), alpha);
+                let y2 = vfmsq_n_f32(vld1q_f32(y.add(i + 8)), vld1q_f32(x.add(i + 8)), alpha);
+                let y3 = vfmsq_n_f32(vld1q_f32(y.add(i + 12)), vld1q_f32(x.add(i + 12)), alpha);
+                vst1q_f32(y.add(i), y0);
+                vst1q_f32(y.add(i + 4), y1);
+                vst1q_f32(y.add(i + 8), y2);
+                vst1q_f32(y.add(i + 12), y3);
+                i += 16;
+            }
+            while i + 4 <= len {
+                let y0 = vfmsq_n_f32(vld1q_f32(y.add(i)), vld1q_f32(x.add(i)), alpha);
+                vst1q_f32(y.add(i), y0);
+                i += 4;
+            }
+            while i < len {
+                *y.add(i) = (-alpha).mul_add(*x.add(i), *y.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_neon(len: usize, a: *const f32, b: *const f32) -> f32 {
+        unsafe {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 16 <= len {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, vld1q_f32(a.add(i + 8)), vld1q_f32(b.add(i + 8)));
+                acc3 = vfmaq_f32(acc3, vld1q_f32(a.add(i + 12)), vld1q_f32(b.add(i + 12)));
+                i += 16;
+            }
+            while i + 4 <= len {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+                i += 4;
+            }
+            let sum_v = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+            let mut s = vaddvq_f32(sum_v);
+            while i < len {
+                s = (*a.add(i)).mul_add(*b.add(i), s);
+                i += 1;
+            }
+            s
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn sgemv_n_sub_neon(
+        m: usize,
+        n: usize,
+        a: *const f32,
+        lda: usize,
+        x: *const f32,
+        y: *mut f32,
+    ) {
+        unsafe {
+            let mut cols: [*const f32; 4] = [std::ptr::null(); 4];
+            let mut xs: [f32; 4] = [0.0; 4];
+            let mut count = 0usize;
+
+            for j in 0..n {
+                let xj = *x.add(j);
+                if xj == 0.0 {
+                    continue;
+                }
+                cols[count] = a.add(j * lda);
+                xs[count] = xj;
+                count += 1;
+                if count == 4 {
+                    let (a0, a1, a2, a3) = (cols[0], cols[1], cols[2], cols[3]);
+                    let (x0, x1, x2, x3) = (xs[0], xs[1], xs[2], xs[3]);
+                    let mut i = 0usize;
+                    while i + 8 <= m {
+                        let mut y0 = vld1q_f32(y.add(i));
+                        let mut y1 = vld1q_f32(y.add(i + 4));
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a0.add(i)), x0);
+                        y1 = vfmsq_n_f32(y1, vld1q_f32(a0.add(i + 4)), x0);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a1.add(i)), x1);
+                        y1 = vfmsq_n_f32(y1, vld1q_f32(a1.add(i + 4)), x1);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a2.add(i)), x2);
+                        y1 = vfmsq_n_f32(y1, vld1q_f32(a2.add(i + 4)), x2);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a3.add(i)), x3);
+                        y1 = vfmsq_n_f32(y1, vld1q_f32(a3.add(i + 4)), x3);
+                        vst1q_f32(y.add(i), y0);
+                        vst1q_f32(y.add(i + 4), y1);
+                        i += 8;
+                    }
+                    while i + 4 <= m {
+                        let mut y0 = vld1q_f32(y.add(i));
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a0.add(i)), x0);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a1.add(i)), x1);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a2.add(i)), x2);
+                        y0 = vfmsq_n_f32(y0, vld1q_f32(a3.add(i)), x3);
+                        vst1q_f32(y.add(i), y0);
+                        i += 4;
+                    }
+                    while i < m {
+                        let mut yi = *y.add(i);
+                        yi = (-x0).mul_add(*a0.add(i), yi);
+                        yi = (-x1).mul_add(*a1.add(i), yi);
+                        yi = (-x2).mul_add(*a2.add(i), yi);
+                        yi = (-x3).mul_add(*a3.add(i), yi);
+                        *y.add(i) = yi;
+                        i += 1;
+                    }
+                    count = 0;
+                }
+            }
+            for c in 0..count {
+                axpy_sub_neon(m, xs[c], cols[c], y);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn sgemv_t_sub_neon(
+        m: usize,
+        n: usize,
+        a: *const f32,
+        lda: usize,
+        x: *const f32,
+        y: *mut f32,
+    ) {
+        unsafe {
+            let mut j = 0usize;
+            while j + 4 <= n {
+                let a0 = a.add(j * lda);
+                let a1 = a.add((j + 1) * lda);
+                let a2 = a.add((j + 2) * lda);
+                let a3 = a.add((j + 3) * lda);
+                let mut acc0 = vdupq_n_f32(0.0);
+                let mut acc1 = vdupq_n_f32(0.0);
+                let mut acc2 = vdupq_n_f32(0.0);
+                let mut acc3 = vdupq_n_f32(0.0);
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    let xv = vld1q_f32(x.add(i));
+                    acc0 = vfmaq_f32(acc0, vld1q_f32(a0.add(i)), xv);
+                    acc1 = vfmaq_f32(acc1, vld1q_f32(a1.add(i)), xv);
+                    acc2 = vfmaq_f32(acc2, vld1q_f32(a2.add(i)), xv);
+                    acc3 = vfmaq_f32(acc3, vld1q_f32(a3.add(i)), xv);
+                    i += 4;
+                }
+                let mut s0 = vaddvq_f32(acc0);
+                let mut s1 = vaddvq_f32(acc1);
+                let mut s2 = vaddvq_f32(acc2);
+                let mut s3 = vaddvq_f32(acc3);
+                while i < m {
+                    let xi = *x.add(i);
+                    s0 = (*a0.add(i)).mul_add(xi, s0);
+                    s1 = (*a1.add(i)).mul_add(xi, s1);
+                    s2 = (*a2.add(i)).mul_add(xi, s2);
+                    s3 = (*a3.add(i)).mul_add(xi, s3);
+                    i += 1;
+                }
+                *y.add(j) -= s0;
+                *y.add(j + 1) -= s1;
+                *y.add(j + 2) -= s2;
+                *y.add(j + 3) -= s3;
+                j += 4;
+            }
+            while j < n {
+                *y.add(j) -= dot_neon(m, a.add(j * lda), x);
+                j += 1;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1666,6 +2309,11 @@ unsafe fn dgemv_n_sub_raw(
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && m >= 4 {
+        unsafe { neon_f64::dgemv_n_sub_neon(m, n, a, lda, x, y) };
+        return;
+    }
     for j in 0..n {
         let xj = unsafe { *x.add(j) };
         if xj != 0.0 {
@@ -1830,6 +2478,11 @@ unsafe fn dgemv_t_sub_raw(
             return;
         }
         _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && m >= 4 {
+        unsafe { neon_f64::dgemv_t_sub_neon(m, n, a, lda, x, y) };
+        return;
     }
     for j in 0..n {
         unsafe {
@@ -3594,6 +4247,11 @@ unsafe fn sgemv_n_sub_raw(
         unsafe { simd_f32::sgemv_n_sub_avx512(m, n, a, lda, x, y) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && m >= 8 {
+        unsafe { neon_f32::sgemv_n_sub_neon(m, n, a, lda, x, y) };
+        return;
+    }
     for j in 0..n {
         let xj = unsafe { *x.add(j) };
         if xj != 0.0 {
@@ -3629,6 +4287,11 @@ unsafe fn sgemv_t_sub_raw(
     #[cfg(target_arch = "x86_64")]
     if level == SimdLevel::Avx512 && m >= 16 {
         unsafe { simd_f32::sgemv_t_sub_avx512(m, n, a, lda, x, y) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && m >= 8 {
+        unsafe { neon_f32::sgemv_t_sub_neon(m, n, a, lda, x, y) };
         return;
     }
     for j in 0..n {

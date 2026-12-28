@@ -15,7 +15,7 @@ use std::process;
 use std::time::Instant;
 
 use native_lu::ffi::c_api::{
-    NATIVE_LU_SIMD_AVX2, NATIVE_LU_SIMD_AVX512, detect_simd_level,
+    NATIVE_LU_SIMD_AVX2, NATIVE_LU_SIMD_AVX512, NATIVE_LU_SIMD_NEON, detect_simd_level,
 };
 use native_lu::{
     BtfMode, CscMatrix, LuOptions, LuSolver, OrderingStrategy, PrecisionMode, ScalingMode,
@@ -279,6 +279,7 @@ fn simd_name() -> &'static str {
     match detect_simd_level() {
         NATIVE_LU_SIMD_AVX512 => "avx512",
         NATIVE_LU_SIMD_AVX2 => "avx2",
+        NATIVE_LU_SIMD_NEON => "neon",
         _ => "scalar",
     }
 }

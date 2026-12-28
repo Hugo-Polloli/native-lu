@@ -52,6 +52,7 @@ pub const NATIVE_LU_PRECISION_FP32_IR: i32 = 1;
 pub const NATIVE_LU_SIMD_SCALAR: i32 = 0;
 pub const NATIVE_LU_SIMD_AVX2: i32 = 1;
 pub const NATIVE_LU_SIMD_AVX512: i32 = 2;
+pub const NATIVE_LU_SIMD_NEON: i32 = 3;
 
 /// Upper bound on `num_threads` accepted across FFI to prevent OS thread exhaustion.
 pub const NATIVE_LU_MAX_THREADS: i32 = 1024;
@@ -146,13 +147,14 @@ fn ffi_guard<F: FnOnce() -> FfiResult>(f: F) -> i32 {
     }
 }
 
-/// Detect runtime CPU SIMD level (`0 = Scalar`, `1 = AVX2`, `2 = AVX-512`),
+/// Detect runtime CPU SIMD level (`0 = Scalar`, `1 = AVX2`, `2 = AVX-512`, `3 = NEON`),
 /// delegating directly to `crate::kernel::active_simd_level()` so reported SIMD
 /// matches actual kernel dispatch.
 pub fn detect_simd_level() -> i32 {
     match active_simd_level() {
         SimdLevel::Avx512 => NATIVE_LU_SIMD_AVX512,
         SimdLevel::Avx2 => NATIVE_LU_SIMD_AVX2,
+        SimdLevel::Neon => NATIVE_LU_SIMD_NEON,
         SimdLevel::Scalar => NATIVE_LU_SIMD_SCALAR,
     }
 }
@@ -1410,6 +1412,7 @@ mod tests {
         let expected_simd = match active_simd_level() {
             SimdLevel::Avx512 => NATIVE_LU_SIMD_AVX512,
             SimdLevel::Avx2 => NATIVE_LU_SIMD_AVX2,
+            SimdLevel::Neon => NATIVE_LU_SIMD_NEON,
             SimdLevel::Scalar => NATIVE_LU_SIMD_SCALAR,
         };
         assert_eq!(native_lu_simd_level(), expected_simd);

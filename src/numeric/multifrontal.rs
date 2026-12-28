@@ -3302,12 +3302,55 @@ fn add_contiguous(dst: *mut f64, src: *const f64, len: usize, simd: SimdLevel) {
         SimdLevel::Avx512 => unsafe { add_contiguous_avx512(dst, src, len) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { add_contiguous_avx2(dst, src, len) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { add_contiguous_neon(dst, src, len) },
         _ => {
             for k in 0..len {
                 unsafe {
                     *dst.add(k) += *src.add(k);
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_contiguous_neon(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
+    use std::arch::aarch64::{vaddq_f64, vld1q_f64, vst1q_f64};
+
+    while len >= 8 {
+        unsafe {
+            let d0 = vld1q_f64(dst);
+            let d1 = vld1q_f64(dst.add(2));
+            let d2 = vld1q_f64(dst.add(4));
+            let d3 = vld1q_f64(dst.add(6));
+            let s0 = vld1q_f64(src);
+            let s1 = vld1q_f64(src.add(2));
+            let s2 = vld1q_f64(src.add(4));
+            let s3 = vld1q_f64(src.add(6));
+            vst1q_f64(dst, vaddq_f64(d0, s0));
+            vst1q_f64(dst.add(2), vaddq_f64(d1, s1));
+            vst1q_f64(dst.add(4), vaddq_f64(d2, s2));
+            vst1q_f64(dst.add(6), vaddq_f64(d3, s3));
+            dst = dst.add(8);
+            src = src.add(8);
+        }
+        len -= 8;
+    }
+    while len >= 2 {
+        unsafe {
+            let d0 = vld1q_f64(dst);
+            let s0 = vld1q_f64(src);
+            vst1q_f64(dst, vaddq_f64(d0, s0));
+            dst = dst.add(2);
+            src = src.add(2);
+        }
+        len -= 2;
+    }
+    if len > 0 {
+        unsafe {
+            *dst += *src;
         }
     }
 }

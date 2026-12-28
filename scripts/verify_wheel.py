@@ -40,6 +40,7 @@ def normwise_berr(A: sp.spmatrix, x: np.ndarray, b: np.ndarray) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify an installed native-lu wheel.")
     ap.add_argument("--expected-version", default="1.1.0")
+    ap.add_argument("--expected-simd", default="", help="Optional required simd_level() value (e.g. neon)")
     ap.add_argument("--repo-root", default="", help="Optional repo root that must NOT be loaded")
     args = ap.parse_args()
 
@@ -72,6 +73,8 @@ def main() -> int:
 
     assert pkg_ver == args.expected_version, f"pkg version {pkg_ver} != {args.expected_version}"
     assert nat_ver == args.expected_version, f"native version {nat_ver} != {args.expected_version}"
+    if args.expected_simd:
+        assert simd == args.expected_simd, f"simd_level {simd!r} != expected {args.expected_simd!r}"
     expected_libs_dir = (pkg_file.parent / "_libs").resolve()
     assert lib_path.parent == expected_libs_dir, (
         f"Loaded library {lib_path} is not inside bundled {expected_libs_dir}"

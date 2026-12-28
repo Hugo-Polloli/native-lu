@@ -19,13 +19,17 @@
 
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::cell::RefCell;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::Mutex;
 
 use super::{SimdLevel, active_simd_level};
 use crate::parallel::DagPool;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "gemm_neon.rs"]
+mod neon;
 
 // ============================================================================
 // Constants, Aligned Buffers & Reusable Packing Workspaces
@@ -69,17 +73,17 @@ const KC_SCALAR: usize = 128;
 const MR_SCALAR: usize = 4;
 const NR_SCALAR: usize = 4;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_CACHED_WS_CHUNKS: usize = 1_048_576; // 64 MiB
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_CACHED_WORKSPACES: usize = 16;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Align64F64([f64; 8]);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Align64F32([f32; 16]);
@@ -125,14 +129,14 @@ pub enum GemmLayout {
     Tn,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct PackWorkspaceF64 {
     a: Vec<Align64F64>,
     b: Vec<Align64F64>,
     tiles: Vec<(usize, usize, usize, usize)>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl PackWorkspaceF64 {
     fn new() -> Self {
         Self {
@@ -161,14 +165,14 @@ impl PackWorkspaceF64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct PackWorkspaceF32 {
     a: Vec<Align64F32>,
     b: Vec<Align64F32>,
     tiles: Vec<(usize, usize, usize, usize)>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl PackWorkspaceF32 {
     fn new() -> Self {
         Self {
@@ -197,21 +201,21 @@ impl PackWorkspaceF32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 thread_local! {
     static TL_WS_F64: RefCell<PackWorkspaceF64> = RefCell::new(PackWorkspaceF64::new());
     static TL_WS_F32: RefCell<PackWorkspaceF32> = RefCell::new(PackWorkspaceF32::new());
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static SHARED_WS_F64: Mutex<Vec<PackWorkspaceF64>> = Mutex::new(Vec::new());
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static SHARED_WS_F32: Mutex<Vec<PackWorkspaceF32>> = Mutex::new(Vec::new());
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct SharedLeaseF64(Option<PackWorkspaceF64>);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl SharedLeaseF64 {
     fn acquire() -> Self {
         let ws = {
@@ -227,7 +231,7 @@ impl SharedLeaseF64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl Drop for SharedLeaseF64 {
     fn drop(&mut self) {
         if let Some(ws) = self.0.take() {
@@ -241,10 +245,10 @@ impl Drop for SharedLeaseF64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct SharedLeaseF32(Option<PackWorkspaceF32>);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl SharedLeaseF32 {
     fn acquire() -> Self {
         let ws = {
@@ -260,7 +264,7 @@ impl SharedLeaseF32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl Drop for SharedLeaseF32 {
     fn drop(&mut self) {
         if let Some(ws) = self.0.take() {
@@ -323,21 +327,14 @@ fn check_gemm_bounds<T>(
 }
 
 #[inline]
-fn simd_rank(level: SimdLevel) -> u8 {
-    match level {
-        SimdLevel::Scalar => 0,
-        SimdLevel::Avx2 => 1,
-        SimdLevel::Avx512 => 2,
-    }
-}
-
-#[inline]
-pub(crate) fn clamp_simd_level(level: SimdLevel) -> SimdLevel {
-    let active = active_simd_level();
-    if simd_rank(level) <= simd_rank(active) {
-        level
-    } else {
-        active
+pub(crate) fn clamp_simd_level(requested: SimdLevel) -> SimdLevel {
+    use SimdLevel::*;
+    match (requested, active_simd_level()) {
+        (Scalar, _) => Scalar,
+        (Neon, Neon) => Neon,
+        (Avx512, Avx512) => Avx512,
+        (Avx2, Avx512 | Avx2) | (Avx512, Avx2) => Avx2,
+        _ => Scalar,
     }
 }
 
@@ -832,6 +829,23 @@ pub(crate) unsafe fn dgemm_sub_par_with_raw<P>(
                 &par_for,
             );
         },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            neon::gemm_sub_par_neon_f64(
+                layout,
+                m,
+                n,
+                k,
+                a_ptr,
+                lda,
+                b_ptr,
+                ldb,
+                c_ptr,
+                ldc,
+                num_threads,
+                &par_for,
+            );
+        },
         _ => unsafe {
             scalar::gemm_sub_par_f64(
                 layout,
@@ -872,6 +886,10 @@ pub(crate) unsafe fn dgemm_sub_raw(
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe {
             avx2_f64::gemm_sub_avx2(layout, m, n, k, a, lda, b, ldb, c, ldc);
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            neon::gemm_sub_neon_f64(layout, m, n, k, a, lda, b, ldb, c, ldc);
         },
         _ => unsafe {
             scalar::gemm_sub_f64(layout, m, n, k, a, lda, b, ldb, c, ldc);
@@ -1276,6 +1294,23 @@ pub(crate) unsafe fn sgemm_sub_par_with_raw<P>(
                 &par_for,
             );
         },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            neon::gemm_sub_par_neon_f32(
+                layout,
+                m,
+                n,
+                k,
+                a_ptr,
+                lda,
+                b_ptr,
+                ldb,
+                c_ptr,
+                ldc,
+                num_threads,
+                &par_for,
+            );
+        },
         _ => unsafe {
             scalar::gemm_sub_par_f32(
                 layout,
@@ -1316,6 +1351,10 @@ pub(crate) unsafe fn sgemm_sub_raw(
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe {
             avx2_f32::gemm_sub_avx2_f32(layout, m, n, k, a, lda, b, ldb, c, ldc);
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            neon::gemm_sub_neon_f32(layout, m, n, k, a, lda, b, ldb, c, ldc);
         },
         _ => unsafe {
             scalar::gemm_sub_f32(layout, m, n, k, a, lda, b, ldb, c, ldc);
@@ -5389,6 +5428,7 @@ mod tests {
                 lv.push(SimdLevel::Avx512);
             }
             SimdLevel::Avx2 => lv.push(SimdLevel::Avx2),
+            SimdLevel::Neon => lv.push(SimdLevel::Neon),
             SimdLevel::Scalar => {}
         }
         lv
@@ -5555,6 +5595,224 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err32 < 1e-4, "sgemm_sub_par max_err={max_err32:.3e}");
+    }
+
+    #[test]
+    fn test_clamp_simd_level_cross_isa_safety() {
+        assert_eq!(clamp_simd_level(SimdLevel::Scalar), SimdLevel::Scalar);
+        let active = active_simd_level();
+        assert_eq!(clamp_simd_level(active), active);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(clamp_simd_level(SimdLevel::Neon), SimdLevel::Scalar);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(clamp_simd_level(SimdLevel::Avx2), SimdLevel::Scalar);
+            assert_eq!(clamp_simd_level(SimdLevel::Avx512), SimdLevel::Scalar);
+        }
+    }
+
+    #[test]
+    fn test_gemm_sweep_1_to_128_and_blocking_edges_and_canaries() {
+        let levels = available_levels();
+        let sentinel_f64 = f64::from_bits(0x7FF0_0000_0000_0000_u64 ^ 0x1234_5678_9ABC_DEF0_u64);
+        let sentinel_f32 = f32::from_bits(0x3F81_2345);
+
+        // 1. Sweep every dimension 1..=128 independently (m, n, k) with deterministic companions.
+        for dim in 1..=128usize {
+            let m = dim;
+            let n = ((dim * 17 + 5) % 37) + 1;
+            let k = ((dim * 13 + 3) % 29) + 1;
+            let lda = m + (dim % 3);
+            let ldb = k + ((dim + 1) % 3);
+            let ldc = m + 4; // extra padding rows to verify canaries
+
+            let a = rand_f64(lda * k, 0x1000 + dim as u64);
+            let b = rand_f64(ldb * n, 0x2000 + dim as u64);
+            let mut c0 = vec![sentinel_f64; ldc * n + 8];
+            let vals = rand_f64(ldc * n, 0x3000 + dim as u64);
+            for j in 0..n {
+                for i in 0..m {
+                    c0[j * ldc + i] = vals[j * ldc + i];
+                }
+            }
+            let mut c_ref = c0.clone();
+            dgemm_sub_layout_with_level(
+                SimdLevel::Scalar,
+                GemmLayout::Nn,
+                m,
+                n,
+                k,
+                &a,
+                lda,
+                &b,
+                ldb,
+                &mut c_ref,
+                ldc,
+            );
+
+            for &lv in &levels {
+                if lv == SimdLevel::Scalar {
+                    continue;
+                }
+                let mut c_got = c0.clone();
+                dgemm_sub_layout_with_level(
+                    lv,
+                    GemmLayout::Nn,
+                    m,
+                    n,
+                    k,
+                    &a,
+                    lda,
+                    &b,
+                    ldb,
+                    &mut c_got,
+                    ldc,
+                );
+                // Verify untouched padding & tail canaries bitwise
+                for j in 0..n {
+                    for i in m..ldc {
+                        assert_eq!(
+                            c_got[j * ldc + i].to_bits(),
+                            sentinel_f64.to_bits(),
+                            "dgemm canary clobbered at ({i},{j}) for {m}x{n}x{k}"
+                        );
+                    }
+                }
+                for idx in (ldc * n)..c_got.len() {
+                    assert_eq!(
+                        c_got[idx].to_bits(),
+                        sentinel_f64.to_bits(),
+                        "dgemm tail canary clobbered at {idx} for {m}x{n}x{k}"
+                    );
+                }
+                let mut max_err = 0.0f64;
+                for j in 0..n {
+                    for i in 0..m {
+                        max_err = max_err.max((c_got[j * ldc + i] - c_ref[j * ldc + i]).abs());
+                    }
+                }
+                assert!(
+                    max_err < 1e-11,
+                    "dgemm sweep {lv:?} {m}x{n}x{k}: max_err={max_err:.3e}"
+                );
+            }
+
+            // FP32 sweep on same dimensions
+            let a32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+            let b32: Vec<f32> = b.iter().map(|&v| v as f32).collect();
+            let mut c32_0 = vec![sentinel_f32; ldc * n + 8];
+            for j in 0..n {
+                for i in 0..m {
+                    c32_0[j * ldc + i] = vals[j * ldc + i] as f32;
+                }
+            }
+            let mut c32_ref = c32_0.clone();
+            sgemm_sub_layout_with_level(
+                SimdLevel::Scalar,
+                GemmLayout::Nn,
+                m,
+                n,
+                k,
+                &a32,
+                lda,
+                &b32,
+                ldb,
+                &mut c32_ref,
+                ldc,
+            );
+            for &lv in &levels {
+                if lv == SimdLevel::Scalar {
+                    continue;
+                }
+                let mut c32_got = c32_0.clone();
+                sgemm_sub_layout_with_level(
+                    lv,
+                    GemmLayout::Nn,
+                    m,
+                    n,
+                    k,
+                    &a32,
+                    lda,
+                    &b32,
+                    ldb,
+                    &mut c32_got,
+                    ldc,
+                );
+                for j in 0..n {
+                    for i in m..ldc {
+                        assert_eq!(c32_got[j * ldc + i].to_bits(), sentinel_f32.to_bits());
+                    }
+                }
+                for idx in (ldc * n)..c32_got.len() {
+                    assert_eq!(c32_got[idx].to_bits(), sentinel_f32.to_bits());
+                }
+                let mut max_err = 0.0f32;
+                for j in 0..n {
+                    for i in 0..m {
+                        max_err =
+                            max_err.max((c32_got[j * ldc + i] - c32_ref[j * ldc + i]).abs());
+                    }
+                }
+                assert!(
+                    max_err < 1e-4,
+                    "sgemm sweep {lv:?} {m}x{n}x{k}: max_err={max_err:.3e}"
+                );
+            }
+        }
+
+        // 2. Blocking boundaries: MC/NC/KC - 1, exact, + 1 across NN/NT/TN.
+        for &(m, n, k) in &[
+            (127usize, 239, 127),
+            (128, 240, 128),
+            (129, 241, 129),
+            (191, 255, 257),
+        ] {
+            for &layout in &[GemmLayout::Nn, GemmLayout::Nt, GemmLayout::Tn] {
+                let (ar, ac) = match layout {
+                    GemmLayout::Nn | GemmLayout::Nt => (m, k),
+                    GemmLayout::Tn => (k, m),
+                };
+                let (br, bc) = match layout {
+                    GemmLayout::Nn | GemmLayout::Tn => (k, n),
+                    GemmLayout::Nt => (n, k),
+                };
+                let a = rand_f64(ar * ac, 0x5100 + m as u64);
+                let b = rand_f64(br * bc, 0x5200 + n as u64);
+                let c0 = rand_f64(m * n, 0x5300 + k as u64);
+                let mut c_ref = c0.clone();
+                dgemm_sub_layout_with_level(
+                    SimdLevel::Scalar,
+                    layout,
+                    m,
+                    n,
+                    k,
+                    &a,
+                    ar,
+                    &b,
+                    br,
+                    &mut c_ref,
+                    m,
+                );
+                for &lv in &levels {
+                    if lv == SimdLevel::Scalar {
+                        continue;
+                    }
+                    let mut c_got = c0.clone();
+                    dgemm_sub_layout_with_level(lv, layout, m, n, k, &a, ar, &b, br, &mut c_got, m);
+                    let max_err = c_got
+                        .iter()
+                        .zip(&c_ref)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        max_err < 1e-10,
+                        "dgemm block edge {layout:?} {lv:?} {m}x{n}x{k}: max_err={max_err:.3e}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

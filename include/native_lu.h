@@ -46,6 +46,7 @@ extern "C" {
 #define NATIVE_LU_SIMD_SCALAR                0
 #define NATIVE_LU_SIMD_AVX2                  1
 #define NATIVE_LU_SIMD_AVX512                2
+#define NATIVE_LU_SIMD_NEON                  3
 
 /* Opaque solver handle (thread-safe across independent handles) */
 typedef struct NativeLuHandle NativeLuHandle;
@@ -94,7 +95,7 @@ const char *native_lu_version(void);
 /* Return thread-local NUL-terminated UTF-8 error message for the last failed call ("" on OK). */
 const char *native_lu_last_error(void);
 
-/* Return runtime-detected CPU SIMD level: 0 = Scalar, 1 = AVX2, 2 = AVX-512. */
+/* Return runtime-detected CPU SIMD level: 0 = Scalar, 1 = AVX2, 2 = AVX-512, 3 = NEON. */
 int32_t native_lu_simd_level(void);
 
 /* Populate *out with default solver options. */

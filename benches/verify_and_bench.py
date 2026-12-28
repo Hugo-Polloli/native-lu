@@ -103,6 +103,8 @@ def run_native_lu_isolated(
     warmup: int = 1,
     refactor_iters: int = 10,
     timeout_s: float = 60.0,
+    force_scalar: bool = False,
+    expected_simd: str | None = None,
 ) -> dict[str, Any]:
     """Run `native-lu-bench` in an isolated subprocess and independently verify `x` in Python float64."""
     fd, tmp_x = tempfile.mkstemp(prefix="native_lu_x_", suffix=".bin")
@@ -135,6 +137,10 @@ def run_native_lu_isolated(
     ]
     env = os.environ.copy()
     env["NATIVE_LU_THREADS"] = str(threads)
+    if force_scalar:
+        env["NATIVE_LU_FORCE_SCALAR"] = "1"
+    else:
+        env.pop("NATIVE_LU_FORCE_SCALAR", None)
 
     try:
         proc = subprocess.run(
@@ -150,6 +156,14 @@ def run_native_lu_isolated(
 
         data = _extract_json(proc.stdout)
         status = str(data.get("status", "ok"))
+        if expected_simd is not None and status == "ok":
+            got_simd = str(data.get("simd", ""))
+            if got_simd != expected_simd:
+                return {
+                    **data,
+                    "status": "simd_mismatch",
+                    "error": f"expected simd={expected_simd!r}, got {got_simd!r}",
+                }
         nnz_l = data.get("nnz_l")
         nnz_u = data.get("nnz_u")
         if nnz_l is not None and nnz_u is not None:
@@ -508,6 +522,11 @@ def main() -> int:
     ap.add_argument("--faer-bin", type=Path, default=None)
     ap.add_argument("--native-threads", type=str, default="1,8", help="Threads for native-lu FP64")
     ap.add_argument("--include-fp32", action="store_true", help="Also benchmark native-lu --precision fp32 (8T)")
+    ap.add_argument(
+        "--compare-neon-scalar",
+        action="store_true",
+        help="Run alternating native_lu_neon_<T>t and native_lu_scalar_<T>t (requires bench-force-scalar build)",
+    )
     ap.add_argument("--native-refactor-iters", type=int, default=10)
     ap.add_argument(
         "--baselines",
@@ -633,14 +652,23 @@ def main() -> int:
             # 1. native-lu runs
             if not args.only_baselines and native_bin is not None:
                 n_threads = [int(t.strip()) for t in args.native_threads.split(",") if t.strip()]
-                configs: list[tuple[str, int, str]] = [
-                    (f"native_lu_{t}t", t, "fp64") for t in n_threads
-                ]
+                configs: list[tuple[str, int, str, bool, str | None]] = []
+                if args.compare_neon_scalar:
+                    for t in n_threads:
+                        pair = [
+                            (f"native_lu_neon_{t}t", t, "fp64", False, "neon"),
+                            (f"native_lu_scalar_{t}t", t, "fp64", True, "scalar"),
+                        ]
+                        if idx % 2 == 0:
+                            pair.reverse()
+                        configs.extend(pair)
+                else:
+                    configs.extend((f"native_lu_{t}t", t, "fp64", False, None) for t in n_threads)
                 if args.include_fp32:
                     t_fp32 = max(n_threads) if n_threads else 8
-                    configs.append((f"native_lu_{t_fp32}t_fp32", t_fp32, "fp32"))
+                    configs.append((f"native_lu_{t_fp32}t_fp32", t_fp32, "fp32", False, None))
 
-                for label, t, prec in configs:
+                for label, t, prec, force_sc, exp_simd in configs:
                     if not mtx_path.exists():
                         res = {"status": "missing", "error": f"file not found: {mtx_path}"}
                     else:
@@ -653,6 +681,8 @@ def main() -> int:
                             warmup=args.warmup,
                             refactor_iters=eff_native_ref,
                             timeout_s=args.timeout,
+                            force_scalar=force_sc,
+                            expected_simd=exp_simd,
                         )
                     row = mpb.format_csv_row(
                         entry,

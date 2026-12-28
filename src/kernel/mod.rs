@@ -6,6 +6,7 @@
 //! Runtime ISA dispatch (zero compile-time `-C target-cpu=native` required):
 //! - AVX-512 (`avx512f,fma`)
 //! - AVX2 (`avx2,fma`)
+//! - AArch64 NEON (`neon`)
 //! - Portable scalar fallback
 
 pub mod dense_lu;
@@ -18,6 +19,7 @@ use std::sync::OnceLock;
 pub enum SimdLevel {
     Avx512,
     Avx2,
+    Neon,
     Scalar,
 }
 
@@ -27,6 +29,7 @@ impl SimdLevel {
         match self {
             SimdLevel::Avx512 => "avx512",
             SimdLevel::Avx2 => "avx2",
+            SimdLevel::Neon => "neon",
             SimdLevel::Scalar => "scalar",
         }
     }
@@ -41,6 +44,12 @@ pub fn active_simd_level() -> SimdLevel {
 }
 
 fn detect_simd_level() -> SimdLevel {
+    #[cfg(feature = "bench-force-scalar")]
+    {
+        if std::env::var_os("NATIVE_LU_FORCE_SCALAR").is_some_and(|v| v == "1") {
+            return SimdLevel::Scalar;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -55,7 +64,15 @@ fn detect_simd_level() -> SimdLevel {
             SimdLevel::Scalar
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            SimdLevel::Neon
+        } else {
+            SimdLevel::Scalar
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         SimdLevel::Scalar
     }

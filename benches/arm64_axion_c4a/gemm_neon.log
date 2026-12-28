@@ -1,0 +1,17 @@
+   Compiling native-lu v1.1.0 (/opt/work/repo)
+    Finished `release` profile [optimized] target(s) in 40.29s
+     Running unittests src/lib.rs (target/release/build/native-lu/e6b4a2bccf4ecba1/out/native_lu-e6b4a2bccf4ecba1)
+
+running 1 test
+Active SIMD level: neon
+dgemm_sub 1024x1024x256 (pad=8): 1T = 35.8 GFLOP/s (14.99ms), 8T = 325.6 GFLOP/s (1.65ms)
+sgemm_sub 1024x1024x256 (pad=8): 1T = 82.9 GFLOP/s (6.47ms), 8T = 655.3 GFLOP/s (0.82ms)
+dgemm_sub 2048x2048x512 (pad=0): 1T = 34.8 GFLOP/s (123.50ms), 8T = 298.8 GFLOP/s (14.37ms)
+dgemm_sub 2048x2048x512 (pad=8): 1T = 35.6 GFLOP/s (120.69ms), 8T = 305.8 GFLOP/s (14.05ms)
+sgemm_sub 2048x2048x512 (pad=8): 1T = 83.5 GFLOP/s (51.45ms), 8T = 682.0 GFLOP/s (6.30ms)
+dgemm_sub 2048x2048x2048 (pad=8): 1T = 35.4 GFLOP/s (484.87ms), 8T = 305.2 GFLOP/s (56.29ms)
+sgemm_sub 2048x2048x2048 (pad=8): 1T = 83.0 GFLOP/s (207.03ms), 8T = 680.4 GFLOP/s (25.25ms)
+test kernel::gemm_avx512::tests::bench_gemm_9800x3d ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 137 filtered out; finished in 6.17s
+

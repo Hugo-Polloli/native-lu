@@ -99,6 +99,7 @@ SIMD_NAMES: Dict[int, str] = {
     0: "scalar",
     1: "avx2",
     2: "avx512",
+    3: "neon",
 }
 
 
@@ -476,7 +477,7 @@ def version(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
 
 
 def simd_level(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
-    """Return runtime CPU SIMD tier ('scalar', 'avx2', or 'avx512')."""
+    """Return runtime CPU SIMD tier ('scalar', 'avx2', 'avx512', or 'neon')."""
     lib = load_library(lib_path)
     return SIMD_NAMES.get(int(lib.native_lu_simd_level()), "scalar")
 

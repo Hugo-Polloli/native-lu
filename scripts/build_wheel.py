@@ -110,6 +110,10 @@ def build_cdylib(repo_root: Path, target_cpu: Optional[str]) -> Path:
         raise RuntimeError("`cargo` not found on PATH; build the cdylib first or install Rust")
 
     env = os.environ.copy()
+    if sys.platform == "darwin" and "MACOSX_DEPLOYMENT_TARGET" not in env:
+        env["MACOSX_DEPLOYMENT_TARGET"] = (
+            "11.0" if platform.machine().lower() in ("arm64", "aarch64") else "10.15"
+        )
     rustflags = env.get("RUSTFLAGS", "").strip()
     if target_cpu:
         flag = f"-C target-cpu={target_cpu}"
@@ -153,6 +157,7 @@ def build_metadata(version: str, readme_text: str) -> bytes:
         "Classifier: Intended Audience :: Developers",
         "Classifier: Operating System :: Microsoft :: Windows",
         "Classifier: Operating System :: POSIX :: Linux",
+        "Classifier: Operating System :: MacOS",
         "Classifier: Programming Language :: Python :: 3",
         "Classifier: Programming Language :: Python :: 3 :: Only",
         "Classifier: Programming Language :: Rust",
@@ -176,6 +181,50 @@ def build_wheel_file(platform_tag: str) -> bytes:
         "",
     ]
     return "\n".join(lines).encode("utf-8")
+
+
+def check_binary_arch(lib_path: Path, platform_tag: str) -> None:
+    """Verify the binary's machine architecture matches the target wheel platform tag."""
+    data = lib_path.read_bytes()
+    tag_l = platform_tag.lower()
+    want_arm64 = "aarch64" in tag_l or "arm64" in tag_l
+    want_x86_64 = "x86_64" in tag_l or "amd64" in tag_l
+    if not (want_arm64 or want_x86_64):
+        return
+
+    detected: Optional[str] = None
+    if len(data) >= 20 and data[:4] == b"\x7fELF":
+        endian = "<" if data[5] == 1 else ">"
+        e_machine = int.from_bytes(data[18:20], "little" if endian == "<" else "big")
+        if e_machine == 0x3E:
+            detected = "x86_64"
+        elif e_machine == 0xB7:
+            detected = "aarch64"
+    elif len(data) >= 8 and data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+        endian = "little" if data[:4] == b"\xcf\xfa\xed\xfe" else "big"
+        cputype = int.from_bytes(data[4:8], endian)
+        if cputype == 0x01000007:
+            detected = "x86_64"
+        elif cputype == 0x0100000C:
+            detected = "aarch64"
+    elif len(data) >= 64 and data[:2] == b"MZ":
+        pe_off = int.from_bytes(data[60:64], "little")
+        if pe_off + 6 <= len(data) and data[pe_off : pe_off + 4] == b"PE\x00\x00":
+            machine = int.from_bytes(data[pe_off + 4 : pe_off + 6], "little")
+            if machine == 0x8664:
+                detected = "x86_64"
+            elif machine == 0xAA64:
+                detected = "aarch64"
+
+    if detected is None:
+        return
+    expected = "aarch64" if want_arm64 else "x86_64"
+    if detected != expected:
+        raise RuntimeError(
+            f"Binary architecture mismatch: {lib_path.name} is {detected}, "
+            f"but wheel platform tag {platform_tag!r} requires {expected}."
+        )
+    print(f"[build_wheel] Verified binary arch: {detected} matches {platform_tag}", flush=True)
 
 
 def check_linux_glibc_symbols(
@@ -317,6 +366,7 @@ def main(argv: List[str]) -> int:
     else:
         lib_path = build_cdylib(repo_root, target_cpu=args.target_cpu or None)
 
+    check_binary_arch(lib_path, platform_tag=platform_tag)
     check_linux_glibc_symbols(lib_path, platform_tag=platform_tag)
     build_wheel(repo_root, out_dir, lib_path=lib_path, platform_tag=platform_tag)
     return 0
