@@ -133,8 +133,12 @@ pub fn compute_ordering_with_matching(
                     max_deg_sym = d;
                 }
             }
+            let avg_deg_a = csc.nnz() as f64 / n as f64;
             let is_regular_mesh =
                 max_deg_sym <= 24 && (max_deg_sym as f64) <= 4.0 * avg_deg_sym.max(1.0);
+            let is_hub_irregular = max_deg_sym > 128
+                && (max_deg_sym as f64) > 10.0 * avg_deg_sym.max(1.0)
+                && avg_deg_a < 8.5;
 
             // When MC64 matching `row_to_col` is provided, matched pivots sit on the diagonal
             // and multifrontal LU factors G(P_m A Q + (P_m A Q)^T): AMD/ND on A+A^T beat COLAMD
@@ -148,7 +152,9 @@ pub fn compute_ordering_with_matching(
 
             if use_colamd_direct {
                 (colamd::compute_colamd_csc(csc), OrderingStrategy::Colamd)
-            } else if (n >= 8_000 && (8.0..=128.0).contains(&avg_deg_sym))
+            } else if (n >= 8_000
+                && (8.0..=128.0).contains(&avg_deg_sym)
+                && !(is_hub_irregular && avg_deg_sym <= 12.0))
                 || (n >= 4_000 && (18.0..=128.0).contains(&avg_deg_sym))
                 || (n >= 8_000 && (3.5..8.0).contains(&avg_deg_sym) && is_regular_mesh)
             {
@@ -162,19 +168,25 @@ pub fn compute_ordering_with_matching(
                     run_nd_compressed(n, &sym_ptr, &sym_row, num_threads)
                 };
                 (perm, OrderingStrategy::NestedDissection)
-            } else if n >= 8_000 && (2.5..8.0).contains(&avg_deg_sym) {
+            } else if n >= 8_000
+                && ((2.5..8.0).contains(&avg_deg_sym)
+                    || (is_hub_irregular && (8.0..=12.0).contains(&avg_deg_sym)))
+            {
                 // Irregular / hub-bearing large sparse graphs (circuits/power/chem networks like
-                // dc1, trans4, scircuit, bayer01, hvdc1, circuit_4): probe fast AMD first; keep
-                // AMD whenever fill stays compact (`<= 40 * n`), avoiding expensive ND on hub
-                // graphs whose factor takes only milliseconds, while escalating to ND if fill explodes.
+                // dc1, trans4, scircuit, bayer01, hvdc1, circuit_4, rajat29): probe fast AMD first;
+                // keep AMD whenever storage and work stay compact (`nnz_l <= 40 * n` and
+                // `work <= 5e10`), avoiding expensive ND on hub graphs while escalating to ND if
+                // fill or elimination work explodes.
                 let perm_amd = run_amd_compressed(n, &sym_ptr, &sym_row);
-                let fill_amd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_amd);
-                if fill_amd <= 40 * n {
+                let cost_amd = estimate_sym_cost(n, &sym_ptr, &sym_row, &perm_amd);
+                if cost_amd.nnz_l <= 40 * n && cost_amd.work <= 50_000_000_000 {
                     (perm_amd, OrderingStrategy::AmdAat)
                 } else {
                     let perm_nd = run_nd_compressed(n, &sym_ptr, &sym_row, num_threads);
-                    let fill_nd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_nd);
-                    if fill_nd < fill_amd {
+                    let cost_nd = estimate_sym_cost(n, &sym_ptr, &sym_row, &perm_nd);
+                    if (cost_nd.nnz_l <= cost_amd.nnz_l && cost_nd.work <= cost_amd.work)
+                        || cost_nd.work.saturating_mul(10) < cost_amd.work.saturating_mul(8)
+                    {
                         (perm_nd, OrderingStrategy::NestedDissection)
                     } else {
                         (perm_amd, OrderingStrategy::AmdAat)
@@ -602,6 +614,17 @@ fn uf_find(ancestor: &mut [usize], mut x: usize) -> usize {
     root
 }
 
+/// Internal symmetric Cholesky cost summary returned by [`estimate_sym_cost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SymCost {
+    /// Exact lower-triangle nonzero count `nnz(L)` (including diagonal).
+    pub nnz_l: usize,
+    /// Symmetric elimination-work proxy `sum_j (c_j + 1)^2` in widened `u128`.
+    pub work: u128,
+    /// Maximum column count `max_j (c_j + 1)` (including diagonal).
+    pub max_col: usize,
+}
+
 /// Computes the exact symbolic Cholesky lower-triangle nonzero count `nnz(L)` (including
 /// diagonal) of `P^T G P` in `O(nnz * alpha(n))` time (strictly independent of fill!) using
 /// the Gilbert-Ng-Peyton (1994) skeleton-graph column-count algorithm.
@@ -611,8 +634,29 @@ pub fn estimate_sym_fill_nnz(
     sym_row_idx: &[usize],
     perm: &[usize],
 ) -> usize {
-    if n <= 1 {
-        return n;
+    estimate_sym_cost(n, sym_col_ptr, sym_row_idx, perm).nnz_l
+}
+
+/// Computes `(nnz_l, work, max_col)` from the Gilbert-Ng-Peyton (1994) column-count pass.
+pub(crate) fn estimate_sym_cost(
+    n: usize,
+    sym_col_ptr: &[usize],
+    sym_row_idx: &[usize],
+    perm: &[usize],
+) -> SymCost {
+    if n == 0 {
+        return SymCost {
+            nnz_l: 0,
+            work: 0,
+            max_col: 0,
+        };
+    }
+    if n == 1 {
+        return SymCost {
+            nnz_l: 1,
+            work: 1,
+            max_col: 1,
+        };
     }
     let mut inv = vec![0usize; n];
     for (new_i, &old_i) in perm.iter().enumerate() {
@@ -774,12 +818,24 @@ pub fn estimate_sym_fill_nnz(
         }
     }
 
-    let mut total_nnz = n; // include diagonal
+    let mut nnz_l = n; // include diagonal
+    let mut work = 0u128;
+    let mut max_col = 0usize;
     for &cc in &colcount {
         debug_assert!(cc >= 0, "invalid strict lower column count {cc}");
-        total_nnz += cc as usize;
+        let c = cc as usize;
+        nnz_l += c;
+        let col_tot = c + 1;
+        work += (col_tot as u128) * (col_tot as u128);
+        if col_tot > max_col {
+            max_col = col_tot;
+        }
     }
-    total_nnz
+    SymCost {
+        nnz_l,
+        work,
+        max_col,
+    }
 }
 
 // =============================================================================
@@ -1357,5 +1413,132 @@ mod tests {
         let res = compute_ordering(&grid3d, OrderingStrategy::Auto, 4);
         assert_eq!(res.strategy_used, OrderingStrategy::NestedDissection);
         assert_eq!(res.perm_c.len(), n);
+    }
+
+    #[test]
+    fn sym_cost_matches_naive() {
+        // Verify exact column counts, squared work, and max_col against dense symbolic Cholesky
+        // on small randomized graphs and permutations.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for &n in &[1usize, 2, 8, 25, 48] {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if (next_u64() % 100) < 18 {
+                        adj[i].push(j);
+                        adj[j].push(i);
+                    }
+                }
+            }
+            let mut col_ptr = Vec::with_capacity(n + 1);
+            let mut row_idx = Vec::new();
+            col_ptr.push(0);
+            for nbrs in &mut adj {
+                nbrs.sort_unstable();
+                nbrs.dedup();
+                row_idx.extend_from_slice(nbrs);
+                col_ptr.push(row_idx.len());
+            }
+
+            let mut perm: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+
+            // Naive dense symbolic Cholesky on P^T G P.
+            let mut mat = vec![vec![false; n]; n];
+            for new_c in 0..n {
+                mat[new_c][new_c] = true;
+                let old_c = perm[new_c];
+                for &old_r in &row_idx[col_ptr[old_c]..col_ptr[old_c + 1]] {
+                    let new_r = perm.iter().position(|&x| x == old_r).unwrap();
+                    mat[new_r][new_c] = true;
+                    mat[new_c][new_r] = true;
+                }
+            }
+            for k in 0..n {
+                let lower: Vec<usize> = ((k + 1)..n).filter(|&r| mat[r][k]).collect();
+                for &i in &lower {
+                    for &j in &lower {
+                        mat[i][j] = true;
+                    }
+                }
+            }
+            let mut exp_nnz = 0usize;
+            let mut exp_work = 0u128;
+            let mut exp_max = 0usize;
+            for c in 0..n {
+                let cnt = (c..n).filter(|&r| mat[r][c]).count();
+                exp_nnz += cnt;
+                exp_work += (cnt as u128) * (cnt as u128);
+                if cnt > exp_max {
+                    exp_max = cnt;
+                }
+            }
+
+            let got = estimate_sym_cost(n, &col_ptr, &row_idx, &perm);
+            assert_eq!(got.nnz_l, exp_nnz, "nnz_l mismatch for n={n}");
+            assert_eq!(got.work, exp_work, "work mismatch for n={n}");
+            assert_eq!(got.max_col, exp_max, "max_col mismatch for n={n}");
+        }
+    }
+
+    #[test]
+    fn auto_matched_hub_and_mesh() {
+        // 1. Explicit strategies are always honored.
+        let grid = build_conv_diff_2d(20, 20);
+        for strat in [
+            OrderingStrategy::Natural,
+            OrderingStrategy::Colamd,
+            OrderingStrategy::AmdAat,
+            OrderingStrategy::NestedDissection,
+        ] {
+            let res = compute_ordering(&grid, strat, 2);
+            assert_eq!(res.strategy_used, strat);
+            assert_eq!(res.perm_c.len(), grid.n_cols);
+        }
+
+        // 2. Hub-bearing sparse circuit-like graph (n=8200, avg_deg_a ~ 7.5 < 8.5,
+        //    avg_deg_sym > 8.0 via asymmetric edges, huge hubs, compact AMD fill) selects
+        //    AmdAat under Auto and produces a valid bijection.
+        let n = 8200usize;
+        let mut t = TripletMatrix::with_capacity(n, n, 8 * n);
+        for i in 0..n {
+            t.push(i, i, 10.0);
+            // Local chain + asymmetric edges so avg_deg_a ~ 7.2 while avg_deg_sym ~ 9.2
+            for d in 1..=3 {
+                if i + d < n {
+                    t.push(i, i + d, -0.2);
+                    if d <= 2 {
+                        t.push(i + d, i, -0.3);
+                    }
+                }
+            }
+            if i + 5 < n {
+                t.push(i, i + 5, -0.1);
+            }
+            // Global power/ground hub rows/cols (degree ~ 800)
+            if i % 10 == 0 && i > 1 {
+                t.push(0, i, 0.05);
+                t.push(i, 1, 0.05);
+            }
+        }
+        let hub_mat = t.to_csc().unwrap();
+        let id_match: Vec<usize> = (0..n).collect();
+        let res = compute_ordering_with_matching(&hub_mat, Some(&id_match), OrderingStrategy::Auto, 2);
+        assert_eq!(res.strategy_used, OrderingStrategy::AmdAat);
+        let mut seen = vec![false; n];
+        for &p in &res.perm_c {
+            assert!(!seen[p], "duplicate in perm_c");
+            seen[p] = true;
+        }
     }
 }

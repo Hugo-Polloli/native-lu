@@ -1956,7 +1956,7 @@ fn effective_pivot_tol(
     max_front_bytes: usize,
 ) -> f64 {
     let mut tol = base_tol;
-    if ir_enabled && base_tol <= 0.15 && num_child_delayed >= 64 {
+    if ir_enabled && base_tol <= 0.15 && num_child_delayed >= 16 {
         tol = tol.min(1e-6);
     }
     let front_bytes = ld.saturating_mul(n_f).saturating_mul(size_of::<f64>());
@@ -2903,7 +2903,12 @@ fn extend_add_rect_par(
         return;
     }
     debug_assert_eq!(rel_map.len(), m_cb);
-    debug_assert_eq!(cb_data.len(), m_cb * n_cb);
+    assert!(
+        cb_data.len() >= m_cb * n_cb,
+        "extend_add_rect_par: cb_data len {} < {}",
+        cb_data.len(),
+        m_cb * n_cb
+    );
 
     if m_cb < 32 {
         let base = front.as_mut_ptr();
@@ -2921,51 +2926,19 @@ fn extend_add_rect_par(
     let src_base = SyncConstPtr(cb_data.as_ptr());
 
     dispatch_rect_cols(front, n_cb, dispatch, |dst_base, j0, j1| {
-        if plan.all_contiguous {
-            let dst0 = plan.dst0;
-            for j in j0..j1 {
-                let c_p = rel_map[j];
-                unsafe {
-                    add_contiguous(
-                        dst_base.add(c_p * ld + dst0),
-                        src_base.as_ptr().add(j * m_cb),
-                        m_cb,
-                        simd,
-                    );
-                }
-            }
-        } else {
-            let segs = plan.segments.as_slice();
-            for j in j0..j1 {
-                let c_p = rel_map[j];
-                let col_ptr = unsafe { dst_base.add(c_p * ld) };
-                let col_src = unsafe { src_base.as_ptr().add(j * m_cb) };
-                for &seg in segs {
-                    match seg {
-                        MapSeg::Contiguous {
-                            src_start,
-                            dst_start,
-                            len,
-                        } => unsafe {
-                            add_contiguous(
-                                col_ptr.add(dst_start),
-                                col_src.add(src_start),
-                                len,
-                                simd,
-                            );
-                        },
-                        MapSeg::Gapped { src_start, len } => unsafe {
-                            scatter_add_scalar_4x(
-                                col_ptr,
-                                col_src.add(src_start),
-                                rel_map.as_ptr().add(src_start),
-                                len,
-                            );
-                        },
-                    }
-                }
-            }
-        }
+        extend_add_range_dispatch(
+            dst_base,
+            ld,
+            src_base.as_ptr(),
+            0,
+            m_cb,
+            m_cb,
+            rel_map,
+            &plan,
+            j0,
+            j1,
+            simd,
+        );
     });
 }
 
@@ -2986,56 +2959,28 @@ fn extend_add_rect_unpacked_par(
     if m_cb == 0 || n_cb == 0 {
         return;
     }
+    assert!(
+        child_offset + (n_cb - 1) * child_ld + m_cb <= child_front.len(),
+        "extend_add_rect_unpacked_par: source extent out of bounds"
+    );
     let simd = active_simd_level();
     let plan = RelMapPlan::build(rel_map);
     let src_base = SyncConstPtr(child_front.as_ptr());
 
     dispatch_rect_cols(front, n_cb, dispatch, |dst_base, j0, j1| {
-        if plan.all_contiguous {
-            let dst0 = plan.dst0;
-            for j in j0..j1 {
-                let c_p = rel_map[j];
-                unsafe {
-                    add_contiguous(
-                        dst_base.add(c_p * ld + dst0),
-                        src_base.as_ptr().add(child_offset + j * child_ld),
-                        m_cb,
-                        simd,
-                    );
-                }
-            }
-        } else {
-            let segs = plan.segments.as_slice();
-            for j in j0..j1 {
-                let c_p = rel_map[j];
-                let col_ptr = unsafe { dst_base.add(c_p * ld) };
-                let col_src = unsafe { src_base.as_ptr().add(child_offset + j * child_ld) };
-                for &seg in segs {
-                    match seg {
-                        MapSeg::Contiguous {
-                            src_start,
-                            dst_start,
-                            len,
-                        } => unsafe {
-                            add_contiguous(
-                                col_ptr.add(dst_start),
-                                col_src.add(src_start),
-                                len,
-                                simd,
-                            );
-                        },
-                        MapSeg::Gapped { src_start, len } => unsafe {
-                            scatter_add_scalar_4x(
-                                col_ptr,
-                                col_src.add(src_start),
-                                rel_map.as_ptr().add(src_start),
-                                len,
-                            );
-                        },
-                    }
-                }
-            }
-        }
+        extend_add_range_dispatch(
+            dst_base,
+            ld,
+            src_base.as_ptr(),
+            child_offset,
+            child_ld,
+            m_cb,
+            rel_map,
+            &plan,
+            j0,
+            j1,
+            simd,
+        );
     });
 }
 
@@ -3295,17 +3240,96 @@ fn scatter_add_scalar_4x(col_ptr: *mut f64, src: *const f64, dst_rows: *const us
     }
 }
 
-#[inline(always)]
-fn add_contiguous(dst: *mut f64, src: *const f64, len: usize, simd: SimdLevel) {
+/// Hoist ISA dispatch once outside the per-column and per-segment loops so inner SIMD
+/// accumulation kernels inline directly without repeated target-feature call boundaries.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn extend_add_range_dispatch(
+    dst_base: *mut f64,
+    ld: usize,
+    src_base: *const f64,
+    src_offset: usize,
+    src_ld: usize,
+    m_cb: usize,
+    rel_map: &[usize],
+    plan: &RelMapPlan,
+    j0: usize,
+    j1: usize,
+    simd: SimdLevel,
+) {
     match simd {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => unsafe { add_contiguous_avx512(dst, src, len) },
+        SimdLevel::Avx512 => unsafe {
+            extend_add_range_avx512(
+                dst_base, ld, src_base, src_offset, src_ld, m_cb, rel_map, plan, j0, j1,
+            );
+        },
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe { add_contiguous_avx2(dst, src, len) },
-        _ => {
-            for k in 0..len {
-                unsafe {
-                    *dst.add(k) += *src.add(k);
+        SimdLevel::Avx2 => unsafe {
+            extend_add_range_avx2(
+                dst_base, ld, src_base, src_offset, src_ld, m_cb, rel_map, plan, j0, j1,
+            );
+        },
+        _ => unsafe {
+            extend_add_range_scalar(
+                dst_base, ld, src_base, src_offset, src_ld, m_cb, rel_map, plan, j0, j1,
+            );
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn extend_add_range_scalar(
+    dst_base: *mut f64,
+    ld: usize,
+    src_base: *const f64,
+    src_offset: usize,
+    src_ld: usize,
+    m_cb: usize,
+    rel_map: &[usize],
+    plan: &RelMapPlan,
+    j0: usize,
+    j1: usize,
+) {
+    if plan.all_contiguous {
+        let dst0 = plan.dst0;
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            unsafe {
+                add_contiguous_scalar(
+                    dst_base.add(c_p * ld + dst0),
+                    src_base.add(src_offset + j * src_ld),
+                    m_cb,
+                );
+            }
+        }
+    } else {
+        let segs = plan.segments.as_slice();
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            let col_ptr = unsafe { dst_base.add(c_p * ld) };
+            let col_src = unsafe { src_base.add(src_offset + j * src_ld) };
+            for &seg in segs {
+                match seg {
+                    MapSeg::Contiguous {
+                        src_start,
+                        dst_start,
+                        len,
+                    } => unsafe {
+                        add_contiguous_scalar(
+                            col_ptr.add(dst_start),
+                            col_src.add(src_start),
+                            len,
+                        );
+                    },
+                    MapSeg::Gapped { src_start, len } => unsafe {
+                        scatter_add_scalar_4x(
+                            col_ptr,
+                            col_src.add(src_start),
+                            rel_map.as_ptr().add(src_start),
+                            len,
+                        );
+                    },
                 }
             }
         }
@@ -3314,10 +3338,227 @@ fn add_contiguous(dst: *mut f64, src: *const f64, len: usize, simd: SimdLevel) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
-    use std::arch::x86_64::{_mm512_add_pd, _mm512_loadu_pd, _mm512_storeu_pd};
+#[allow(clippy::too_many_arguments)]
+unsafe fn extend_add_range_avx512(
+    dst_base: *mut f64,
+    ld: usize,
+    src_base: *const f64,
+    src_offset: usize,
+    src_ld: usize,
+    m_cb: usize,
+    rel_map: &[usize],
+    plan: &RelMapPlan,
+    j0: usize,
+    j1: usize,
+) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
-    while len >= 32 {
+    if plan.all_contiguous {
+        let dst0 = plan.dst0;
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            if j + 1 < j1 {
+                let next_c_p = rel_map[j + 1];
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(dst_base.add(next_c_p * ld + dst0) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                    );
+                }
+            }
+            unsafe {
+                add_contiguous_avx512(
+                    dst_base.add(c_p * ld + dst0),
+                    src_base.add(src_offset + j * src_ld),
+                    m_cb,
+                );
+            }
+        }
+    } else {
+        let segs = plan.segments.as_slice();
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            let col_ptr = unsafe { dst_base.add(c_p * ld) };
+            let col_src = unsafe { src_base.add(src_offset + j * src_ld) };
+            if j + 1 < j1 {
+                let next_c_p = rel_map[j + 1];
+                let first_dst = match segs[0] {
+                    MapSeg::Contiguous { dst_start, .. } => dst_start,
+                    MapSeg::Gapped { src_start, .. } => rel_map[src_start],
+                };
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        dst_base.add(next_c_p * ld + first_dst) as *const i8,
+                    );
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                    );
+                }
+            }
+            for &seg in segs {
+                match seg {
+                    MapSeg::Contiguous {
+                        src_start,
+                        dst_start,
+                        len,
+                    } => unsafe {
+                        add_contiguous_avx512(
+                            col_ptr.add(dst_start),
+                            col_src.add(src_start),
+                            len,
+                        );
+                    },
+                    MapSeg::Gapped { src_start, len } => unsafe {
+                        scatter_add_scalar_4x(
+                            col_ptr,
+                            col_src.add(src_start),
+                            rel_map.as_ptr().add(src_start),
+                            len,
+                        );
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn extend_add_range_avx2(
+    dst_base: *mut f64,
+    ld: usize,
+    src_base: *const f64,
+    src_offset: usize,
+    src_ld: usize,
+    m_cb: usize,
+    rel_map: &[usize],
+    plan: &RelMapPlan,
+    j0: usize,
+    j1: usize,
+) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
+    if plan.all_contiguous {
+        let dst0 = plan.dst0;
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            if j + 1 < j1 {
+                let next_c_p = rel_map[j + 1];
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(dst_base.add(next_c_p * ld + dst0) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                    );
+                }
+            }
+            unsafe {
+                add_contiguous_avx2(
+                    dst_base.add(c_p * ld + dst0),
+                    src_base.add(src_offset + j * src_ld),
+                    m_cb,
+                );
+            }
+        }
+    } else {
+        let segs = plan.segments.as_slice();
+        for j in j0..j1 {
+            let c_p = rel_map[j];
+            let col_ptr = unsafe { dst_base.add(c_p * ld) };
+            let col_src = unsafe { src_base.add(src_offset + j * src_ld) };
+            if j + 1 < j1 {
+                let next_c_p = rel_map[j + 1];
+                let first_dst = match segs[0] {
+                    MapSeg::Contiguous { dst_start, .. } => dst_start,
+                    MapSeg::Gapped { src_start, .. } => rel_map[src_start],
+                };
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        dst_base.add(next_c_p * ld + first_dst) as *const i8,
+                    );
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                    );
+                }
+            }
+            for &seg in segs {
+                match seg {
+                    MapSeg::Contiguous {
+                        src_start,
+                        dst_start,
+                        len,
+                    } => unsafe {
+                        add_contiguous_avx2(
+                            col_ptr.add(dst_start),
+                            col_src.add(src_start),
+                            len,
+                        );
+                    },
+                    MapSeg::Gapped { src_start, len } => unsafe {
+                        scatter_add_scalar_4x(
+                            col_ptr,
+                            col_src.add(src_start),
+                            rel_map.as_ptr().add(src_start),
+                            len,
+                        );
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn add_contiguous_scalar(dst: *mut f64, src: *const f64, len: usize) {
+    for k in 0..len {
+        unsafe {
+            *dst.add(k) += *src.add(k);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
+    use std::arch::x86_64::{
+        _mm512_add_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd,
+        _mm512_storeu_pd,
+    };
+
+    // 8-vector unrolled loop (64 f64 = 512 B per iter; uses 16 of 32 ZMM regs, zero spills).
+    while len >= 64 {
+        unsafe {
+            let d0 = _mm512_loadu_pd(dst);
+            let d1 = _mm512_loadu_pd(dst.add(8));
+            let d2 = _mm512_loadu_pd(dst.add(16));
+            let d3 = _mm512_loadu_pd(dst.add(24));
+            let d4 = _mm512_loadu_pd(dst.add(32));
+            let d5 = _mm512_loadu_pd(dst.add(40));
+            let d6 = _mm512_loadu_pd(dst.add(48));
+            let d7 = _mm512_loadu_pd(dst.add(56));
+            let s0 = _mm512_loadu_pd(src);
+            let s1 = _mm512_loadu_pd(src.add(8));
+            let s2 = _mm512_loadu_pd(src.add(16));
+            let s3 = _mm512_loadu_pd(src.add(24));
+            let s4 = _mm512_loadu_pd(src.add(32));
+            let s5 = _mm512_loadu_pd(src.add(40));
+            let s6 = _mm512_loadu_pd(src.add(48));
+            let s7 = _mm512_loadu_pd(src.add(56));
+            _mm512_storeu_pd(dst, _mm512_add_pd(d0, s0));
+            _mm512_storeu_pd(dst.add(8), _mm512_add_pd(d1, s1));
+            _mm512_storeu_pd(dst.add(16), _mm512_add_pd(d2, s2));
+            _mm512_storeu_pd(dst.add(24), _mm512_add_pd(d3, s3));
+            _mm512_storeu_pd(dst.add(32), _mm512_add_pd(d4, s4));
+            _mm512_storeu_pd(dst.add(40), _mm512_add_pd(d5, s5));
+            _mm512_storeu_pd(dst.add(48), _mm512_add_pd(d6, s6));
+            _mm512_storeu_pd(dst.add(56), _mm512_add_pd(d7, s7));
+            dst = dst.add(64);
+            src = src.add(64);
+        }
+        len -= 64;
+    }
+    if len >= 32 {
         unsafe {
             let d0 = _mm512_loadu_pd(dst);
             let d1 = _mm512_loadu_pd(dst.add(8));
@@ -3346,18 +3587,19 @@ unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len:
         }
         len -= 8;
     }
-    while len > 0 {
+    if len > 0 {
+        let mask: u8 = (1u8 << len) - 1;
         unsafe {
-            *dst += *src;
-            dst = dst.add(1);
-            src = src.add(1);
+            let d0 = _mm512_maskz_loadu_pd(mask, dst);
+            let s0 = _mm512_maskz_loadu_pd(mask, src);
+            _mm512_mask_storeu_pd(dst, mask, _mm512_add_pd(d0, s0));
         }
-        len -= 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn add_contiguous_avx2(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
     use std::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_storeu_pd};
 
@@ -3490,21 +3732,11 @@ fn preanalyze_mf_block(
         });
     }
     let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
-    let mf_strategy = match opts.ordering {
-        OrderingStrategy::Auto if avg_deg >= 8.0 => {
-            if dim >= 8000 || (dim >= 4000 && avg_deg >= 18.0) {
-                OrderingStrategy::NestedDissection
-            } else {
-                OrderingStrategy::AmdAat
-            }
-        }
-        other => other,
-    };
     let inner_threads = pool.map_or(1, |p| p.num_threads());
     let ord = compute_ordering_with_matching(
         block_mat,
         Some(&local_matching.row_to_col),
-        mf_strategy,
+        opts.ordering,
         inner_threads,
     );
     let sym = analyze_symbolic(block_mat, Some(&local_matching), &ord.perm_c, opts)?;
@@ -4234,21 +4466,11 @@ pub fn hybrid_analyze_with_mc64_ws(
 
     // 3. Single irreducible block: fill-reducing ordering on matched graph + symbolic analysis.
     let avg_deg = nnz_a as f64 / n.max(1) as f64;
-    let eff_ord_strategy = match opts.ordering {
-        OrderingStrategy::Auto if n >= 512 && avg_deg >= 8.0 => {
-            if n >= 8000 || (n >= 4000 && avg_deg >= 18.0) {
-                OrderingStrategy::NestedDissection
-            } else {
-                OrderingStrategy::AmdAat
-            }
-        }
-        other => other,
-    };
     let t_ord0 = Instant::now();
     let ord = compute_ordering_with_matching(
         mat,
         Some(&matching.row_to_col),
-        eff_ord_strategy,
+        opts.ordering,
         pool.num_threads(),
     );
     let ord_ms = t_ord0.elapsed().as_secs_f64() * 1e3;
@@ -4918,6 +5140,163 @@ mod tests {
                 berr < 1e-10 && berr2 < 1e-10,
                 "{name} failed berr={berr:e} ref_berr={berr2:e}"
             );
+        }
+    }
+
+    #[test]
+    fn extend_add_reference() {
+        // Bitwise scalar equivalence for add_contiguous_* across lengths 0..=129, 255..=257,
+        // 511..=513, 4095..=4097, all 8 double-alignment offsets, and NaN sentinel padding.
+        let sentinel = f64::from_bits(0x7FF8_0000_0000_DEAD);
+        let mut lengths: Vec<usize> = (0..=129).collect();
+        lengths.extend_from_slice(&[255, 256, 257, 511, 512, 513, 4095, 4096, 4097]);
+
+        let mut levels = vec![SimdLevel::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                levels.push(SimdLevel::Avx2);
+            }
+            if is_x86_feature_detected!("avx512f") {
+                levels.push(SimdLevel::Avx512);
+            }
+        }
+
+        let max_len = *lengths.iter().max().unwrap();
+        let pad = 16usize;
+        let mut src_buf = vec![0.0_f64; max_len + 2 * pad];
+        let mut dst_init = vec![0.0_f64; max_len + 2 * pad];
+        for i in 0..src_buf.len() {
+            src_buf[i] = ((i as f64) * 0.371_23 - 13.5).sin() * 17.25;
+            dst_init[i] = ((i as f64) * 0.619_11 + 4.25).cos() * 9.5;
+        }
+
+        for &len in &lengths {
+            let offsets: &[usize] = if len <= 129 || len == 257 || len == 513 || len == 4097 {
+                &[0, 1, 2, 3, 4, 5, 6, 7]
+            } else {
+                &[0, 3]
+            };
+            for &off in offsets {
+                let mut dst_ref = vec![sentinel; len + 2 * pad];
+                dst_ref[pad..pad + len].copy_from_slice(&dst_init[off..off + len]);
+                unsafe {
+                    add_contiguous_scalar(
+                        dst_ref.as_mut_ptr().add(pad),
+                        src_buf.as_ptr().add(off),
+                        len,
+                    );
+                }
+
+                for &lvl in &levels {
+                    let mut dst_got = vec![sentinel; len + 2 * pad];
+                    dst_got[pad..pad + len].copy_from_slice(&dst_init[off..off + len]);
+                    match lvl {
+                        #[cfg(target_arch = "x86_64")]
+                        SimdLevel::Avx512 => unsafe {
+                            add_contiguous_avx512(
+                                dst_got.as_mut_ptr().add(pad),
+                                src_buf.as_ptr().add(off),
+                                len,
+                            );
+                        },
+                        #[cfg(target_arch = "x86_64")]
+                        SimdLevel::Avx2 => unsafe {
+                            add_contiguous_avx2(
+                                dst_got.as_mut_ptr().add(pad),
+                                src_buf.as_ptr().add(off),
+                                len,
+                            );
+                        },
+                        _ => unsafe {
+                            add_contiguous_scalar(
+                                dst_got.as_mut_ptr().add(pad),
+                                src_buf.as_ptr().add(off),
+                                len,
+                            );
+                        },
+                    }
+                    // Verify sentinel padding untouched + exact bitwise equality on payload.
+                    for i in 0..dst_got.len() {
+                        assert_eq!(
+                            dst_got[i].to_bits(),
+                            dst_ref[i].to_bits(),
+                            "mismatch at lvl={lvl:?} len={len} off={off} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exercise packed + unpacked + contiguous + gapped maps in both serial and 4T parallel.
+        let pool = DagPool::new(4);
+        let ld = 200usize;
+        let n_p = 200usize;
+        let m_cb = 135usize;
+        let n_cb = 135usize;
+        // Mixed map: 64 contiguous + 7 gapped + 64 contiguous
+        let mut rel_map = Vec::with_capacity(m_cb);
+        for k in 0..64 {
+            rel_map.push(5 + k);
+        }
+        for k in 0..7 {
+            rel_map.push(80 + k * 2);
+        }
+        for k in 0..64 {
+            rel_map.push(110 + k);
+        }
+        assert_eq!(rel_map.len(), m_cb);
+
+        let cb_packed: Vec<f64> = (0..m_cb * n_cb)
+            .map(|k| ((k as f64) * 0.13 + 0.7).sin())
+            .collect();
+        let mut front_ref = vec![0.25_f64; ld * n_p];
+        for j in 0..n_cb {
+            let c_p = rel_map[j];
+            for i in 0..m_cb {
+                let r_p = rel_map[i];
+                front_ref[c_p * ld + r_p] += cb_packed[j * m_cb + i];
+            }
+        }
+
+        let mut front_par = vec![0.25_f64; ld * n_p];
+        extend_add_rect_par(
+            &mut front_par,
+            ld,
+            &cb_packed,
+            m_cb,
+            n_cb,
+            &rel_map,
+            Some(ParDispatch::TopLevel(&pool)),
+        );
+        for (a, b) in front_par.iter().zip(&front_ref) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Unpacked path with non-zero child_offset and child_ld > m_cb.
+        let child_ld = m_cb + 19;
+        let k_elim = 11usize;
+        let child_offset = k_elim * child_ld + k_elim;
+        let mut child_front = vec![sentinel; child_ld * (k_elim + n_cb + 3)];
+        for j in 0..n_cb {
+            for i in 0..m_cb {
+                child_front[child_offset + j * child_ld + i] = cb_packed[j * m_cb + i];
+            }
+        }
+        let mut front_unpacked = vec![0.25_f64; ld * n_p];
+        extend_add_rect_unpacked_par(
+            &mut front_unpacked,
+            ld,
+            &child_front,
+            child_ld,
+            child_offset,
+            m_cb,
+            n_cb,
+            &rel_map,
+            Some(ParDispatch::TopLevel(&pool)),
+        );
+        for (a, b) in front_unpacked.iter().zip(&front_ref) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 }

@@ -1037,6 +1037,43 @@ struct DenseTaskMeta {
     ipiv_offset: usize,
 }
 
+#[inline]
+fn mf_can_use_workers(est: Option<f64>) -> bool {
+    est.is_some_and(|x| {
+        x.is_finite() && x >= crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD
+    })
+}
+
+/// Partition non-singleton BTF tasks into `(dominant, remainder)`.
+/// Dominant MF blocks (strictly exceeding an equal per-thread share) run at pool depth 0
+/// largest-first; equal-share and non-MF blocks stay in the parallel remainder.
+fn partition_btf_tasks<P>(
+    num_tasks: usize,
+    weights: &[f64],
+    total_work: f64,
+    n_threads: usize,
+    mut is_mf_eligible: P,
+) -> (Vec<usize>, Vec<usize>)
+where
+    P: FnMut(usize) -> bool,
+{
+    let n_threads_f = n_threads as f64;
+    let threshold = total_work * (1.0 + 1e-12);
+    let mut dominant: Vec<usize> = Vec::new();
+    let mut remainder: Vec<usize> = Vec::new();
+    for task_idx in 0..num_tasks {
+        let is_mf = is_mf_eligible(task_idx);
+        let dom = is_mf && weights[task_idx] * n_threads_f > threshold;
+        if dom {
+            dominant.push(task_idx);
+        } else {
+            remainder.push(task_idx);
+        }
+    }
+    dominant.sort_unstable_by(|&a, &b| weights[b].total_cmp(&weights[a]));
+    (dominant, remainder)
+}
+
 /// Partition BTF non-singleton tasks so dominant multifrontal blocks run directly on the
 /// calling thread at pool depth 0 (unlocking full `execute_tree_dag` + `TopLevel` intra-front
 /// parallelism across all workers) while smaller blocks execute in parallel via `DagPool`.
@@ -1046,7 +1083,7 @@ fn dispatch_btf_tasks<F, P>(
     total_work: f64,
     pool: &DagPool,
     aborted: &AtomicBool,
-    mut is_mf_eligible: P,
+    is_mf_eligible: P,
     run_task: F,
 ) where
     F: Fn(usize) + Sync,
@@ -1066,20 +1103,9 @@ fn dispatch_btf_tasks<F, P>(
         return;
     }
 
-    let n_threads_f = n_threads as f64;
-    let mut dominant: Vec<usize> = Vec::new();
-    let mut remainder: Vec<usize> = Vec::new();
-    for task_idx in 0..num_tasks {
-        let is_mf = is_mf_eligible(task_idx);
-        let dom = is_mf && weights[task_idx] * n_threads_f >= total_work;
-        if dom {
-            dominant.push(task_idx);
-        } else {
-            remainder.push(task_idx);
-        }
-    }
+    let (dominant, remainder) =
+        partition_btf_tasks(num_tasks, weights, total_work, n_threads, is_mf_eligible);
 
-    dominant.sort_unstable_by(|&a, &b| weights[b].total_cmp(&weights[a]));
     for task_idx in dominant {
         if aborted.load(Ordering::Acquire) {
             break;
@@ -1690,9 +1716,8 @@ pub fn klu_factor_with_plan(
                 if plan.task_dense_meta[task_idx].is_some() || large_block.is_none() {
                     return false;
                 }
-                if let Some(est) = plan.task_mf_est_flops.get(task_idx).and_then(|&v| v)
-                    && est < crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD
-                {
+                let est = plan.task_mf_est_flops.get(task_idx).copied().flatten();
+                if !mf_can_use_workers(est) {
                     return false;
                 }
                 let block_id = plan.non_singleton_ids[task_idx];
@@ -1961,9 +1986,7 @@ impl KluBlockFactors {
                 let block_id = non_singleton_ids[task_idx];
                 // SAFETY: `self.blocks` is not mutated until `dispatch_btf_tasks` invokes `run_task`.
                 match unsafe { &*block_slots.get_mut(block_id) } {
-                    BlockFactor::Multifrontal(mf) => mf.symbolic_est_flops().is_none_or(|est| {
-                        est >= crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD
-                    }),
+                    BlockFactor::Multifrontal(mf) => mf_can_use_workers(mf.symbolic_est_flops()),
                     _ => false,
                 }
             })
@@ -2947,5 +2970,112 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         assert!(diff_ref < 1e-11, "refactor parity diff {diff_ref:e}");
+    }
+
+    #[test]
+    fn btf_unknown_estimate() {
+        let thresh = crate::numeric::multifrontal::SMALL_MATRIX_1T_FLOP_THRESHOLD;
+        assert!(!mf_can_use_workers(None));
+        assert!(!mf_can_use_workers(Some(f64::NAN)));
+        assert!(!mf_can_use_workers(Some(f64::INFINITY)));
+        assert!(!mf_can_use_workers(Some(f64::NEG_INFINITY)));
+        assert!(!mf_can_use_workers(Some(-1.0)));
+        assert!(!mf_can_use_workers(Some(0.0)));
+        assert!(!mf_can_use_workers(Some(thresh * 0.999)));
+        assert!(mf_can_use_workers(Some(thresh)));
+        assert!(mf_can_use_workers(Some(thresh * 10.0)));
+    }
+
+    #[test]
+    fn btf_equal_share() {
+        // 4 equal blocks on 4 threads must all remain in the parallel remainder.
+        let w4 = [25_000.0; 4];
+        let tot4: f64 = w4.iter().sum();
+        let (dom4, rem4) = partition_btf_tasks(w4.len(), &w4, tot4, 4, |_| true);
+        assert!(dom4.is_empty(), "4 equal blocks on 4T must not be promoted: {dom4:?}");
+        assert_eq!(rem4, vec![0, 1, 2, 3]);
+
+        // 8 equal blocks on 8 threads must all remain in the parallel remainder.
+        let w8 = [25_000.0; 8];
+        let tot8: f64 = w8.iter().sum();
+        let (dom8, rem8) = partition_btf_tasks(w8.len(), &w8, tot8, 8, |_| true);
+        assert!(dom8.is_empty(), "8 equal blocks on 8T must not be promoted: {dom8:?}");
+        assert_eq!(rem8, (0..8).collect::<Vec<_>>());
+
+        // Nonintegral equal weights near floating-point rounding boundaries (3 equal on 3T).
+        let w3 = [100_000.0 / 3.0; 3];
+        let tot3: f64 = w3.iter().sum();
+        let (dom3, rem3) = partition_btf_tasks(w3.len(), &w3, tot3, 3, |_| true);
+        assert!(dom3.is_empty(), "3 equal nonintegral blocks on 3T must not be promoted: {dom3:?}");
+        assert_eq!(rem3, vec![0, 1, 2]);
+
+        // Verify actual parallel dispatch executes all 4 equal tasks on 4 threads.
+        let pool = DagPool::new(4);
+        let aborted = AtomicBool::new(false);
+        let count = AtomicUsize::new(0);
+        dispatch_btf_tasks(w4.len(), &w4, tot4, &pool, &aborted, |_| true, |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn btf_dominant_preserved() {
+        use std::collections::HashSet;
+
+        let pool = DagPool::new(4);
+
+        // Dominant MF block (> 1/4 share) promoted largest-first and engages pool workers.
+        let weights = [50_000.0, 90_000.0, 10_000.0, 10_000.0];
+        let total: f64 = weights.iter().sum();
+        let (dom, rem) = partition_btf_tasks(weights.len(), &weights, total, 4, |i| i < 2);
+        assert_eq!(dom, vec![1, 0]);
+        assert_eq!(rem, vec![2, 3]);
+
+        let aborted = AtomicBool::new(false);
+        let order: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let worker_count = AtomicUsize::new(0);
+        dispatch_btf_tasks(
+            weights.len(),
+            &weights,
+            total,
+            &pool,
+            &aborted,
+            |i| i < 2,
+            |idx| {
+                order.lock().unwrap().push(idx);
+                if idx == 1 {
+                    let seen: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+                    pool.parallel_for(64, |_| {
+                        std::thread::yield_now();
+                        seen.lock().unwrap().insert(std::thread::current().id());
+                    });
+                    worker_count.store(seen.lock().unwrap().len(), Ordering::Relaxed);
+                }
+            },
+        );
+        let ran = order.lock().unwrap();
+        assert_eq!(&ran[..2], &[1, 0], "dominant blocks must run largest-first");
+        assert_eq!(ran.len(), 4);
+        assert!(worker_count.load(Ordering::Relaxed) >= 2);
+
+        // Abort during first dominant block skips remaining dominant and remainder tasks.
+        let aborted2 = AtomicBool::new(false);
+        let ran2 = AtomicUsize::new(0);
+        dispatch_btf_tasks(
+            weights.len(),
+            &weights,
+            total,
+            &pool,
+            &aborted2,
+            |i| i < 2,
+            |idx| {
+                ran2.fetch_add(1, Ordering::Relaxed);
+                if idx == 1 {
+                    aborted2.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert_eq!(ran2.load(Ordering::Relaxed), 1);
     }
 }
