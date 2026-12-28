@@ -14,7 +14,7 @@
 
 ## 2. Core 116-Matrix Unsymmetric Corpus (`lu_116_epyc.csv`, 8-Thread EPYC Turin)
 
-Default FP64 `native_lu_8t`, `native_lu_1t`, and opt-in `native_lu_8t_fp32` all achieve **113/116 GOLD** (**99.1% GOLD** on 114 structurally nonsingular matrices, `med berr = 1.52e-16` FP64), compared to **105/116 PASS (102/116 GOLD)** for `mkl_pardiso_8t` (`iparm[23]=0`) and **91/116 PASS (91/116 GOLD)** for `mkl_pardiso_8t_ip24_10` (`iparm[23]=10`).
+Default FP64 `native_lu_8t`, `native_lu_1t`, and opt-in `native_lu_8t_fp32` all achieve **113/116 GOLD** (**99.1% GOLD** on 114 structurally nonsingular matrices, `med berr = 1.68e-16` FP64), compared to **105/116 PASS (102/116 GOLD)** for `mkl_pardiso_8t` (`iparm[23]=0`) and **91/116 PASS (91/116 GOLD)** for `mkl_pardiso_8t_ip24_10` (`iparm[23]=10`).
 
 | Solver | PASS | GOLD (`<=1e-12`) | Med `berr` | GM Ana (ms) | GM Fac (ms) | GM Ref (ms) | GM Slv (ms) | GM Tot (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

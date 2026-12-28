@@ -1,5 +1,6 @@
 {
   "version": "1.1.0",
+  "source_commit": "2540de7",
   "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
   "cpu": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz",
   "machine_type": "c4-standard-16",
@@ -28,6 +29,6 @@
     "refactor_iters": 3,
     "adaptive_sec": 999.0
   },
-  "bench_start": "2026-12-28T00:46:21Z",
-  "bench_end": "2026-12-28T01:17:14Z"
+  "bench_start": "2026-12-28T02:24:01Z",
+  "bench_end": "2026-12-28T02:51:37Z"
 }

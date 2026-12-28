@@ -1,5 +1,6 @@
 {
   "version": "1.1.0",
+  "source_commit": "2540de7",
   "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
   "cpu": "AMD EPYC 9B45",
   "machine_type": "c4d-standard-16",
@@ -29,6 +30,6 @@
     "refactor_iters": 3,
     "adaptive_sec": 999.0
   },
-  "bench_start": "2026-12-28T00:46:17Z",
-  "bench_end": "2026-12-28T01:17:16Z"
+  "bench_start": "2026-12-28T02:26:38Z",
+  "bench_end": "2026-12-28T02:56:58Z"
 }

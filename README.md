@@ -41,7 +41,7 @@ On cold single-thread rebuilds (`native_lu_rebuild_1t`), SciPy SuperLU is faster
 
 ## Eight threads against Intel oneMKL PARDISO
 
-Cold time includes analysis, factorization and one solve in FP64 (`A + F + S`); reuse `T10` adds 10 refactors and solves (`A + F + S + 10 * (R + S)`). Each cell gives **geometric mean / summed time ratio (`G` / `W`)** on matrices both solvers passed (`mkl / native_lu`, above `1.00x` favors Native LU).
+Cold time includes analysis, factorization and one solve in FP64 (`A + F + S`); reuse `T10` is 10 total solves (`A + F + S + 9 * (R + S)`). Each cell gives **geometric mean / summed time ratio (`G` / `W`)** on matrices both solvers passed (`mkl / native_lu`, above `1.00x` favors Native LU).
 
 | SuiteSparse set | AMD Ryzen 7 9800X3D (1.0.0) | AMD EPYC 9B45 Turin (1.1.0, 8T) | Intel Xeon Platinum 8581C (1.1.0, 8T) |
 |---|---:|---:|---:|
