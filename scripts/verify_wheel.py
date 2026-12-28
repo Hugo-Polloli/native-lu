@@ -39,7 +39,7 @@ def normwise_berr(A: sp.spmatrix, x: np.ndarray, b: np.ndarray) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify an installed native-lu wheel.")
-    ap.add_argument("--expected-version", default="1.1.0")
+    ap.add_argument("--expected-version", default="1.2.0")
     ap.add_argument("--expected-simd", default="", help="Optional required simd_level() value (e.g. neon)")
     ap.add_argument("--repo-root", default="", help="Optional repo root that must NOT be loaded")
     args = ap.parse_args()

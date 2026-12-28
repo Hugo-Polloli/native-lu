@@ -1,7 +1,7 @@
 [project]
 name = "native-lu"
-version = "1.1.0"
-description = "Pure-Rust, zero-dependency, AVX-512 + multi-threaded general unsymmetric sparse direct LU solver (PAQ = LU)"
+version = "1.2.0"
+description = "Pure-Rust, zero-dependency, SIMD (AVX-512/AVX2/NEON) + multi-threaded general unsymmetric sparse direct LU solver (PAQ = LU)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "PolyForm-Noncommercial-1.0.0"

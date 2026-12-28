@@ -89,7 +89,7 @@ typedef struct NativeLuStats {
     double  backward_err;
 } NativeLuStats;
 
-/* Return static NUL-terminated SemVer string ("1.1.0"). Never returns NULL. */
+/* Return static NUL-terminated SemVer string ("1.2.0"). Never returns NULL. */
 const char *native_lu_version(void);
 
 /* Return thread-local NUL-terminated UTF-8 error message for the last failed call ("" on OK). */

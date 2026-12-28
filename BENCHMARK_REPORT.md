@@ -168,3 +168,20 @@ With the `1.1.0` performance improvements (front/CB pool recycling with zero-UB 
 | Intel Xeon Platinum 8581C (`c4-standard-16`, MKL AVX-512) | Validation 48 | 46/48 | 43 | **1.36x / 1.16x / 1.16x** (30/43) | **1.29x / 1.19x / 1.19x** (31/43) | [INTEL_SUMMARY.md](benches/intel_xeon_8581c/INTEL_SUMMARY.md) |
 
 End-to-end 10-step changing-values Python refactor results are recorded in [benches/results_python_refactor.csv](benches/results_python_refactor.csv) (AMD Ryzen 7 9800X3D) and [benches/amd_epyc_turin/results_python_refactor_epyc.csv](benches/amd_epyc_turin/results_python_refactor_epyc.csv) (AMD EPYC 9B45 Turin).
+
+## `1.2.0` ARM64 NEON Certification (GCP Axion `c4a-standard-16`) & Perf Round 2
+
+`1.2.0` adds native ARM64 NEON SIMD kernels (`SimdLevel::Neon`, `NATIVE_LU_SIMD_NEON = 3`) and Performance Round 2 (generation-tagged ND coarsening and FM heap optimizations giving `1.07x` ND dev speedup and `1.31x` Cold / `1.25x` `T10` on `rajat29`, hoisted AVX-512/AVX2/NEON extend-add dispatch, BTF `est_flops` and equal-share scheduling fixes, and bounded delay-bloat reduction cutting delayed pivots by `-22%` to `-48%`).
+
+On GCP Axion (`c4a-standard-16`, ARM Neoverse-V2 @ 3.0 GHz, 8 physical cores, portable build), NEON GEMM measures `305.2 GFLOP/s` FP64 and `680.4 GFLOP/s` FP32 (`2048x2048x2048`), and Core 116 (`113/116` GOLD) head-to-head results are:
+
+| Solver (GCP Axion `c4a-standard-16`) | PASS | GOLD | Common PASS | `native_lu_neon_8t` Speedup (Tot / Fac / Ref) |
+|---|---:|---:|---:|---|
+| `native_lu_neon_8t` (8T) | **113/116** | **113/116** | - | 1.00x (ref) |
+| `native_lu_scalar_8t` (8T) | 113/116 | 113/116 | 113 | **1.14x / 1.38x / 1.41x** |
+| `klu` (1T) | 84/116 | 73/116 | 84 | **2.59x / 9.93x / 11.48x** |
+| `umfpack` (1T) | 105/116 | 105/116 | 105 | **3.09x / 10.23x / 11.54x** |
+| `faer_8t` (8T) | 103/116 | 103/116 | 103 | **3.29x / 11.25x / 10.86x** |
+| `scipy_superlu` (1T) | 97/116 | 97/116 | 97 | **5.38x / 30.03x / -** |
+
+Full Axion logs and per-matrix CSVs are in [benches/arm64_axion_c4a/AXION_SUMMARY.md](benches/arm64_axion_c4a/AXION_SUMMARY.md).

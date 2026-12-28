@@ -1,16 +1,16 @@
 # Native LU
 
-Native LU is a Rust solver for real, unsymmetric sparse systems that can reuse the analysis when only the matrix values change. On AMD and Intel x86-64 CPUs it selects its own AVX-512 or AVX2 kernels at runtime, with a scalar fallback, so you can run it without installing Intel MKL.
+Native LU is a Rust solver for real, unsymmetric sparse systems that can reuse the analysis when only the matrix values change. At runtime it selects native AVX-512 or AVX2 kernels on x86-64 CPUs and NEON kernels on ARM64 CPUs (with a scalar fallback), with no dependency on Intel MKL or external BLAS.
 
 [Rust](#rust) · [C](#c) · [Python](#try-it-in-python) · [Julia](adapters/julia/NativeLU.jl) · [Matrix Market CLI](#benchmark-cli) · [PolyForm Noncommercial 1.0.0](LICENSE)
 
 ## Try it in Python
 
-Build a self-contained wheel (bundling the portable `x86-64` Rust library with runtime AVX2/AVX-512 dispatch) and install it with `pip`:
+Build a self-contained wheel (bundling the portable `x86-64` or `aarch64`/`arm64` Rust library with runtime AVX2/AVX-512/NEON dispatch; `.github/workflows/wheels.yml` builds `win_amd64`, `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`, and `macosx_11_0_arm64`) and install it with `pip`:
 
 ```bash
 python scripts/build_wheel.py --out-dir dist
-pip install dist/native_lu-1.1.0-py3-none-*.whl
+pip install dist/native_lu-1.2.0-py3-none-*.whl
 ```
 
 Or run directly from a source checkout after `cargo build --release --offline` (`cd python` and start Python).
@@ -54,7 +54,23 @@ On Intel Xeon 8581C (`MKL_VERBOSE=1` verified AVX-512 DGEMM), Native LU `1.1.0` 
 
 On all three CPUs Native LU reached GOLD (`<= 1e-12` normwise backward error) on 113/116 Core matrices and 46/46 nonsingular Validation matrices. It rejected two singular matrices in each set and timed out on Core's `cage12` at 60 s.
 
-[Benchmark protocol](BENCHMARK_REPORT.md) · [AMD EPYC Turin (`1.1.0`)](benches/amd_epyc_turin/EPYC_SUMMARY.md) · [Intel Xeon (`1.1.0`)](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
+[Benchmark protocol](BENCHMARK_REPORT.md) · [AMD EPYC Turin (`1.1.0`)](benches/amd_epyc_turin/EPYC_SUMMARY.md) · [Intel Xeon (`1.1.0`)](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [GCP Axion ARM64 (`1.2.0`)](benches/arm64_axion_c4a/AXION_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
+
+## ARM64 NEON (`1.2.0`) on GCP Axion (`c4a-standard-16`, Neoverse-V2)
+
+`native-lu 1.2.0` adds a native ARM64 NEON SIMD backend (`SimdLevel::Neon`, `NATIVE_LU_SIMD_NEON = 3`) with `8x8` FP64 / `16x8` FP32 GEMM microkernels, NEON dense panel LU / TRSM / TRSV / GEMV, and hoisted NEON multifrontal extend-add. On GCP Axion (`c4a-standard-16`, ARM Neoverse-V2, 8 physical cores, portable build), NEON GEMM reaches `305 GFLOP/s` FP64 and `680 GFLOP/s` FP32 (`2048x2048x2048`). Across SuiteSparse Core 116 (`113/116` GOLD), `native_lu_neon_8t` measures:
+
+| Baseline (Core 116, GCP Axion 8T) | Common PASS | `native_lu_neon_8t` Speedup (Tot / Fac / Ref) |
+|---|---:|---|
+| `native_lu_scalar_8t` (8T) | 113 | **1.14x** / **1.38x** / **1.41x** |
+| `faer_8t` (8T) | 103 | **3.29x** / **11.25x** / **10.86x** |
+| `umfpack` (1T) | 105 | **3.09x** / **10.23x** / **11.54x** |
+| `klu` (1T) | 84 | **2.59x** / **9.93x** / **11.48x** |
+| `scipy_superlu` (1T) | 97 | **5.38x** / **30.03x** / - |
+
+Full CSVs and kernel logs are in [benches/arm64_axion_c4a/AXION_SUMMARY.md](benches/arm64_axion_c4a/AXION_SUMMARY.md).
+
+`1.2.0` also ships Performance Round 2: generation-tagged ND coarsening and FM heap optimizations (`1.07x` ND dev speedup, `rajat29` `1.31x` Cold / `1.25x` `T10`), hoisted AVX-512/AVX2/NEON extend-add dispatch, BTF `est_flops` and equal-share scheduling fixes, and bounded delay-bloat reduction (`-22%` to `-48%` delayed pivots).
 
 Authorship: the solver, tests, scripts and documentation were written by AI coding agents.
 
@@ -68,7 +84,7 @@ where $A \in \mathbb{R}^{n \times n}$ is a general real nonsingular sparse matri
 
 `native-lu` combines two factorization engines behind a single automatic dispatcher:
 - Reducible and ultra-sparse graphs (SPICE circuits, chemical process Jacobians, power-grid switching networks) decompose via Dulmage-Mendelsohn Block Triangular Form (BTF) into singletons, small contiguous-arena dense blocks, and Gilbert-Peierls left-looking sparse LU blocks with zero-DFS same-pivot refactorization.
-- Large irreducible and mesh-like graphs (CFD, semiconductor TCAD, FEM, electromagnetics) factor via a parallel bottom-up supernodal rectangular multifrontal engine with inter-nodal delayed pivoting and runtime-dispatched AVX-512 (`24x8` FP64, `48x8` FP32) and AVX2 (`8x6` FP64, `16x6` FP32) BLAS-3 microkernels.
+- Large irreducible and mesh-like graphs (CFD, semiconductor TCAD, FEM, electromagnetics) factor via a parallel bottom-up supernodal rectangular multifrontal engine with inter-nodal delayed pivoting and runtime-dispatched AVX-512 (`24x8` FP64, `48x8` FP32), AVX2 (`8x6` FP64, `16x6` FP32), and ARM64 NEON (`8x8` FP64, `16x8` FP32) BLAS-3 microkernels.
 
 <details>
 <summary>Architecture diagram and module map</summary>
@@ -95,7 +111,7 @@ flowchart LR
 | `src/preproc/` | Duff-Koster MC64 Job 5 maximum-product matching and dual scaling (`mc64.rs`: O(nnz) diagonal fast path, ratio-domain Phase 1, lazy per-column log costs, Hopcroft-Karp tight-edge matching, indexed-heap Dijkstra with fallback Ruiz warm-start, Hall dead-row pruning, reusable `Mc64Workspace`); iterative `L_inf` Ruiz equilibration (`equilibrate.rs`). |
 | `src/ordering/` | Iterative stack-safe Tarjan SCC BTF and scaled block extraction (`btf.rs`); pure-Rust COLAMD (`colamd.rs`); AMD on `G(P_m A + (P_m A)^T)` (`amd_aat.rs`); parallel multilevel Nested Dissection (`nd_aat.rs`); identical-adjacency graph compression and automatic selector (`mod.rs`). |
 | `src/symbolic/` | Elimination trees, parallel nnz-balanced edge bucketing (`nnz >= 1,500,000`), postordering, Gilbert-Ng-Peyton column counts (`etree.rs`), and relaxed supernode amalgamation (`supernode.rs`, default `supernode_relax = 16`). |
-| `src/kernel/` | Runtime-dispatched BLIS-packed rectangular GEMM (`gemm_avx512.rs`: AVX-512 `24x8` FP64 and `48x8` FP32 with 8x K-unroll and in-register `8x8` transpose packers; AVX2 `8x6` FP64 and `16x6` FP32; scalar `4x4`); blocked threshold-pivoted panel LU, TRSM, parallel TRSV, and 8-col AVX-512 / 4-col AVX2 GEMV in `f64` and `f32` (`dense_lu.rs`). |
+| `src/kernel/` | Runtime-dispatched BLIS-packed rectangular GEMM (`gemm_avx512.rs`: AVX-512 `24x8` FP64 and `48x8` FP32 with 8x K-unroll and in-register `8x8` transpose packers; AVX2 `8x6` FP64 and `16x6` FP32; `gemm_neon.rs`: ARM64 NEON `8x8` FP64 and `16x8` FP32; scalar `4x4`); blocked threshold-pivoted panel LU, TRSM, parallel TRSV, and AVX-512 / AVX2 / NEON GEMV in `f64` and `f32` (`dense_lu.rs`). |
 | `src/parallel/` | Lock-free Chase-Lev work-stealing thread pool, bottom-up assembly-tree DAG scheduler, weighted LPT block dispatch, and idle-aware nested 2D intra-front parallelism (`dag_pool.rs`). |
 | `src/numeric/` | KLU-style BTF-first dispatcher (`klu_block.rs`); Gilbert-Peierls sparse LU with zero-DFS `refactor_same_pivots()` (`gp_lu.rs`); parallel bottom-up rectangular multifrontal engine with delayed pivoting, `DirectDense` single-child handoff, and adaptive temporal/non-temporal AVX-512 stores (`multifrontal.rs`, `workspace.rs`); two-level tree-parallel + depth-wavefront forward/backward single-RHS solves (`SolveSchedule`), sequential transpose (`A^T x = b`) and BLAS-3 multi-RHS solves, plus classical IR and DD-GMRES-IR (`solve.rs`); opt-in FP32 multifrontal factorization with scoped MXCSR FTZ/DAZ + FP64 GMRES-IR (`fp32.rs`). |
 | `src/ffi/` | Stable C-ABI v1.0 (`c_api.rs`, `include/native_lu.h`) with 16 exported symbols, `catch_unwind` panic boundaries, thread-local error messages, and 32-bit / 64-bit CSC entry points. |
@@ -397,7 +413,7 @@ AMD Ryzen 7 9800X3D rows below were compiled from the `2f5ce6b` solver source (s
 
 1. **Intel MKL AMD AVX2 dispatch, Intel Xeon verification, and session/determinism disclosures**: On AMD Ryzen 7 9800X3D (Zen 5), Intel MKL dispatches AVX2 (256-bit) kernels on this CPU (`525.2-544.6 GFLOP/s` 8T) whereas `native-lu` executes native Zen 5 AVX-512 (512-bit) kernels (`927.9-1,035.0 GFLOP/s` 8T FP64); in the same quiet-box session across 102 common PASS pairs on the 116-matrix AMD corpus, `native-lu 8T` achieves `1.29x` geomean Total (`1.14x` median, `1.05x` summed wall time at `18.69s vs 19.59s`, summed Solve `2.27x` at `0.54s vs 1.23s`), and `1.56x` geomean Total (`1.52x` median, `1.94x` Solve) across 42 common PASS pairs on the 48-matrix previously held-out file-disjoint validation corpus (`1.57x` vs MKL `iparm[23]=10`; `0` single-refactor exceptions on `native-lu` or MKL in either same-session run, while merged baseline rows have 1 refactor iteration on `15` `faer`, `14` UMFPACK, `11` KLU [`7` PASS], `1` cuDSS on core, and `6` KLU, `5` `faer`, `4` UMFPACK on validation). On Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, commit `2f5ce6b`, AVX-512 DGEMM dispatch verified via `MKL_VERBOSE=1` at `614.2-619.6` median / `636.6 GFLOP/s` peak 8T DGEMM, same-session interleaved across all 5 solvers, equal 60 s timeout / strict 3v3 refactor protocol with `0` exceptions), `native-lu 8T` achieved `113/116` GOLD and led MKL `iparm[23]=0` in every phase on core 116 (Cold `G = 1.20x`, `W = 0.96x`, `min(G,W) = 0.96x`, `1.05x` median, `53/102` wins, `1.24x` Solve, summed Solve `1.39x`, Large/Hard `1.02x` Total / `1.31x` Solve; `T10` `G = 1.16x`, `W = 0.95x`, `64/102` wins) and beat MKL on BOTH `G` and `W` on validation 48 (`46/46` GOLD, Cold `G = 1.27x`, `W = 1.03x`, `min(G,W) = 1.03x`, `1.06x` median, `23/43` wins, Large/Hard `G = 1.11x`, `W = 1.03x`; `T10` `G = 1.11x`, `W = 1.03x`, `24/43` wins). Single-threaded (`num_threads = 1`) execution is bit-identical across runs; multi-threaded (`num_threads > 1`) execution exhibits normal floating-point rounding-level non-determinism in parallel reductions while maintaining GOLD normwise backward stability (`<= 1e-12`).
 2. **Timeouts, singular detection, IR floor, and subnormals**: Across the 116-matrix corpus, `cage12` exceeds the 60 s timeout for both `native-lu` and MKL PARDISO 8T on both AMD and Intel (KLU, UMFPACK, `faer`, and SuperLU use a 30 s timeout on the 116-matrix AMD corpus and an equal 60 s timeout on the 48-matrix unseen corpus). Structurally singular matrices (`bips07_3078`, `bauru5727`, `bips07_2476`, `rank < n`) are rejected via exact bipartite matching, while numerically singular matrices (`bips07_1998` and rank-deficient matrices) are rejected under default `small_pivot_tol = 0.0` using a `2.8e-15 * scale_ref` strict machine-noise floor (lowered from `4e-15` after `rim`'s legitimate pressure-mode pivot landed at `~3.9e-15` on Linux Intel Xeon, while still rejecting all 60/60 singular checks across Rust/CLI/C-ABI/Python and `--scaling none`). Subnormal entries (`< f64::MIN_POSITIVE`, e.g., a 1x1 subnormal scalar `[1e-310]`) fall below the normal-range matching/pivot floor and are rejected as singular under default settings. Iterative refinement targets `ir_tol = 1e-12` (normwise backward error) and returns `LuError::NumericalBreakdown` only if refinement fails to reach the `1e-4` failure floor. Note that `GOLD <= 1e-12` measures normwise backward stability, not forward error on severely ill-conditioned matrices (`shyy161`/`shyy41`, where `shyy161` attains `berr = 1.15e-20` with a huge condition number and large forward error).
-3. **Real-valued matrices only**: Complex-valued matrices (`Complex64`/`Complex128`) are not supported in `native-lu 1.1.0` (the Python drop-in handles complex right-hand sides for real matrices by splitting real and imaginary parts).
+3. **Real-valued matrices only**: Complex-valued matrices (`Complex64`/`Complex128`) are not supported in `native-lu 1.2.0` (the Python drop-in handles complex right-hand sides for real matrices by splitting real and imaginary parts).
 4. **Opt-in FP32-IR precision tradeoffs**: `--precision fp32` (`PrecisionMode::Fp32Ir`, using scoped MXCSR FTZ/DAZ during `f32` factorization) is strictly opt-in and records actual precision (`fp32` vs `fp64_fallback`) in `LuStats::precision_used` and CLI JSON (`"precision_used"`). When FP32 factorization hits a numerical/memory guard or a solve requires `>= 40` inner GMRES iterations, the handle falls back cleanly to FP64 and sets a sticky flag so subsequent solves and `refactor_values` calls stay in FP64. It accelerates compute-bound multifrontal refactorization (**1.16x** overall / **1.56x** on true-`fp32` matrices on the 116-matrix corpus, and **1.11x** overall / **1.40x** on true-`fp32` matrices on the 48-matrix validation corpus over FP64), while summed Solve (`0.99s vs 0.61s` core, `0.34s vs 0.32s` validation) and summed Total (`29.44s vs 22.36s` core, `14.77s vs 11.16s` validation) are slower than default FP64 due to FP64 GMRES-IR solve overhead and first-factor fallback cost. Extremely ill-conditioned matrices (`cond(A) > 1e7`) may stall in FP32-IR and fall back to default FP64.
 5. **Licensing**: `native-lu` is licensed under the PolyForm Noncommercial License 1.0.0 (source-available, noncommercial; not OSI open-source; commercial use requires a separate license).
 

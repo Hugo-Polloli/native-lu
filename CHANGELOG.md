@@ -2,6 +2,30 @@
 
 All notable changes to `native-lu` are documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### ARM64 NEON SIMD Backend & Wheels
+
+- **ARM64 NEON kernels (`src/kernel/gemm_neon.rs`, `src/kernel/dense_lu.rs`, `src/kernel/mod.rs`, `src/numeric/multifrontal.rs`)**:
+  - Added `SimdLevel::Neon` and C-ABI constant `NATIVE_LU_SIMD_NEON = 3` (`include/native_lu.h`, `src/ffi/c_api.rs`, `python/native_lu/_ffi.py`).
+  - Implemented BLIS-packed ARM64 NEON `8x8` FP64 and `16x8` FP32 GEMM microkernels, NEON dense panel LU / TRSM / TRSV / GEMV kernels, and hoisted NEON multifrontal extend-add (`extend_add_range_neon` calling `add_contiguous_neon`).
+- **ARM64 wheel packaging (`.github/workflows/wheels.yml`, `scripts/build_wheel.py`, `scripts/verify_wheel.py`)**:
+  - Added `manylinux_2_28_aarch64` (ELF AArch64 + `<= GLIBC_2.28` audit) and `macosx_11_0_arm64` (Mach-O arm64 audit) wheel build and clean-venv verification jobs with `--expected-simd neon`.
+- **GCP Axion ARM64 certification (`benches/arm64_axion_c4a/AXION_SUMMARY.md`)**:
+  - On GCP `c4a-standard-16` (Google Axion, ARM Neoverse-V2, 8 physical cores, portable build): NEON GEMM reaches **305 GFLOP/s** FP64 and **680 GFLOP/s** FP32 (`2048x2048x2048`, `2.65x` FP64 / `22.38x` FP32 over scalar).
+  - Core 116 (`113/116` GOLD): `native_lu_neon_8t` beats `native_lu_scalar_8t` by **1.38x** Fac / **1.41x** Ref (**1.14x** Tot), `faer_8t` by **3.29x** Tot / **11.25x** Fac, `umfpack` (1T) by **3.09x** Tot / **10.23x** Fac, `klu` (1T) by **2.59x** Tot / **9.93x** Fac, and `scipy_superlu` (1T) by **5.38x** Tot / **30.03x** Fac.
+
+### Performance Round 2 (`src/ordering/`, `src/numeric/`)
+
+- **Nested Dissection coarsening & FM refinement (`src/ordering/nd_aat.rs`, `src/ordering/mod.rs`)**:
+  - Replaced repeated per-level hash clears with a generation-tagged hash table, streamlined FM gain heap updates, and tuned the hub-aware automatic ordering selector (`1.07x` ND dev speedup; `rajat29` `1.31x` Cold / `1.25x` `T10`).
+- **Hoisted multifrontal extend-add dispatch (`src/numeric/multifrontal.rs`)**:
+  - Hoisted SIMD ISA dispatch (`extend_add_range_avx512`, `extend_add_range_avx2`, `extend_add_range_neon`, `extend_add_range_scalar`) outside column and segment loops so contiguous accumulation kernels inline directly without per-segment feature-dispatch boundaries.
+- **BTF `est_flops` & equal-share scheduling (`src/numeric/klu_block.rs`)**:
+  - Corrected BTF block work estimation (`est_flops`) and equal-share parallel dispatch across multifrontal and sparse BTF blocks.
+- **Bounded delay-bloat reduction (`src/numeric/multifrontal.rs`)**:
+  - Tightened delayed-pivot anti-bloat control with a 16-delay floor, cutting delayed pivots by **-22% to -48%** on high-delay fronts while passing all 6 adversarial red-team gates (including Gates 1 & 6).
+
 ## [1.1.0] - 2026-12-28
 
 ### Packaging, Examples, and Benchmarks
