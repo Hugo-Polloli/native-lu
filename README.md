@@ -62,7 +62,20 @@ Rust uses `Complex64 { re: f64, im: f64 }`, `ComplexCscMatrix` and `ComplexLuSol
 
 The C functions in [native_lu.h](include/native_lu.h) use `native_lu_z_*`, a distinct handle, and interleaved pairs of doubles. Refactor reuses the symbolic plan and recomputes numerical pivots. A failed in-place numerical refactor requires a successful factor or refactor before solving again.
 
-The benchmark CLI detects complex coordinate headers, including symmetric, Hermitian and skew-symmetric storage. For these inputs `--rhs` and `--dump-x` use little-endian pairs of doubles in real, imaginary order. The default generated solution uses the real benchmark signal at i for the real part and at i + 0.5 for the imaginary part. The performance results below cover real systems.
+The benchmark CLI detects complex coordinate headers, including symmetric, Hermitian and skew-symmetric storage. For these inputs `--rhs` and `--dump-x` use little-endian pairs of doubles in real, imaginary order. The default generated solution uses the real benchmark signal at i for the real part and at i + 0.5 for the imaginary part. The earlier release benchmarks cover real systems.
+
+### Complex SuiteSparse results
+
+The [23-matrix suite](benches/complex_suitesparse/) measures fresh analysis, factorization and one solve. Native LU and oneMKL 2026.3 PARDISO (`mtype=13`) used eight threads. SciPy 1.18.1 used sequential SuperLU. Each solver had 60 seconds per matrix for one warmup and three interleaved measured runs. A passing series required normwise backward error at most `1e-10` in all four runs.
+
+| CPU | Native LU passed | PARDISO passed | SuperLU passed | PARDISO / Native LU, G / W, wins | SuperLU / Native LU, G / W, wins |
+|---|---:|---:|---:|---:|---:|
+| [Xeon Platinum 8581C](benches/complex_suitesparse/results_complex_xeon.csv) | 20/23 | 21/23 | 14/23 | 0.759 / 0.513, 5/18 | 2.768 / 5.625, 13/14 |
+| [EPYC 9B45](benches/complex_suitesparse/results_complex_epyc.csv) | 22/23 | 21/23 | 14/23 | 0.985 / 0.915, 5/20 | 3.111 / 5.890, 13/14 |
+
+G is the geometric mean of paired median time ratios. W divides the sums of medians. Ratios above one favor Native LU. Wins count faster Native LU cases among pairs passing on both solvers. PARDISO won most paired cases on both CPUs. SuperLU was faster on `mhd1280b`.
+
+Native LU and SuperLU rejected the structurally singular `dwg961a`. PARDISO met the residual threshold there and missed it on `RFdevice` and `kim2` on both hosts. Native LU timed out on Xeon for `fem_hifreq_circuit` and `dielFilterV2clx`. SuperLU timed out on eight inputs per host. The five [real controls](benches/complex_suitesparse/#real-controls) passed with both versions. The 1.2.0 / 1.3.0 geometric mean ratios were 0.979 on Xeon and 0.997 on EPYC.
 
 ## ARM64 NEON (`1.2.0`) on GCP Axion (`c4a-standard-16`, Neoverse-V2)
 

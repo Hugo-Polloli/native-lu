@@ -227,6 +227,11 @@ impl ComplexLuSolver {
             )?,
             HybridPlan::BtfKlu { plan, .. } => {
                 let e = &plan.extracted;
+                let singleton_scale = if self.opts.small_pivot_tol > 0. {
+                    v.iter().map(|z| z.maxabs()).fold(0., f64::max)
+                } else {
+                    0.
+                };
                 let mut blocks = Vec::with_capacity(e.blocks.len());
                 let mut task = 0;
                 for block in &e.blocks {
@@ -234,9 +239,7 @@ impl ComplexLuSolver {
                         BtfBlock::Singleton { val_idx, .. } => {
                             let d = v
                                 [val_idx.ok_or_else(|| E::Singular("missing singleton".into()))?];
-                            if d == Z::ZERO {
-                                return Err(E::Singular("zero singleton".into()));
-                            }
+                            let d = guard(d, singleton_scale, &self.opts, &mut stats.tiny_pivots)?;
                             stats.nnz_l += 1;
                             stats.nnz_u += 1;
                             Factors::One(d)
@@ -543,6 +546,7 @@ fn dense(
         n,
         true,
         &scale,
+        None,
         opts,
         &mut stats.tiny_pivots,
         None,
@@ -579,6 +583,12 @@ fn gp(
     stats: &mut LuStats,
 ) -> Result<Factors> {
     let n = order.len();
+    let mut row_max = unscaled_rows(opts, n);
+    if let Some(rows) = &mut row_max {
+        for (&i, z) in idx.iter().zip(v) {
+            rows[i] = rows[i].max(z.maxabs());
+        }
+    }
     let mut pinv = vec![usize::MAX; n];
     let mut x = vec![Z::ZERO; n];
     let mut seen = vec![usize::MAX; n];
@@ -653,6 +663,9 @@ fn gp(
         {
             p = diag
         }
+        if let Some(rows) = &row_max {
+            scale = scale.min(rows[p]);
+        }
         let d = guard(x[p], scale, opts, &mut stats.tiny_pivots)?;
         let mut rows = vec![p];
         let mut l = vec![d];
@@ -688,6 +701,22 @@ fn gp(
     })
 }
 
+// A large off-diagonal in an already eliminated row is not evidence
+// of cancellation at a small pivot in an otherwise small row.
+fn unscaled_rows(opts: &LuOptions, n: usize) -> Option<Vec<f64>> {
+    (opts.scaling == crate::ScalingMode::None && opts.small_pivot_tol == 0.).then(|| vec![0.; n])
+}
+fn front_stride(n: usize) -> usize {
+    let ld = n.next_multiple_of(4);
+    if ld % 256 == 0 { ld + 4 } else { ld }
+}
+#[test]
+fn front_strides_avoid_page_aliases() {
+    for n in 1..=1024 {
+        let ld = front_stride(n);
+        assert!(ld >= n && ld <= n + 7 && ld % 4 == 0 && ld % 256 != 0);
+    }
+}
 fn front_len(ld: usize, n: usize) -> Result<usize> {
     ld.checked_mul(n)
         .filter(|&v| v <= DEFAULT_MAX_FRONT_BYTES / size_of::<Z>())
@@ -713,12 +742,17 @@ fn mf(
 ) -> Result<Factors> {
     let ns = sym.num_supernodes;
     let mut scale = vec![0f64; sym.n];
+    let mut row_max = unscaled_rows(opts, sym.n);
     let entry = |i: usize, j: usize, p: usize| v[p].scale(dr[pr[i]], dc[pc[j]]);
     let mut lower = Vec::with_capacity(map.lower_val_map.len());
     let mut upper = Vec::with_capacity(map.upper_val_map.len());
     for j in 0..sym.n {
         for p in map.lower_col_ptr[j]..map.lower_col_ptr[j + 1] {
-            let z = entry(map.lower_new_row[p] as usize, j, map.lower_val_map[p]);
+            let i = map.lower_new_row[p] as usize;
+            let z = entry(i, j, map.lower_val_map[p]);
+            if let Some(rows) = &mut row_max {
+                rows[i] = rows[i].max(z.maxabs());
+            }
             scale[j] = scale[j].max(z.maxabs());
             lower.push(z)
         }
@@ -726,6 +760,9 @@ fn mf(
             let i = map.upper_new_col[p] as usize;
             let z = entry(j, i, map.upper_val_map[p]);
             scale[i] = scale[i].max(z.maxabs());
+            if let Some(rows) = &mut row_max {
+                rows[j] = rows[j].max(z.maxabs());
+            }
             upper.push(z)
         }
     }
@@ -756,7 +793,7 @@ fn mf(
         rows.extend_from_slice(sym.snode_update_rows(s));
         cols.extend_from_slice(sym.snode_update_rows(s));
         let n = rows.len();
-        let ld = n.next_multiple_of(4) + if n % 256 == 0 { 4 } else { 0 };
+        let ld = front_stride(n);
         let len = front_len(ld, n)?;
         let mut slab = buffers.lock().unwrap().pop().unwrap_or_default();
         let fresh = slab.try_ensure_len_with_status(2 * len, DEFAULT_MAX_FRONT_BYTES)?;
@@ -806,6 +843,7 @@ fn mf(
             count,
             sym.is_root(s),
             &scale,
+            row_max.as_deref(),
             opts,
             &mut tiny,
             Some(pool),

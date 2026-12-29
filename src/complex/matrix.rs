@@ -119,11 +119,28 @@ impl ComplexCscMatrix {
         Self::new(m, n, p, rows, values)
     }
     pub fn from_mtx_file(path: impl AsRef<Path>) -> Result<Self, LuError> {
-        Self::from_mtx_reader(BufReader::new(std::fs::File::open(path)?))
+        Self::from_mtx_reader(BufReader::with_capacity(
+            1 << 20,
+            std::fs::File::open(path)?,
+        ))
     }
-    pub fn from_mtx_reader(reader: impl BufRead) -> Result<Self, LuError> {
-        let mut lines = reader.lines();
-        let header = lines.next().ok_or_else(invalid)??.to_ascii_lowercase();
+    pub fn from_mtx_reader(mut reader: impl BufRead) -> Result<Self, LuError> {
+        fn next_data(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool, LuError> {
+            loop {
+                buf.clear();
+                if reader.read_until(b'\n', buf)? == 0 {
+                    return Ok(false);
+                }
+                if !matches!(buf.trim_ascii_start().first(), None | Some(b'%')) {
+                    return Ok(true);
+                }
+            }
+        }
+        let mut buf = Vec::with_capacity(128);
+        reader.read_until(b'\n', &mut buf)?;
+        let header = std::str::from_utf8(&buf)
+            .map_err(|_| invalid())?
+            .to_ascii_lowercase();
         let tokens: Vec<_> = header
             .trim_start_matches('\u{feff}')
             .split_whitespace()
@@ -137,12 +154,10 @@ impl ComplexCscMatrix {
         ) {
             return Err(invalid());
         }
-        let mut data = lines.filter(|s| {
-            s.as_ref().map_or(true, |s| {
-                !s.trim().is_empty() && !s.trim_start().starts_with('%')
-            })
-        });
-        let shape = data.next().ok_or_else(invalid)??;
+        if !next_data(&mut reader, &mut buf)? {
+            return Err(invalid());
+        }
+        let shape = std::str::from_utf8(&buf).map_err(|_| invalid())?;
         let dims = shape
             .split_whitespace()
             .map(str::parse::<usize>)
@@ -156,8 +171,8 @@ impl ComplexCscMatrix {
         }
         let mut t = Vec::new();
         let mut seen = 0;
-        for line in data {
-            let line = line?;
+        while next_data(&mut reader, &mut buf)? {
+            let line = std::str::from_utf8(&buf).map_err(|_| invalid())?;
             let mut it = line.split_whitespace();
             let mut index = || it.next()?.parse::<usize>().ok()?.checked_sub(1);
             let i = index().ok_or_else(invalid)?;

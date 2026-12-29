@@ -151,6 +151,47 @@ fn forced_delay_and_pivot_breaking_refactor() {
     }
 }
 #[test]
+fn unscaled_triangular_and_singleton_guard() {
+    let a = A::new(
+        2,
+        2,
+        vec![0, 1, 3],
+        vec![0, 0, 1],
+        vec![Z::ONE, Z::new(0., 1e16), Z::ONE],
+    )
+    .unwrap();
+    let mut solver = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            scaling: ScalingMode::None,
+            ordering: OrderingStrategy::Natural,
+            btf: BtfMode::Off,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(solver.solve(&[Z::ONE, Z::ZERO]).unwrap(), [Z::ONE, Z::ZERO]);
+    let a = A::new(
+        2,
+        2,
+        vec![0, 1, 2],
+        vec![0, 1],
+        vec![Z::ONE, Z::new(0., 1e-18)],
+    )
+    .unwrap();
+    let solver = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            btf: BtfMode::Force,
+            small_pivot_tol: 1e-12,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(solver.stats().num_singletons, 2);
+    assert_eq!(solver.stats().tiny_pivots, 1);
+}
+#[test]
 fn extreme_division_and_scaling() {
     // A naive d/c rounds to zero here, losing a representable real quotient.
     let z = Z::new(0., 2f64.powi(1000)) / Z::new(2f64.powi(600), 2f64.powi(-600));

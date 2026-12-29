@@ -7,6 +7,10 @@ All notable changes to `native-lu` are documented in this file.
 - Added complex128 CSC factorization, numerical refactorization, normal, transpose and adjoint solves, and compensated complex iterative refinement.
 - Added complex Rust and C APIs, automatic Python dtype selection and complex coordinate Matrix Market benchmark input.
 - Added split-packed four-product complex GEMM on AVX-512, AVX2, NEON and scalar CPUs. Real kernels retain their existing dispatch.
+- Reused complex panel workspaces, shared packed left panels across parallel column chunks and padded front strides that would otherwise align to 4 KiB.
+- Corrected strict pivot rejection on unscaled triangular systems and applied configured small-pivot perturbations to BTF singletons. Nonfinite upper panel entries now fail immediately.
+- Reused the Matrix Market input buffer and added the complex refactor example to the four wheel verification jobs.
+- Added [complex SuiteSparse measurements](benches/complex_suitesparse/) on Xeon 8581C and EPYC 9B45. Native LU met the backward-error and time limits on 20/23 and 22/23 cases. It was faster on 5/18 and 5/20 passing pairs against PARDISO and on 13/14 against SciPy SuperLU on each CPU.
 
 ## [1.2.0] - 2026-12-28
 

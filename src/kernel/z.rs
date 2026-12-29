@@ -4,7 +4,12 @@ use crate::numeric::multifrontal::*;
 use crate::{C64 as Z, ComplexOp, LuError, LuOptions, parallel::DagPool};
 
 const KC: usize = 96;
-const MC: usize = 96;
+thread_local! {
+    // Take A and U out of TLS while a nested pool can execute another panel.
+    static PACK_A: std::cell::Cell<Vec<f64>> = const { std::cell::Cell::new(Vec::new()) };
+    static PACK_B: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PANEL_U: std::cell::Cell<Vec<Z>> = const { std::cell::Cell::new(Vec::new()) };
+}
 const NC: usize = 120;
 
 type Micro = unsafe fn(usize, &[f64], &[f64], &mut [Z], usize);
@@ -139,6 +144,7 @@ fn update(
     c: &mut [Z],
     lc: usize,
     level: SimdLevel,
+    pool: Option<&DagPool>,
 ) {
     let (mr, nr, micro) = kernel(level);
     if k < 5 || m < mr || n < nr {
@@ -152,61 +158,90 @@ fn update(
         }
         return;
     }
-    let mut pa = vec![0.; 2 * MC * k.min(KC)];
-    let mut pb = vec![0.; 2 * NC * k.min(KC)];
-    for jc in (0..n).step_by(NC) {
-        let nc = (n - jc).min(NC);
-        for pc in (0..k).step_by(KC) {
-            let kc = (k - pc).min(KC);
-            for j in (0..nc).step_by(nr) {
-                for p in 0..kc {
-                    for q in 0..nr {
-                        let z = if j + q < nc {
-                            b[(jc + j + q) * lb + pc + p]
-                        } else {
-                            Z::ZERO
-                        };
-                        let t = 2 * (j * kc + p * nr) + q;
-                        pb[t] = z.re;
-                        pb[t + nr] = z.im
-                    }
+    let mut pa = PACK_A.take();
+    pa.resize(2 * m.next_multiple_of(mr) * k.min(KC), 0.);
+    let parallel = pool.filter(|p| p.num_threads() > 1 && n >= 48 && m.saturating_mul(k) >= 8192);
+    let width = parallel.map_or(NC, |p| {
+        n.div_ceil(p.num_threads())
+            .clamp(12, NC)
+            .next_multiple_of(nr)
+    });
+    let (parallel_dst, serial_dst) = c.split_at_mut(if parallel.is_some() { c.len() } else { 0 });
+    let chunks: Vec<_> = parallel_dst
+        .chunks_mut(width * lc)
+        .take(n.div_ceil(width))
+        .map(std::sync::Mutex::new)
+        .collect();
+    for pc in (0..k).step_by(KC) {
+        let kc = (k - pc).min(KC);
+        // Share the packed row panels across all column chunks and workers.
+        for i in (0..m).step_by(mr) {
+            for p in 0..kc {
+                for q in 0..mr {
+                    let z = if i + q < m {
+                        a[(pc + p) * la + i + q]
+                    } else {
+                        Z::ZERO
+                    };
+                    let t = 2 * (i * kc + p * mr) + q;
+                    pa[t] = z.re;
+                    pa[t + mr] = z.im;
                 }
             }
-            for ic in (0..m).step_by(MC) {
-                let mc = (m - ic).min(MC);
-                for i in (0..mc).step_by(mr) {
+        }
+        let apply = |jc: usize, c: &mut [Z]| {
+            PACK_B.with_borrow_mut(|pb| {
+                let nc = (n - jc).min(width);
+                pb.resize(2 * nc.next_multiple_of(nr) * kc, 0.);
+                for j in (0..nc).step_by(nr) {
                     for p in 0..kc {
-                        for q in 0..mr {
-                            let z = if i + q < mc {
-                                a[(pc + p) * la + ic + i + q]
+                        for q in 0..nr {
+                            let z = if j + q < nc {
+                                b[(jc + j + q) * lb + pc + p]
                             } else {
                                 Z::ZERO
                             };
-                            let t = 2 * (i * kc + p * mr) + q;
-                            pa[t] = z.re;
-                            pa[t + mr] = z.im
+                            let t = 2 * (j * kc + p * nr) + q;
+                            pb[t] = z.re;
+                            pb[t + nr] = z.im
                         }
                     }
+                }
+                for i in (0..m).step_by(mr) {
                     for j in (0..nc).step_by(nr) {
                         let (aa, bb) = (&pa[2 * i * kc..], &pb[2 * j * kc..]);
-                        let cc = &mut c[(jc + j) * lc + ic + i..];
+                        let cc = &mut c[j * lc + i..];
                         // ISA is selected only by runtime detection. Tail stores go through a padded tile.
-                        if i + mr <= mc && j + nr <= nc {
+                        if i + mr <= m && j + nr <= nc {
                             unsafe { micro(kc, aa, bb, cc, lc) }
                         } else {
                             let mut tmp = [Z::ZERO; 96];
                             unsafe { micro(kc, aa, bb, &mut tmp, mr) }
                             for q in 0..nr.min(nc - j) {
-                                for r in 0..mr.min(mc - i) {
+                                for r in 0..mr.min(m - i) {
                                     cc[q * lc + r] += tmp[q * mr + r]
                                 }
                             }
                         }
                     }
                 }
+            })
+        };
+        if let Some(pool) = parallel {
+            pool.parallel_for_nested(chunks.len(), |j| {
+                apply(j * width, &mut chunks[j].lock().unwrap())
+            });
+        } else {
+            for (j, chunk) in serial_dst
+                .chunks_mut(width * lc)
+                .take(n.div_ceil(width))
+                .enumerate()
+            {
+                apply(j * width, chunk);
             }
         }
     }
+    PACK_A.set(pa);
 }
 /// C -= A B. A, B and C may have independent leading dimensions.
 #[allow(clippy::too_many_arguments)]
@@ -228,34 +263,7 @@ pub fn zgemm(
     check(m, k, a, la);
     check(k, n, b, lb);
     check(m, n, c, lc);
-    let level = active_simd_level();
-    if let Some(pool) =
-        pool.filter(|p| p.num_threads() > 1 && n >= 48 && m.saturating_mul(k) >= 8192)
-    {
-        let width = n.div_ceil(pool.num_threads()).clamp(12, NC);
-        let chunks: Vec<_> = c
-            .chunks_mut(width * lc)
-            .take(n.div_ceil(width))
-            .map(std::sync::Mutex::new)
-            .collect();
-        pool.parallel_for_nested(chunks.len(), |j| {
-            let start = j * width;
-            update(
-                m,
-                width.min(n - start),
-                k,
-                a,
-                la,
-                &b[start * lb..],
-                lb,
-                &mut chunks[j].lock().unwrap(),
-                lc,
-                level,
-            )
-        });
-    } else {
-        update(m, n, k, a, la, b, lb, c, lc, level)
-    }
+    update(m, n, k, a, la, b, lb, c, lc, active_simd_level(), pool)
 }
 pub fn extend_add(dst: &mut [Z], src: &[Z]) {
     assert_eq!(dst.len(), src.len());
@@ -391,6 +399,7 @@ pub fn panel(
     candidates: usize,
     root: bool,
     scale: &[f64],
+    row_max: Option<&[f64]>,
     opts: &LuOptions,
     tiny: &mut usize,
     pool: Option<&DagPool>,
@@ -412,7 +421,7 @@ pub fn panel(
                     col[i] -= f[j * ld + i] * x
                 }
             }
-            if col[k..].iter().any(|z| !z.is_finite()) {
+            if col[start..].iter().any(|z| !z.is_finite()) {
                 return Err(LuError::NumericalBreakdown("nonfinite front".into()));
             }
             let mut best = k;
@@ -445,7 +454,11 @@ pub fn panel(
                     f.swap(j * ld + k, j * ld + best)
                 }
             }
-            let piv = guard(col[k], scale[cols[k]], opts, tiny)?;
+            let mut reference = scale[cols[k]];
+            if let Some(maxima) = row_max {
+                reference = reference.min(maxima[rows[k]]);
+            }
+            let piv = guard(col[k], reference, opts, tiny)?;
             col[k] = piv;
             for z in &mut col[k + 1..] {
                 *z /= piv
@@ -469,7 +482,11 @@ pub fn panel(
                 true,
                 ComplexOp::N,
             );
-            let mut u = Vec::with_capacity(width * (m - k));
+            // U and C occupy disjoint rows of the same strided columns.
+            // Keep the compact U buffer across panels without aliasing right.
+            let mut u = PANEL_U.take();
+            u.clear();
+            u.reserve(width * (m - k));
             for j in 0..m - k {
                 u.extend_from_slice(&right[j * ld + start..j * ld + k])
             }
@@ -484,7 +501,8 @@ pub fn panel(
                 &mut right[k..],
                 ld,
                 pool,
-            )
+            );
+            PANEL_U.set(u);
         }
     }
     Ok(k)
@@ -510,6 +528,7 @@ mod tests {
             (17, 11, 33),
             (95, 119, 97),
             (97, 121, 99),
+            (173, 251, 103),
         ] {
             let ld = m + 3;
             let lb = k + 1;
@@ -532,7 +551,7 @@ mod tests {
             }
             for &level in &levels {
                 let mut c = start.clone();
-                update(m, n, k, a, ld, &b, lb, &mut c, ld, level);
+                update(m, n, k, a, ld, &b, lb, &mut c, ld, level, None);
                 for (&z, &want) in c.iter().zip(&expected) {
                     assert!((z - want).norm() < 1e-12)
                 }
@@ -543,6 +562,24 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn nonfinite_upper_entry_rejected() {
+        let mut a = [Z::ONE, Z::ZERO, Z::new(f64::INFINITY, 0.), Z::ONE];
+        let result = panel(
+            &mut a,
+            2,
+            &mut [0, 1],
+            &mut [0, 1],
+            2,
+            true,
+            &[1., 1.],
+            None,
+            &LuOptions::default(),
+            &mut 0,
+            None,
+        );
+        assert!(matches!(result, Err(LuError::NumericalBreakdown(_))));
     }
     #[test]
     fn delayed_panel_and_extend_add() {
@@ -560,6 +597,7 @@ mod tests {
             2,
             false,
             &[1.; 4],
+            None,
             &LuOptions::default(),
             &mut 0,
             None,
