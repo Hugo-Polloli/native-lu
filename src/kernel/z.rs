@@ -1,7 +1,17 @@
 //! Column-major complex dense primitives. All dimensions count complex numbers.
 use super::{SimdLevel, active_simd_level};
+#[path = "z32.rs"]
+mod mixed;
+#[path = "zreal.rs"]
+mod real;
+#[path = "z_rhs.rs"]
+pub(crate) mod rhs;
+pub(crate) use mixed::panel32;
+#[path = "z_sym.rs"]
+mod symmetric;
 use crate::numeric::multifrontal::*;
 use crate::{C64 as Z, ComplexOp, LuError, LuOptions, parallel::DagPool};
+pub(crate) use symmetric::{SymmetricScalar, symmetric_panel};
 
 const KC: usize = 96;
 thread_local! {
@@ -10,6 +20,9 @@ thread_local! {
     static PACK_B: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
     static PANEL_U: std::cell::Cell<Vec<Z>> = const { std::cell::Cell::new(Vec::new()) };
 }
+// PACK_B and TRANSPOSE use fixed tiles of at most NC*KC and 192²
+// complex elements. Bound the two buffers whose size grows with a front.
+const RETAIN_BYTES: usize = 4 * 1024 * 1024;
 const NC: usize = 120;
 
 type Micro = unsafe fn(usize, &[f64], &[f64], &mut [Z], usize);
@@ -56,18 +69,6 @@ macro_rules! vector_kernel {
 mod x86 {
     use super::Z;
     use std::arch::x86_64::*;
-    vector_kernel!(
-        wide,
-        "avx512f,fma",
-        8,
-        6,
-        _mm512_set1_pd,
-        _mm512_loadu_pd,
-        _mm512_storeu_pd,
-        _mm512_set1_pd,
-        _mm512_fmadd_pd,
-        _mm512_fnmadd_pd
-    );
     vector_kernel!(
         narrow,
         "avx2,fma",
@@ -121,15 +122,13 @@ unsafe fn scalar(k: usize, a: &[f64], b: &[f64], c: &mut [Z], ld: usize) {
 fn kernel(level: SimdLevel) -> (usize, usize, Micro) {
     match level {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => (16, 6, x86::wide),
-        #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => (8, 3, x86::narrow),
         #[cfg(target_arch = "aarch64")]
         SimdLevel::Neon => (4, 6, arm::neon),
         _ => (4, 4, scalar),
     }
 }
-fn check(m: usize, n: usize, a: &[Z], ld: usize) {
+pub(super) fn check<T>(m: usize, n: usize, a: &[T], ld: usize) {
     assert!(n == 0 || m == 0 || (ld >= m && a.len() >= m && (n - 1) <= (a.len() - m) / ld));
 }
 #[allow(clippy::too_many_arguments)]
@@ -146,15 +145,31 @@ fn update(
     level: SimdLevel,
     pool: Option<&DagPool>,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if level == SimdLevel::Avx512 && m >= 12 && n >= 4 && k >= 4 {
+        // The public entry point checks extents and detects the ISA. A and B
+        // are shared inputs, disjoint from the unique output slice.
+        unsafe {
+            super::gemm_avx512::z1m::product(
+                m,
+                n,
+                k,
+                a.as_ptr(),
+                la,
+                b.as_ptr(),
+                lb,
+                c.as_mut_ptr(),
+                lc,
+                pool,
+                false,
+            )
+        }
+        return;
+    }
     let (mr, nr, micro) = kernel(level);
-    if k < 5 || m < mr || n < nr {
+    if k < 5 || m < mr || n < nr || (cfg!(target_arch = "x86_64") && level == SimdLevel::Avx512) {
         for j in 0..n {
-            for p in 0..k {
-                let x = b[j * lb + p];
-                for i in 0..m {
-                    c[j * lc + i] -= a[p * la + i] * x
-                }
-            }
+            super::zvec::sub_many(a, la, &b[j * lb..j * lb + k], &mut c[j * lc..j * lc + m]);
         }
         return;
     }
@@ -241,7 +256,9 @@ fn update(
             }
         }
     }
-    PACK_A.set(pa);
+    if pa.capacity() * size_of::<f64>() <= RETAIN_BYTES {
+        PACK_A.set(pa);
+    }
 }
 /// C -= A B. A, B and C may have independent leading dimensions.
 #[allow(clippy::too_many_arguments)]
@@ -268,7 +285,23 @@ pub fn zgemm(
 pub fn extend_add(dst: &mut [Z], src: &[Z]) {
     assert_eq!(dst.len(), src.len());
     let (d, s, n) = (dst.as_mut_ptr().cast(), src.as_ptr().cast(), 2 * src.len());
-    // repr(C) pairs, disjoint slices and exactly two f64 lanes per entry.
+    // SAFETY: repr(C) pairs, disjoint slices, two f64 lanes per entry.
+    unsafe {
+        add_lanes(d, s, n);
+    }
+}
+
+pub(crate) fn extend_add_real(dst: &mut [f64], src: &[f64]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: equally long disjoint slices, one f64 lane per entry.
+    unsafe {
+        add_lanes(dst.as_mut_ptr(), src.as_ptr(), src.len());
+    }
+}
+
+// Both arguments must span n initialized, non-overlapping f64s.
+#[inline]
+unsafe fn add_lanes(d: *mut f64, s: *const f64, n: usize) {
     unsafe {
         match active_simd_level() {
             #[cfg(target_arch = "x86_64")]
@@ -292,9 +325,22 @@ fn at(a: &[Z], ld: usize, i: usize, j: usize, op: ComplexOp) -> Z {
 pub fn zgemv(m: usize, n: usize, a: &[Z], ld: usize, x: &[Z], y: &mut [Z], op: ComplexOp) {
     check(m, n, a, ld);
     let (r, s) = if op == ComplexOp::N { (m, n) } else { (n, m) };
-    for j in 0..s {
+    if r == 0 || s == 0 {
+        return;
+    }
+    if op == ComplexOp::N {
+        super::zvec::sub_many(a, ld, &x[..s], &mut y[..r]);
+    } else if op == ComplexOp::T {
         for i in 0..r {
-            y[i] -= at(a, ld, i, j, op) * x[j]
+            y[i] -= super::zvec::dot(&a[i * ld..i * ld + s], &x[..s]);
+        }
+    } else {
+        for i in 0..r {
+            let mut v = y[i];
+            for j in 0..s {
+                v -= at(a, ld, i, j, op) * x[j]
+            }
+            y[i] = v;
         }
     }
 }
@@ -304,15 +350,158 @@ pub fn ztrsv(n: usize, a: &[Z], ld: usize, x: &mut [Z], lower: bool, op: Complex
     let forward = lower == (op == ComplexOp::N);
     for k in 0..n {
         let j = if forward { k } else { n - 1 - k };
+        if op == ComplexOp::T {
+            let range = if forward { 0..j } else { j + 1..n };
+            let v = super::zvec::dot(&a[j * ld + range.start..j * ld + range.end], &x[range]);
+            x[j] -= v;
+            if !lower {
+                x[j] /= a[j * (ld + 1)];
+            }
+            continue;
+        }
         if !lower {
             x[j] /= at(a, ld, j, j, op)
         }
         let v = x[j];
-        for i in if forward { j + 1..n } else { 0..j } {
-            x[i] -= at(a, ld, i, j, op) * v
+        let range = if forward { j + 1..n } else { 0..j };
+        if op == ComplexOp::N {
+            super::zvec::sub(
+                &a[j * ld + range.start..j * ld + range.end],
+                &mut x[range],
+                v,
+            );
+        } else {
+            for i in range {
+                x[i] -= at(a, ld, i, j, op) * v
+            }
         }
     }
 }
+/// Divide the output into disjoint contiguous pieces. Each piece streams
+/// the same input vector, with no atomics on factor data or solve values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemv_par(
+    m: usize,
+    n: usize,
+    a: &[Z],
+    ld: usize,
+    x: &[Z],
+    y: &mut [Z],
+    op: ComplexOp,
+    pool: Option<&DagPool>,
+) {
+    let len = if op == ComplexOp::N { m } else { n };
+    let Some(pool) =
+        pool.filter(|p| p.num_threads() > 1 && len >= 192 && m.saturating_mul(n) >= 96 * 1024)
+    else {
+        return zgemv(m, n, a, ld, x, y, op);
+    };
+    check(m, n, a, ld);
+    let stride = len.div_ceil(pool.num_threads()).next_multiple_of(16);
+    crate::parallel::for_chunks_mut(pool, &mut y[..len], stride, |off, part| {
+        if op == ComplexOp::N {
+            zgemv(part.len(), n, &a[off..], ld, x, part, op);
+        } else {
+            zgemv(m, part.len(), &a[off * ld..], ld, x, part, op);
+        }
+    });
+}
+
+pub(crate) fn trsv_par(
+    n: usize,
+    a: &[Z],
+    ld: usize,
+    x: &mut [Z],
+    lower: bool,
+    op: ComplexOp,
+    pool: Option<&DagPool>,
+) {
+    if n < 640 || pool.is_none_or(|p| p.num_threads() <= 1) {
+        return ztrsv(n, a, ld, x, lower, op);
+    }
+    check(n, n, a, ld);
+    let forward = lower == (op == ComplexOp::N);
+    let mut done = 0;
+    while done < n {
+        let w = 128.min(n - done);
+        let start = if forward { done } else { n - done - w };
+        ztrsv(
+            w,
+            &a[start * (ld + 1)..],
+            ld,
+            &mut x[start..start + w],
+            lower,
+            op,
+        );
+        done += w;
+        if done == n {
+            break;
+        }
+        let (src, dst, row) = if forward {
+            let (l, r) = x.split_at_mut(done);
+            (&l[start..], r, done)
+        } else {
+            let (l, r) = x.split_at_mut(start);
+            (&r[..w], l, 0)
+        };
+        if op == ComplexOp::N {
+            gemv_par(n - done, w, &a[start * ld + row..], ld, src, dst, op, pool);
+        } else {
+            gemv_par(w, n - done, &a[row * ld + start..], ld, src, dst, op, pool);
+        }
+    }
+}
+
+/// C(m,n) -= A(k,m)^T B(k,n). Pack a bounded block of the left operand
+/// for the ordinary GEMM. Small right-hand sides can stream the columns
+/// directly through the transpose GEMV.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zgemm_t(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[Z],
+    la: usize,
+    b: &[Z],
+    lb: usize,
+    c: &mut [Z],
+    lc: usize,
+    pool: Option<&DagPool>,
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    check(k, m, a, la);
+    check(k, n, b, lb);
+    check(m, n, c, lc);
+    if n < 4 || k < 8 || m < 8 {
+        for j in 0..n {
+            zgemv(k, m, a, la, &b[j * lb..], &mut c[j * lc..], ComplexOp::T);
+        }
+        return;
+    }
+    const TILE: usize = 192;
+    thread_local! {
+        static TRANSPOSE: std::cell::Cell<Vec<Z>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut tile = TRANSPOSE.take();
+    tile.resize(k.min(TILE) * m.min(TILE), Z::ZERO);
+    for p0 in (0..k).step_by(TILE) {
+        let w = (k - p0).min(TILE);
+        for i0 in (0..m).step_by(TILE) {
+            let h = (m - i0).min(TILE);
+            for i in 0..h {
+                let col = &a[(i0 + i) * la + p0..][..w];
+                for (p, &x) in col.iter().enumerate() {
+                    tile[p * h + i] = x;
+                }
+            }
+            zgemm(h, n, w, &tile, h, &b[p0..], lb, &mut c[i0..], lc, pool);
+        }
+    }
+    TRANSPOSE.set(tile);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ztrsm(
     n: usize,
@@ -329,7 +518,7 @@ pub fn ztrsm(
         return;
     }
     check(n, n, a, ld);
-    if n <= 16 || nrhs < 4 || op != ComplexOp::N {
+    if n <= 16 || nrhs < 4 || op == ComplexOp::H {
         for j in 0..nrhs {
             ztrsv(n, a, ld, &mut b[j * lb..], lower, op)
         }
@@ -337,19 +526,51 @@ pub fn ztrsm(
     }
     // A diagonal block is triangular. Its off-diagonal update is rectangular.
     let mut done = 0;
-    let mut solved = Vec::with_capacity(16 * nrhs);
+    let mut solved = Vec::new();
+    let forward = lower == (op == ComplexOp::N);
     while done < n {
         let w = 16.min(n - done);
-        let start = if lower { done } else { n - done - w };
+        let start = if forward { done } else { n - done - w };
         solved.clear();
         for j in 0..nrhs {
             let col = &mut b[j * lb + start..j * lb + start + w];
             ztrsv(w, &a[start * ld + start..], ld, col, lower, op);
-            solved.extend_from_slice(col);
+            if !lower || op != ComplexOp::N {
+                solved.extend_from_slice(col);
+            }
         }
         done += w;
         if done < n {
-            let row = if lower { done } else { 0 };
+            if op == ComplexOp::T {
+                let row = if forward { done } else { 0 };
+                zgemm_t(
+                    n - done,
+                    nrhs,
+                    w,
+                    &a[row * ld + start..],
+                    ld,
+                    &solved,
+                    w,
+                    &mut b[row..],
+                    lb,
+                    None,
+                );
+                continue;
+            }
+            if lower {
+                update_below(
+                    n - done,
+                    nrhs,
+                    w,
+                    &a[start * ld + done..],
+                    ld,
+                    &mut b[start..],
+                    lb,
+                    None,
+                );
+                continue;
+            }
+            let row = 0;
             zgemm(
                 n - done,
                 nrhs,
@@ -388,6 +609,116 @@ pub(crate) fn guard(p: Z, scale: f64, opts: &LuOptions, tiny: &mut usize) -> Res
     Ok(p)
 }
 
+// The right panel and its Schur complement share columns. Only disjoint
+// logical rows are accessed. On AVX-512 the 1m packer reads those rows
+// directly, avoiding a separate U copy for every panel.
+#[allow(clippy::too_many_arguments)]
+fn update_below(
+    m: usize,
+    n: usize,
+    k: usize,
+    left: &[Z],
+    la: usize,
+    right: &mut [Z],
+    ld: usize,
+    pool: Option<&DagPool>,
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    check(m, k, left, la);
+    check(k + m, n, right, ld);
+    #[cfg(target_arch = "x86_64")]
+    if active_simd_level() == SimdLevel::Avx512 && m >= 12 && n >= 4 && k >= 4 {
+        let p = right.as_mut_ptr();
+        // SAFETY: [0,k) is read-only and [k,k+m) is written in each
+        // column. ld >= k+m. Both raw pointers come from the unique slice.
+        unsafe {
+            super::gemm_avx512::z1m::product(
+                m,
+                n,
+                k,
+                left.as_ptr(),
+                la,
+                p,
+                ld,
+                p.add(k),
+                ld,
+                pool,
+                false,
+            )
+        }
+        return;
+    }
+    if k < 5 || n < 4 || m < 8 {
+        for col in right.chunks_mut(ld).take(n) {
+            let (top, bot) = col.split_at_mut(k);
+            zgemv(m, k, left, la, top, bot, ComplexOp::N);
+        }
+        return;
+    }
+    let mut u = PANEL_U.take();
+    u.clear();
+    u.reserve(k * n);
+    for col in right.chunks(ld).take(n) {
+        u.extend_from_slice(&col[..k])
+    }
+    zgemm(m, n, k, left, la, &u, k, &mut right[k..], ld, pool);
+    if u.capacity() * size_of::<Z>() <= RETAIN_BYTES {
+        PANEL_U.set(u);
+    }
+}
+
+// Solve the block row once, then update all rows below it. Inner panels
+// cover only the remaining columns of the current wide block.
+fn finish_panel(
+    a: &mut [Z],
+    ld: usize,
+    m: usize,
+    start: usize,
+    end: usize,
+    cols: std::ops::Range<usize>,
+    pool: Option<&DagPool>,
+) {
+    if start == end || cols.is_empty() {
+        return;
+    }
+    let width = end - start;
+    let n = cols.len();
+    let (left, rest) = a.split_at_mut(cols.start * ld);
+    let right = &mut rest[start..(n - 1) * ld + m];
+    let l = &left[start * ld + start..];
+    if let Some(p) = pool.filter(|p| p.num_threads() > 1 && n >= 64 && width * n >= 6144) {
+        let size = n
+            .div_ceil(p.num_threads() * 2)
+            .clamp(24, 128)
+            .next_multiple_of(8);
+        crate::parallel::for_chunks_mut(p, right, size * ld, |off, chunk| {
+            ztrsm(
+                width,
+                (n - off / ld).min(size),
+                l,
+                ld,
+                chunk,
+                ld,
+                true,
+                ComplexOp::N,
+            )
+        });
+    } else {
+        ztrsm(width, n, l, ld, right, ld, true, ComplexOp::N);
+    }
+    update_below(m - end, n, width, &l[width..], ld, right, ld, pool);
+}
+
+fn swap_columns<T>(a: &mut [T], ld: usize, m: usize, first: usize, second: usize) {
+    if first == second {
+        return;
+    }
+    let (left, right) = a.split_at_mut(second * ld);
+    left[first * ld..first * ld + m].swap_with_slice(&mut right[..m]);
+}
+
 /// The pending panel columns are transformed lazily. Delayed columns stay in
 /// the trailing matrix, so every accepted pivot updates them exactly once.
 #[allow(clippy::too_many_arguments)]
@@ -404,106 +735,174 @@ pub fn panel(
     tiny: &mut usize,
     pool: Option<&DagPool>,
 ) -> Result<usize, LuError> {
+    panel_from(
+        f, ld, rows, cols, candidates, root, scale, row_max, opts, tiny, pool, 0,
+    )
+}
+
+// Both precisions use the same threshold pivot selection, row permutations,
+// and block delay protocol. Only column arithmetic and updates differ.
+pub(crate) trait PivotScalar: Copy + Default {
+    fn wide(self) -> Z;
+    fn protected(self, scale: f64, opts: &LuOptions, tiny: &mut usize) -> Result<Self, LuError>;
+    fn subtract(x: &[Self], y: &mut [Self], alpha: Self);
+    fn divide(x: &mut [Self], alpha: Self);
+    fn finish(
+        f: &mut [Self],
+        ld: usize,
+        m: usize,
+        start: usize,
+        end: usize,
+        cols: std::ops::Range<usize>,
+        pool: Option<&DagPool>,
+    );
+}
+
+impl PivotScalar for Z {
+    #[inline]
+    fn wide(self) -> Z {
+        self
+    }
+    fn protected(self, scale: f64, opts: &LuOptions, tiny: &mut usize) -> Result<Self, LuError> {
+        guard(self, scale, opts, tiny)
+    }
+    #[inline]
+    fn subtract(x: &[Self], y: &mut [Self], alpha: Self) {
+        super::zvec::sub(x, y, alpha)
+    }
+    #[inline]
+    fn divide(x: &mut [Self], alpha: Self) {
+        super::zvec::divide(x, alpha)
+    }
+    fn finish(
+        f: &mut [Self],
+        ld: usize,
+        m: usize,
+        start: usize,
+        end: usize,
+        cols: std::ops::Range<usize>,
+        pool: Option<&DagPool>,
+    ) {
+        finish_panel(f, ld, m, start, end, cols, pool)
+    }
+}
+
+// abs1 is nonnegative, so the bit order agrees with its numeric
+// order. A maximum reduction avoids a branch for every candidate.
+// Infinite sums can still come from finite components. Rescale only
+// in that exceptional case and reject actual non-finite arithmetic.
+#[inline]
+fn column_max<T: PivotScalar>(col: &[T]) -> Result<(f64, bool), LuError> {
+    let peak = col
+        .iter()
+        .map(|&z| z.wide().abs1().to_bits())
+        .max()
+        .unwrap_or(0);
+    if peak < f64::INFINITY.to_bits() {
+        return Ok((f64::from_bits(peak), false));
+    }
+    if col.iter().any(|&z| !z.wide().is_finite()) {
+        return Err(LuError::NumericalBreakdown("nonfinite front".into()));
+    }
+    Ok((
+        col.iter()
+            .map(|&z| (z.wide() * 0.5).abs1())
+            .fold(0., f64::max),
+        true,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn panel_from<T: PivotScalar>(
+    f: &mut [T],
+    ld: usize,
+    rows: &mut [usize],
+    cols: &mut [usize],
+    candidates: usize,
+    root: bool,
+    scale: &[f64],
+    row_max: Option<&[f64]>,
+    opts: &LuOptions,
+    tiny: &mut usize,
+    pool: Option<&DagPool>,
+    mut k: usize,
+) -> Result<usize, LuError> {
     let m = rows.len();
     check(m, m, f, ld);
     assert_eq!(m, cols.len());
     assert!(candidates <= m);
-    let mut col = vec![Z::ZERO; m];
+    let mut col = vec![T::default(); m];
     let mut end = candidates;
-    let mut k = 0;
     while k < end {
-        let start = k;
-        while k < end && k < start + 32 {
-            col[start..].copy_from_slice(&f[k * ld + start..k * ld + m]);
-            for j in start..k {
-                let x = col[j];
-                for i in j + 1..m {
-                    col[i] -= f[j * ld + i] * x
+        let block = k;
+        let limit = (k + if m - k >= 256 { 96 } else { 32 }).min(end);
+        let mut active = limit;
+        while k < active {
+            let start = k;
+            while k < active && k < start + 16 {
+                col[start..].copy_from_slice(&f[k * ld + start..k * ld + m]);
+                for j in start..k {
+                    let x = col[j];
+                    T::subtract(&f[j * ld + j + 1..j * ld + m], &mut col[j + 1..], x);
                 }
-            }
-            if col[start..].iter().any(|z| !z.is_finite()) {
-                return Err(LuError::NumericalBreakdown("nonfinite front".into()));
-            }
-            let mut best = k;
-            let mut max = 0f64;
-            let half = col[k..].iter().any(|v| v.abs1().is_infinite());
-            let mag = |z: Z| if half { (z * 0.5).abs1() } else { z.abs1() };
-            for i in k..m {
-                let a = mag(col[i]);
-                max = max.max(a);
-                if i < candidates && a > mag(col[best]) {
-                    best = i
+                if col[start..k].iter().any(|z| !z.wide().is_finite()) {
+                    return Err(LuError::NumericalBreakdown("nonfinite front".into()));
                 }
-            }
-            let threshold = max * opts.pivot_tol;
-            if mag(col[k]) >= threshold && col[k] != Z::ZERO {
-                best = k
-            }
-            if !root && (mag(col[best]) < threshold || col[best] == Z::ZERO) {
-                end -= 1;
-                cols.swap(k, end);
-                for i in 0..m {
-                    f.swap(k * ld + i, end * ld + i)
+                let (max, half) = column_max(&col[k..])?;
+                let mag = |z: T| {
+                    if half {
+                        (z.wide() * 0.5).abs1()
+                    } else {
+                        z.wide().abs1()
+                    }
+                };
+                let threshold = max * opts.pivot_tol;
+                let mut best = k;
+                let mut value = mag(col[k]);
+                if value < threshold || col[k].wide() == Z::ZERO {
+                    for i in k + 1..candidates {
+                        let a = mag(col[i]);
+                        if a > value {
+                            value = a;
+                            best = i;
+                        }
+                    }
                 }
-                continue;
-            }
-            if best != k {
-                rows.swap(k, best);
-                col.swap(k, best);
-                for j in 0..m {
-                    f.swap(j * ld + k, j * ld + best)
+                if !root && (mag(col[best]) < threshold || col[best].wide() == Z::ZERO) {
+                    active -= 1;
+                    cols.swap(k, active);
+                    swap_columns(f, ld, m, k, active);
+                    continue;
                 }
+                if best != k {
+                    rows.swap(k, best);
+                    col.swap(k, best);
+                    for j in 0..m {
+                        f.swap(j * ld + k, j * ld + best)
+                    }
+                }
+                let mut reference = scale[cols[k]];
+                if let Some(maxima) = row_max {
+                    reference = reference.min(maxima[rows[k]]);
+                }
+                let piv = col[k].protected(reference, opts, tiny)?;
+                col[k] = piv;
+                T::divide(&mut col[k + 1..], piv);
+                f[k * ld + start..k * ld + m].copy_from_slice(&col[start..]);
+                k += 1;
             }
-            let mut reference = scale[cols[k]];
-            if let Some(maxima) = row_max {
-                reference = reference.min(maxima[rows[k]]);
-            }
-            let piv = guard(col[k], reference, opts, tiny)?;
-            col[k] = piv;
-            for z in &mut col[k + 1..] {
-                *z /= piv
-            }
-            f[k * ld + start..k * ld + m].copy_from_slice(&col[start..]);
-            k += 1;
+            T::finish(f, ld, m, start, k, k..limit, pool);
         }
-        if k == start {
-            break;
+        T::finish(f, ld, m, block, k, limit..m, pool);
+        // Delays within this block have already received every inner
+        // update. Move them after the still-untouched candidates only now.
+        let delayed = limit - k;
+        for i in 0..delayed.min(end - limit) {
+            let (a, b) = (k + i, end - 1 - i);
+            cols.swap(a, b);
+            swap_columns(f, ld, m, a, b);
         }
-        if k < m {
-            let (l, right) = f.split_at_mut(k * ld);
-            let width = k - start;
-            ztrsm(
-                width,
-                m - k,
-                &l[start * ld + start..],
-                ld,
-                &mut right[start..],
-                ld,
-                true,
-                ComplexOp::N,
-            );
-            // U and C occupy disjoint rows of the same strided columns.
-            // Keep the compact U buffer across panels without aliasing right.
-            let mut u = PANEL_U.take();
-            u.clear();
-            u.reserve(width * (m - k));
-            for j in 0..m - k {
-                u.extend_from_slice(&right[j * ld + start..j * ld + k])
-            }
-            zgemm(
-                m - k,
-                m - k,
-                width,
-                &l[start * ld + k..],
-                ld,
-                &u,
-                width,
-                &mut right[k..],
-                ld,
-                pool,
-            );
-            PANEL_U.set(u);
-        }
+        end -= delayed;
     }
     Ok(k)
 }
@@ -511,6 +910,81 @@ pub fn panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lower_updates_on_shared_columns_preserve_inputs_and_padding() {
+        if active_simd_level() != SimdLevel::Avx512 {
+            return;
+        }
+        let pool = DagPool::new(2);
+        for (n, k) in [(73, 13), (131, 64), (153, 197)] {
+            let ld = n + k + 5;
+            for real in [true, false] {
+                let make = |p: usize| {
+                    Z::new(
+                        (p % 13) as f64 / 8. - 1.,
+                        if real { 0. } else { (p % 17) as f64 / 8. - 1. },
+                    )
+                };
+                let a = (0..(k - 1) * ld + n).map(make).collect::<Vec<_>>();
+                let mut bc = (0..(n - 1) * ld + n + k)
+                    .map(|p| make(p + 11))
+                    .collect::<Vec<_>>();
+                for j in 0..n {
+                    for i in 0..n {
+                        bc[j * ld + k + i].im += 0.125;
+                    }
+                }
+                let orig = bc.clone();
+                let p = bc.as_mut_ptr();
+                // SAFETY: n rows of each A column and k+n rows of BC checked
+                // by construction. The output follows the input rows.
+                unsafe {
+                    crate::kernel::gemm_avx512::z1m::product(
+                        n,
+                        n,
+                        k,
+                        a.as_ptr(),
+                        ld,
+                        p,
+                        ld,
+                        p.add(k),
+                        ld,
+                        Some(&pool),
+                        true,
+                    );
+                }
+                for j in 0..n {
+                    let off = j * ld;
+                    assert_eq!(&bc[off..off + k], &orig[off..off + k]);
+                    if j + 1 < n {
+                        assert_eq!(&bc[off + k + n..off + ld], &orig[off + k + n..off + ld]);
+                    }
+                    for i in j..n {
+                        let mut want = orig[off + k + i];
+                        for p in 0..k {
+                            want -= a[p * ld + i] * orig[off + p];
+                        }
+                        assert_eq!(bc[off + k + i], want, "n={n} k={k} i={i} j={j} real={real}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_scan_distinguishes_overflowed_norms_from_invalid_components() {
+        let v = [Z::ZERO, Z::new(f64::MAX, -f64::MAX)];
+        assert_eq!(column_max(&v).unwrap(), (f64::MAX, true));
+        assert_eq!(
+            column_max(&[Z::new(1., -2.), Z::new(-4., 1.)]).unwrap(),
+            (5., false)
+        );
+        for x in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(column_max(&[v[1], Z::new(0., x)]).is_err());
+        }
+    }
+
     #[test]
     fn packed_tiles_and_tails() {
         let mut levels = vec![SimdLevel::Scalar, active_simd_level()];
@@ -529,6 +1003,7 @@ mod tests {
             (95, 119, 97),
             (97, 121, 99),
             (173, 251, 103),
+            (83, 87, 203),
         ] {
             let ld = m + 3;
             let lb = k + 1;
@@ -561,6 +1036,167 @@ mod tests {
                     assert_eq!(c, d)
                 }
             }
+        }
+    }
+
+    #[test]
+    fn exact_real_updates_preserve_imaginary_output_and_partial_tiles() {
+        let pool = DagPool::new(2);
+        for (m, n, k) in [(73, 41, 12), (235, 133, 64), (143, 93, 191)] {
+            let ld = m + 5;
+            let make = |i: usize| Z::from((i as f64 * 1.72).cos());
+            let mut a: Vec<_> = (0..ld * k).map(make).collect();
+            let b: Vec<_> = (0..k * n).map(make).collect();
+            for complex in [false, true] {
+                if complex {
+                    a[(k - 1) * ld + m - 1].im = 1e-4;
+                }
+                let mut expected = vec![Z::new(1.7, -0.13); ld * n + 1];
+                let mut actual = expected.clone();
+                update(
+                    m,
+                    n,
+                    k,
+                    &a,
+                    ld,
+                    &b,
+                    k,
+                    &mut expected,
+                    ld,
+                    SimdLevel::Scalar,
+                    None,
+                );
+                zgemm(m, n, k, &a, ld, &b, k, &mut actual, ld, Some(&pool));
+                for (got, want) in actual.iter().zip(&expected) {
+                    assert!((*got - *want).norm() < 1e-12);
+                    if !complex {
+                        assert_eq!(got.im.to_bits(), want.im.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_panels_reconstruct_after_delays_and_root_pivoting() {
+        let pool = DagPool::new(2);
+        for (m, candidates, symmetric, root) in [
+            (277usize, 211usize, false, false),
+            (131, 131, true, true),
+            (402, 143, true, false),
+        ] {
+            let ld = m + 5;
+            let pad = Z::new(8.9, -1.7);
+            let mut a = vec![pad; m * ld + 17];
+            for j in 0..m {
+                for i in 0..m {
+                    let ix = i.min(j) * m + i.max(j);
+                    let im = if symmetric { ix } else { i * m + j };
+                    a[j * ld + i] = if i == j {
+                        Z::new(2., 0.4)
+                    } else {
+                        Z::new(0.0007 * (ix as f64).sin(), 0.0004 * (im as f64).cos())
+                    };
+                }
+            }
+            let weak = [
+                11, 39, 73, 91, 92, 93, 94, 95, 96, 98, 133, 159, 187, 190, 195, 207,
+            ];
+            for (p, &j) in weak.iter().enumerate() {
+                if j >= candidates {
+                    continue;
+                }
+                let i = m - 1 - p;
+                a[j * ld + j] = Z::from(1e-10);
+                a[j * ld + i] = Z::new(1.7, 0.2);
+                if symmetric {
+                    a[i * ld + j] = a[j * ld + i];
+                }
+            }
+            let original = a.clone();
+            if symmetric {
+                for j in 0..m {
+                    a[j * ld..j * ld + j].fill(Z::ZERO);
+                }
+            }
+            let mut rows: Vec<_> = (0..m).collect();
+            let mut cols = rows.clone();
+            let scale = vec![3.; m];
+            let opts = LuOptions::default();
+            let (k, implicit) = if symmetric {
+                symmetric_panel::<_, false>(
+                    &mut a[..ld * m],
+                    ld,
+                    &mut rows,
+                    &mut cols,
+                    candidates,
+                    root,
+                    &scale,
+                    None,
+                    &opts,
+                    &mut 0,
+                    &pool,
+                )
+                .unwrap()
+            } else {
+                (
+                    panel(
+                        &mut a,
+                        ld,
+                        &mut rows,
+                        &mut cols,
+                        candidates,
+                        root,
+                        &scale,
+                        None,
+                        &opts,
+                        &mut 0,
+                        Some(&pool),
+                    )
+                    .unwrap(),
+                    false,
+                )
+            };
+            assert_eq!(implicit, symmetric && !root);
+            assert_eq!(
+                k,
+                if root {
+                    m
+                } else {
+                    candidates - weak.iter().filter(|&&c| c < candidates).count()
+                }
+            );
+            for j in 0..m {
+                assert!(a[j * ld + m..(j + 1) * ld].iter().all(|&x| x == pad));
+                for i in 0..m {
+                    if i % 7 != 0 && j % 13 != 0 && i != j {
+                        continue;
+                    }
+                    let mut z = if i >= k && j >= k {
+                        if implicit && i < j {
+                            a[i * ld + j]
+                        } else {
+                            a[j * ld + i]
+                        }
+                    } else {
+                        Z::ZERO
+                    };
+                    for p in 0..k.min(i + 1).min(j + 1) {
+                        let l = if i == p { Z::ONE } else { a[p * ld + i] };
+                        let u = if implicit && j > p {
+                            a[p * ld + p] * a[p * ld + j]
+                        } else {
+                            a[j * ld + p]
+                        };
+                        z += l * u;
+                    }
+                    assert!(
+                        (z - original[cols[j] * ld + rows[i]]).norm() < 1e-12,
+                        "{i} {j} {k} {implicit}"
+                    );
+                }
+            }
+            assert!(a[m * ld..].iter().all(|&x| x == pad));
         }
     }
     #[test]

@@ -14,12 +14,76 @@ use std::thread;
 use native_lu::ffi::c_api::{
     NATIVE_LU_ERR_INVALID_ARGS, NATIVE_LU_ERR_NOT_FACTORED, NATIVE_LU_ERR_SINGULAR,
     NATIVE_LU_ERR_STRUCTURALLY_SINGULAR, NATIVE_LU_OK, NATIVE_LU_PRECISION_FP32_IR,
-    NativeLuHandle, NativeLuOptions, NativeLuStats, native_lu_analyze, native_lu_analyze_i64,
-    native_lu_default_options, native_lu_factor, native_lu_free, native_lu_last_error,
-    native_lu_refactor, native_lu_simd_level, native_lu_solve, native_lu_solve_in_place,
-    native_lu_solve_multi, native_lu_solve_transpose, native_lu_stats, native_lu_version,
+    NATIVE_LU_PRECISION_FP64_FALLBACK, NATIVE_LU_PRECISION_NOT_FACTORED, NativeLuHandle,
+    NativeLuOptions, NativeLuStats, native_lu_analyze, native_lu_analyze_i64,
+    native_lu_default_options, native_lu_factor, native_lu_factor_precision, native_lu_free,
+    native_lu_last_error, native_lu_refactor, native_lu_simd_level, native_lu_solve,
+    native_lu_solve_in_place, native_lu_solve_multi, native_lu_solve_transpose, native_lu_stats,
+    native_lu_version,
 };
 use native_lu::matrix::{CscMatrix, TripletMatrix};
+
+#[test]
+fn failed_solve_after_precision_upgrade_refreshes_the_snapshot() {
+    use native_lu::ffi::c_api::{
+        NATIVE_LU_BTF_OFF, NATIVE_LU_ERR_NUMERIC, NATIVE_LU_ORDERING_NATURAL,
+        NATIVE_LU_SCALING_NONE,
+    };
+    let n = 64;
+    let ptrs: Vec<i32> = (0..=n as i32).collect();
+    let vals = vec![0.25; n];
+    let opts = NativeLuOptions {
+        precision: NATIVE_LU_PRECISION_FP32_IR,
+        btf: NATIVE_LU_BTF_OFF,
+        ordering: NATIVE_LU_ORDERING_NATURAL,
+        scaling: NATIVE_LU_SCALING_NONE,
+        num_threads: 1,
+        ..Default::default()
+    };
+    for nrhs in [1, 3] {
+        let mut h = ptr::null_mut();
+        let mut precision = -99;
+        let mut stats = NativeLuStats::default();
+        let mut x = vec![-1.; n * nrhs];
+        let mut b = vec![0.25; n * nrhs];
+        // SAFETY: all arrays cover their declared extents. The handle is
+        // live until it is freed at the end of each iteration.
+        unsafe {
+            assert_eq!(
+                native_lu_analyze(
+                    n as i32,
+                    n as i32,
+                    ptrs.as_ptr(),
+                    ptrs.as_ptr(),
+                    vals.as_ptr(),
+                    &opts,
+                    &mut h
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h, vals.as_ptr()), NATIVE_LU_OK);
+            let run = |b: &[f64], x: &mut [f64]| {
+                native_lu_solve_multi(h, nrhs as i32, b.as_ptr(), x.as_mut_ptr())
+            };
+            assert_eq!(run(&b, &mut x), NATIVE_LU_OK);
+            assert_eq!(native_lu_factor_precision(h, &mut precision), NATIVE_LU_OK);
+            assert_eq!(precision, NATIVE_LU_PRECISION_FP32_IR);
+            // The final RHS has no representable solution, even in FP64.
+            b[n * nrhs - 1] = f64::MAX;
+            assert_eq!(run(&b, &mut x), NATIVE_LU_ERR_NUMERIC);
+            assert!(x.iter().all(|&x| x == 1.));
+            assert_eq!(native_lu_factor_precision(h, &mut precision), NATIVE_LU_OK);
+            assert_eq!(precision, NATIVE_LU_PRECISION_FP64_FALLBACK);
+            assert_eq!(native_lu_stats(h, &mut stats), NATIVE_LU_OK);
+            assert_eq!(stats.solve_ms, 0.);
+            assert!(stats.backward_err.is_infinite());
+            b[n * nrhs - 1] = 0.5;
+            assert_eq!(run(&b, &mut x), NATIVE_LU_OK);
+            assert_eq!(x[n * nrhs - 1], 2.);
+            native_lu_free(h);
+        }
+    }
+}
 
 fn build_unsym_2d_grid(nx: usize, ny: usize, shift: f64) -> CscMatrix {
     let n = nx * ny;
@@ -183,7 +247,10 @@ fn test_c_abi_full_lifecycle_i32_i64_aliasing_refactor_and_errors() {
         assert_eq!(native_lu_refactor(h, a2.values.as_ptr()), NATIVE_LU_OK);
         let b2 = make_rhs(&a2, 1.3);
         let mut x2 = vec![0.0; n];
-        assert_eq!(native_lu_solve(h, b2.as_ptr(), x2.as_mut_ptr()), NATIVE_LU_OK);
+        assert_eq!(
+            native_lu_solve(h, b2.as_ptr(), x2.as_mut_ptr()),
+            NATIVE_LU_OK
+        );
         assert!(a2.backward_error(&x2, &b2) <= 1e-12);
 
         // Stats query
@@ -192,6 +259,17 @@ fn test_c_abi_full_lifecycle_i32_i64_aliasing_refactor_and_errors() {
         assert_eq!(st.n, n as i64);
         assert_eq!(st.nnz_a, a.nnz() as i64);
         assert!(st.backward_err <= 1e-12);
+
+        let zero = vec![0.; a.nnz()];
+        for entry in [native_lu_refactor, native_lu_factor] {
+            assert_ne!(entry(h, zero.as_ptr()), NATIVE_LU_OK);
+            assert_eq!(native_lu_stats(h, &mut st), NATIVE_LU_OK);
+            assert_eq!(st.n, n as i64);
+            assert_eq!(st.nnz_a, a.nnz() as i64);
+            assert_eq!((st.nnz_l, st.nnz_u), (0, 0));
+            assert_eq!((st.factor_ms, st.solve_ms), (0., 0.));
+            assert_eq!(native_lu_factor(h, a.values.as_ptr()), NATIVE_LU_OK);
+        }
 
         native_lu_free(h);
 
@@ -213,7 +291,21 @@ fn test_c_abi_full_lifecycle_i32_i64_aliasing_refactor_and_errors() {
             ),
             NATIVE_LU_OK
         );
+        let mut precision = -99;
+        assert_eq!(
+            native_lu_factor_precision(h64, &mut precision),
+            NATIVE_LU_OK
+        );
+        assert_eq!(precision, NATIVE_LU_PRECISION_NOT_FACTORED);
         assert_eq!(native_lu_factor(h64, a.values.as_ptr()), NATIVE_LU_OK);
+        assert_eq!(
+            native_lu_factor_precision(h64, &mut precision),
+            NATIVE_LU_OK
+        );
+        assert!(matches!(
+            precision,
+            NATIVE_LU_PRECISION_FP32_IR | NATIVE_LU_PRECISION_FP64_FALLBACK
+        ));
         let mut x64 = vec![0.0; n];
         assert_eq!(
             native_lu_solve(h64, b.as_ptr(), x64.as_mut_ptr()),
@@ -358,7 +450,7 @@ sys.path.insert(0, os.path.abspath("python"))
 from native_lu import _ffi
 
 # 0. Stdlib-only ctypes C-ABI smoke test (runs even on bare CI runners without numpy/scipy)
-assert _ffi.version() == "1.3.0"
+assert _ffi.version() == "1.3.0-alpha.1"
 assert _ffi.simd_level() in ("scalar", "avx2", "avx512", "neon")
 
 # 3x3 unsymmetric matrix with a zero diagonal:

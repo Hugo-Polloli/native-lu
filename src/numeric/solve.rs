@@ -17,15 +17,15 @@
 use std::time::Instant;
 
 use crate::kernel::dense_lu::{
-    dgemv_n_sub, dgemv_n_sub_par, dgemv_t_sub, dtrsm_left_lower_unit,
-    dtrsm_left_lower_unit_t, dtrsm_left_upper, dtrsm_left_upper_t, dtrsv_lower_unit,
-    dtrsv_lower_unit_par, dtrsv_lower_unit_t, dtrsv_upper, dtrsv_upper_par, dtrsv_upper_t,
+    dgemv_n_sub, dgemv_n_sub_par, dgemv_t_sub, dtrsm_left_lower_unit, dtrsm_left_lower_unit_t,
+    dtrsm_left_upper, dtrsm_left_upper_t, dtrsv_lower_unit, dtrsv_lower_unit_par,
+    dtrsv_lower_unit_t, dtrsv_upper, dtrsv_upper_par, dtrsv_upper_t,
 };
 use crate::kernel::gemm_avx512::{dgemm_sub, dgemm_sub_tn};
 use crate::matrix::CscMatrix;
 use crate::numeric::gp_lu::GpFactors;
 use crate::numeric::klu_block::{
-    BlockFactor, DenseBlockRef, KluBlockFactors, solve_dense_col_major,
+    BlockFactor, DenseBlockRef, KluBlockFactors, LargeBlockFactor, solve_dense_col_major,
 };
 use crate::numeric::multifrontal::{HybridFactors, LuFactors, MultifrontalBlockFactor};
 use crate::parallel::{DagPool, current_worker_id};
@@ -73,6 +73,8 @@ struct GmresWorkspace {
     w: Vec<f64>,
     /// Upper Hessenberg matrix `H` of size `(m + 1) x m`, column-major.
     h: Vec<f64>,
+    /// Row-tile dot products for parallel block orthogonalization.
+    projections: Vec<f64>,
     /// Givens rotation cosines and sines.
     cs: Vec<f64>,
     sn: Vec<f64>,
@@ -90,11 +92,12 @@ impl GmresWorkspace {
         let v_need = (m + 1).saturating_mul(n);
         let z_need = m.saturating_mul(n);
         let h_need = (m + 1).saturating_mul(m);
-        if self.v.len() < v_need {
-            self.v.resize(v_need, 0.0);
-        }
-        if self.z.len() < z_need {
-            self.z.resize(z_need, 0.0);
+        // Reserve the restart capacity without writing unused Krylov
+        // columns. Most systems converge well before a full cycle.
+        self.v.reserve_exact(v_need.saturating_sub(self.v.len()));
+        self.z.reserve_exact(z_need.saturating_sub(self.z.len()));
+        if self.v.len() < n {
+            self.v.resize(n, 0.);
         }
         if self.w.len() < n {
             self.w.resize(n, 0.0);
@@ -121,6 +124,7 @@ impl GmresWorkspace {
             + self.z.capacity()
             + self.w.capacity()
             + self.h.capacity()
+            + self.projections.capacity()
             + self.cs.capacity()
             + self.sn.capacity()
             + self.g.capacity()
@@ -568,6 +572,7 @@ pub fn solve_multifrontal_once_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = multifrontal_max_front(factors);
     ws.ensure_single(n, max_f);
@@ -740,6 +745,7 @@ pub fn solve_multifrontal_once_par_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = multifrontal_max_front(factors);
     let n_threads = pool.num_threads();
@@ -1354,6 +1360,7 @@ pub fn solve_multifrontal_transpose_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = multifrontal_max_front(factors);
     ws.ensure_single(n, max_f);
@@ -1516,6 +1523,7 @@ pub fn solve_multifrontal_multi_rhs_ws(
         return solve_multifrontal_once_ws(factors, b, x, true, ws);
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = multifrontal_max_front(factors);
     ws.ensure_batch(n, max_f, nrhs);
@@ -1659,6 +1667,7 @@ pub fn solve_multifrontal_transpose_multi_rhs_ws(
         return solve_multifrontal_transpose_ws(factors, b, x, true, ws);
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = multifrontal_max_front(factors);
     ws.ensure_batch(n, max_f, nrhs);
@@ -2262,6 +2271,96 @@ fn dense_slices<'a>(factors: &'a KluBlockFactors, dref: DenseBlockRef) -> (&'a [
     (lu, ipiv)
 }
 
+// The low-level KLU API has three public scratch vectors. Lend them to
+// the same kernels as the high-level solver and return them even on error.
+impl super::klu_block::KluSolveWorkspace {
+    pub(super) fn with_solve_workspace(
+        &mut self,
+        batch: bool,
+        solve: impl FnOnce(&mut SolveWorkspace) -> Result<(), LuError>,
+    ) -> Result<(), LuError> {
+        let mut ws = SolveWorkspace::new();
+        let mut swap = |ws: &mut SolveWorkspace| {
+            if batch {
+                std::mem::swap(&mut self.rhs_btf, &mut ws.batch_btf_rhs);
+                std::mem::swap(&mut self.sol_btf, &mut ws.batch_btf_sol);
+            } else {
+                std::mem::swap(&mut self.rhs_btf, &mut ws.btf_rhs);
+                std::mem::swap(&mut self.sol_btf, &mut ws.btf_sol);
+            }
+            std::mem::swap(&mut self.block_work, &mut ws.btf_block_work);
+        };
+        swap(&mut ws);
+        let result = solve(&mut ws);
+        swap(&mut ws);
+        result
+    }
+}
+
+// The original RHS passed the public finite check. A non-finite entry
+// introduced by scaling or substitution is a numerical failure, so mixed
+// solves can retry in FP64. Preserve unrelated errors from custom hooks.
+#[cold]
+pub(super) fn block_error(error: LuError, rhs: &[f64]) -> LuError {
+    match error {
+        LuError::InvalidMatrix(message) if rhs.iter().any(|x| !x.is_finite()) => {
+            LuError::NumericalBreakdown(format!("intermediate BTF solve: {message}"))
+        }
+        other => other,
+    }
+}
+
+// The standard BTF adapters can use the enclosing solve workspace in
+// every orientation. Third-party LargeBlockFactor implementations retain
+// their own solve hooks and the contiguous block scratch contract.
+fn linear_block(block: &dyn LargeBlockFactor) -> Option<&dyn LinearFactor> {
+    let inner = block.as_any();
+    if let Some(b) = inner.downcast_ref::<MultifrontalBlockFactor>() {
+        Some(&b.factors)
+    } else if let Some(b) = inner.downcast_ref::<super::fp32::SharedFp32Block>() {
+        Some(&b.factors)
+    } else if let Some(b) = inner.downcast_ref::<super::fp32::Fp32BlockFactor>() {
+        Some(&b.factors)
+    } else {
+        inner
+            .downcast_ref::<LuFactors>()
+            .map(|f| f as &dyn LinearFactor)
+    }
+}
+
+fn solve_large_block(
+    block: &dyn LargeBlockFactor,
+    range: std::ops::Range<usize>,
+    transpose: bool,
+    pool: Option<&DagPool>,
+    ws: &mut SolveWorkspace,
+) -> Result<(), LuError> {
+    if let Some(lu) = linear_block(block) {
+        // Detach only the outer vectors. The inner factor owns no BTF
+        // state and can reuse the remaining scalar and tree scratch.
+        let rhs = std::mem::take(&mut ws.btf_rhs);
+        let mut sol = std::mem::take(&mut ws.btf_sol);
+        let b = &rhs[range.clone()];
+        let x = &mut sol[range];
+        let result = if transpose {
+            lu.solve_transpose_once_ws(b, x, true, ws)
+        } else {
+            lu.solve_once_par_ws(b, x, true, pool, ws)
+        };
+        ws.btf_rhs = rhs;
+        ws.btf_sol = sol;
+        result
+    } else {
+        let b = &ws.btf_rhs[range.clone()];
+        let x = &mut ws.btf_sol[range];
+        if transpose {
+            block.solve_transpose_into(b, x, &mut ws.btf_block_work)
+        } else {
+            block.solve_into(b, x, &mut ws.btf_block_work)
+        }
+    }
+}
+
 /// Single-RHS BTF block-upper-triangular solve `A x = b` (reverse block loop + upper subtraction).
 pub fn solve_btf_once_ws(
     factors: &KluBlockFactors,
@@ -2294,6 +2393,7 @@ pub fn solve_btf_once_par_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     ws.ensure_btf_single(n, factors.btf.max_block_size);
 
@@ -2329,55 +2429,12 @@ pub fn solve_btf_once_par_ws(
                     &ws.btf_rhs[start..end],
                     &mut ws.btf_sol[start..end],
                     &mut ws.btf_block_work,
-                )?;
+                )
+                .map_err(|e| block_error(e, &ws.btf_rhs[start..end]))?;
             }
             BlockFactor::Multifrontal(mf) => {
-                let lu_opt: Option<&LuFactors> = mf
-                    .as_any()
-                    .downcast_ref::<MultifrontalBlockFactor>()
-                    .map(|mbf| &mbf.factors)
-                    .or_else(|| mf.as_any().downcast_ref::<LuFactors>());
-                if let Some(lu_f) = lu_opt {
-                    let dim = end - start;
-                    let mut tmp_b = std::mem::take(&mut ws.btf_block_work);
-                    let mut tmp_x = std::mem::take(&mut ws.batch_block_b);
-                    if tmp_b.len() < dim {
-                        tmp_b.resize(dim, 0.0);
-                    }
-                    if tmp_x.len() < dim {
-                        tmp_x.resize(dim, 0.0);
-                    }
-                    tmp_b[..dim].copy_from_slice(&ws.btf_rhs[start..end]);
-                    let res = match pool {
-                        Some(p) if p.num_threads() > 1 => solve_multifrontal_once_par_ws(
-                            lu_f,
-                            &tmp_b[..dim],
-                            &mut tmp_x[..dim],
-                            true,
-                            p,
-                            ws,
-                        ),
-                        _ => solve_multifrontal_once_ws(
-                            lu_f,
-                            &tmp_b[..dim],
-                            &mut tmp_x[..dim],
-                            true,
-                            ws,
-                        ),
-                    };
-                    if res.is_ok() {
-                        ws.btf_sol[start..end].copy_from_slice(&tmp_x[..dim]);
-                    }
-                    ws.btf_block_work = tmp_b;
-                    ws.batch_block_b = tmp_x;
-                    res?;
-                } else {
-                    mf.solve_into(
-                        &ws.btf_rhs[start..end],
-                        &mut ws.btf_sol[start..end],
-                        &mut ws.btf_block_work,
-                    )?;
-                }
+                solve_large_block(mf.as_ref(), start..end, false, pool, ws)
+                    .map_err(|e| block_error(e, &ws.btf_rhs[start..end]))?;
             }
         }
         if start > 0 {
@@ -2423,6 +2480,7 @@ pub fn solve_btf_transpose_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     ws.ensure_btf_single(n, factors.btf.max_block_size);
 
@@ -2465,14 +2523,12 @@ pub fn solve_btf_transpose_ws(
                     &ws.btf_rhs[start..end],
                     &mut ws.btf_sol[start..end],
                     &mut ws.btf_block_work,
-                )?;
+                )
+                .map_err(|e| block_error(e, &ws.btf_rhs[start..end]))?;
             }
             BlockFactor::Multifrontal(mf) => {
-                mf.solve_transpose_into(
-                    &ws.btf_rhs[start..end],
-                    &mut ws.btf_sol[start..end],
-                    &mut ws.btf_block_work,
-                )?;
+                solve_large_block(mf.as_ref(), start..end, true, None, ws)
+                    .map_err(|e| block_error(e, &ws.btf_rhs[start..end]))?;
             }
         }
     }
@@ -2521,6 +2577,7 @@ pub fn solve_btf_multi_rhs_ws(
         return solve_btf_once_ws(factors, b, x, true, ws);
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     ws.ensure_btf_batch(n, factors.btf.max_block_size, nrhs);
 
@@ -2582,14 +2639,15 @@ pub fn solve_btf_multi_rhs_ws(
                     }
                 }
             }
-            BlockFactor::SparseGp(gp) => {
+            block @ (BlockFactor::SparseGp(_) | BlockFactor::Multifrontal(_)) => {
                 let mut rhs_cm = std::mem::take(&mut ws.batch_block_a);
                 let mut sol_cm = std::mem::take(&mut ws.batch_block_b);
-                if rhs_cm.len() < dim * nrhs {
-                    rhs_cm.resize(dim * nrhs, 0.0);
+                let len = dim * nrhs;
+                if rhs_cm.len() < len {
+                    rhs_cm.resize(len, 0.0);
                 }
-                if sol_cm.len() < dim * nrhs {
-                    sol_cm.resize(dim * nrhs, 0.0);
+                if sol_cm.len() < len {
+                    sol_cm.resize(len, 0.0);
                 }
                 for i in 0..dim {
                     let row = &ws.batch_btf_rhs[(start + i) * nrhs..(start + i + 1) * nrhs];
@@ -2597,63 +2655,30 @@ pub fn solve_btf_multi_rhs_ws(
                         rhs_cm[c * dim + i] = row[c];
                     }
                 }
-                let res = solve_gp_multi_rhs_ws(
-                    gp,
-                    &[],
-                    &[],
-                    &rhs_cm[..dim * nrhs],
-                    &mut sol_cm[..dim * nrhs],
-                    nrhs,
-                    ws,
-                );
-                if res.is_ok() {
-                    for i in 0..dim {
-                        let dst =
-                            &mut ws.batch_btf_sol[(start + i) * nrhs..(start + i + 1) * nrhs];
-                        for c in 0..nrhs {
-                            dst[c] = sol_cm[c * dim + i];
+                let rhs = &rhs_cm[..len];
+                let sol = &mut sol_cm[..len];
+                let res = match block {
+                    BlockFactor::SparseGp(gp) => {
+                        solve_gp_multi_rhs_ws(gp, &[], &[], rhs, sol, nrhs, ws)
+                    }
+                    BlockFactor::Multifrontal(mf) => {
+                        if let Some(lu) = linear_block(mf.as_ref()) {
+                            lu.solve_multi_rhs_once_ws(rhs, sol, nrhs, ws)
+                        } else {
+                            // Standalone KLU hooks have historically received
+                            // enough scratch for every column of this block.
+                            if ws.btf_block_work.len() < len {
+                                ws.btf_block_work.resize(len, 0.);
+                            }
+                            mf.solve_multi_rhs_into(rhs, sol, nrhs, &mut ws.btf_block_work)
                         }
                     }
+                    _ => unreachable!(),
                 }
-                ws.batch_block_a = rhs_cm;
-                ws.batch_block_b = sol_cm;
-                res?;
-            }
-            BlockFactor::Multifrontal(mf) => {
-                let mut rhs_cm = std::mem::take(&mut ws.batch_block_a);
-                let mut sol_cm = std::mem::take(&mut ws.batch_block_b);
-                if rhs_cm.len() < dim * nrhs {
-                    rhs_cm.resize(dim * nrhs, 0.0);
-                }
-                if sol_cm.len() < dim * nrhs {
-                    sol_cm.resize(dim * nrhs, 0.0);
-                }
-                for i in 0..dim {
-                    let row = &ws.batch_btf_rhs[(start + i) * nrhs..(start + i + 1) * nrhs];
-                    for c in 0..nrhs {
-                        rhs_cm[c * dim + i] = row[c];
-                    }
-                }
-                let res = if let Some(lu_f) = mf.as_any().downcast_ref::<LuFactors>() {
-                    solve_multifrontal_multi_rhs_ws(
-                        lu_f,
-                        &rhs_cm[..dim * nrhs],
-                        &mut sol_cm[..dim * nrhs],
-                        nrhs,
-                        ws,
-                    )
-                } else {
-                    mf.solve_multi_rhs_into(
-                        &rhs_cm[..dim * nrhs],
-                        &mut sol_cm[..dim * nrhs],
-                        nrhs,
-                        &mut ws.btf_block_work,
-                    )
-                };
+                .map_err(|e| block_error(e, rhs));
                 if res.is_ok() {
                     for i in 0..dim {
-                        let dst =
-                            &mut ws.batch_btf_sol[(start + i) * nrhs..(start + i + 1) * nrhs];
+                        let dst = &mut ws.batch_btf_sol[(start + i) * nrhs..(start + i + 1) * nrhs];
                         for c in 0..nrhs {
                             dst[c] = sol_cm[c * dim + i];
                         }
@@ -3309,12 +3334,7 @@ fn compute_backward_error_and_inf_norm(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    let berr = if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    };
+    let berr = crate::matrix::backward_error_ratio(res_inf, a_inf, x_inf, b_inf);
     (a_inf, b_inf, berr)
 }
 
@@ -3356,12 +3376,7 @@ fn compute_backward_error_with_norms(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    }
+    crate::matrix::backward_error_ratio(res_inf, a_inf, x_inf, b_inf)
 }
 
 /// Computes `ax_buf = op(A) * x` and returns the normwise scaled backward error
@@ -3410,12 +3425,7 @@ fn compute_backward_error_dd_res(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    }
+    crate::matrix::backward_error_ratio(res_inf, a_inf, x_inf, b_inf)
 }
 
 fn compute_backward_error_f64_res(
@@ -3455,12 +3465,7 @@ fn compute_backward_error_f64_res(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    }
+    crate::matrix::backward_error_ratio(res_inf, a_inf, x_inf, b_inf)
 }
 
 // ============================================================================
@@ -3481,7 +3486,7 @@ pub struct GmresIrOptions {
     pub gmres_trigger_tol: f64,
     /// Target backward error once GMRES-IR is engaged (default: `1e-14`).
     pub target_berr: f64,
-    /// Krylov subspace dimension `m` for restarted GMRES(`m`) (`10..=20`, default: `15`).
+    /// Krylov subspace dimension for restarted GMRES, clamped to 1..=n (default 15).
     pub gmres_restart: usize,
     /// Maximum outer Carson-Higham GMRES-IR iterations (default: `8`).
     pub max_gmres_outer_steps: usize,
@@ -3552,12 +3557,65 @@ pub struct GmresIrReport {
     pub gmres_ir_ms: f64,
 }
 
+/// Classical Gram-Schmidt twice (CGS2). For long bases the two projections
+/// require four parallel sweeps, independent of the number of columns.
+/// Fixed row tiles keep each segment of w hot and the reduction order
+/// independent of worker assignment.
+fn project_twice(
+    basis: &[f64],
+    w: &mut [f64],
+    h: &mut [f64],
+    scratch: &mut Vec<f64>,
+    pool: &DagPool,
+) -> f64 {
+    const TILE: usize = 8192;
+    let n = w.len();
+    let cols = h.len();
+    let parts = n.div_ceil(TILE);
+    let len = parts * cols;
+    scratch.resize(len + cols, 0.);
+    let (partial, coeff) = scratch.split_at_mut(len);
+    h.fill(0.);
+    for _ in 0..2 {
+        crate::parallel::for_chunks_mut(pool, partial, cols, |offset, dots| {
+            let first = offset / cols * TILE;
+            let block = &w[first..(first + TILE).min(n)];
+            for (j, dot) in dots.iter_mut().enumerate() {
+                let p = j * n + first;
+                *dot = dot_product(&basis[p..p + block.len()], block);
+            }
+        });
+        coeff.fill(0.);
+        for tile in partial.chunks_exact(cols) {
+            for (d, v) in coeff.iter_mut().zip(tile) {
+                *d += *v;
+            }
+        }
+        for (sum, &v) in h.iter_mut().zip(coeff.iter()) {
+            *sum += v;
+        }
+        crate::parallel::for_chunks_mut(pool, w, TILE, |offset, dst| {
+            for (j, &alpha) in coeff.iter().enumerate() {
+                if alpha == 0. {
+                    continue;
+                }
+                let p = j * n + offset;
+                let src = &basis[p..p + dst.len()];
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d -= alpha * s;
+                }
+            }
+        });
+    }
+    l2_norm_safe(w)
+}
+
 /// Execute one cycle of right-preconditioned GMRES(`m`) solving `op(A) dx = r`,
 /// optionally left-equilibrated by `D` (`D = D_r` for `A`, `D = D_c` for `A^T`):
 /// `(D op(A) M^{-1} D^{-1}) u = D r`, `dx = M^{-1} D^{-1} u`.
 ///
-/// Uses Modified Gram-Schmidt with DGKS reorthogonalization (`||w_after|| < 1/sqrt(2) * ||w_before||`)
-/// and Givens QR rotations.
+/// Uses modified Gram-Schmidt with DGKS reorthogonalization, or CGS2 for
+/// large parallel projections. The small QR factor uses Givens rotations.
 #[allow(clippy::too_many_arguments)]
 fn gmres_cycle<F: LinearFactor + ?Sized>(
     a: &CscMatrix,
@@ -3617,6 +3675,9 @@ fn gmres_cycle<F: LinearFactor + ?Sized>(
         //    division and zero overflow/underflow!
         {
             let vj = &gws.v[j * n..(j + 1) * n];
+            if gws.z.len() < (j + 1) * n {
+                gws.z.resize((j + 1) * n, 0.);
+            }
             let zj = &mut gws.z[j * n..(j + 1) * n];
             if transpose {
                 factors.solve_transpose_once_par_ws(vj, zj, !use_scale, pool, solve_ws)?;
@@ -3648,39 +3709,58 @@ fn gmres_cycle<F: LinearFactor + ?Sized>(
 
         // 4. Modified Gram-Schmidt with DGKS reorthogonalization
         let h_col = &mut gws.h[j * ld_h..(j + 1) * ld_h];
-        for i in 0..=j {
-            let vi = &gws.v[i * n..(i + 1) * n];
-            let hij = dot_product(vi, &gws.w[..n]);
-            h_col[i] = hij;
-            if hij != 0.0 {
-                for (wi, &vii) in gws.w[..n].iter_mut().zip(vi.iter()) {
-                    *wi -= hij * vii;
-                }
-            }
-        }
-
-        let mut h_next = l2_norm_safe(&gws.w[..n]);
-        if h_next < 0.707_106_781_186_547_6 * w_norm_before {
+        let h_next = if let Some(pool) = pool.filter(|p| p.num_threads() > 1 && n >= 65536 && j > 0)
+        {
             reorth_count += 1;
+            project_twice(
+                &gws.v[..(j + 1) * n],
+                &mut gws.w[..n],
+                &mut h_col[..=j],
+                &mut gws.projections,
+                pool,
+            )
+        } else {
             for i in 0..=j {
                 let vi = &gws.v[i * n..(i + 1) * n];
-                let corr = dot_product(vi, &gws.w[..n]);
-                h_col[i] += corr;
-                if corr != 0.0 {
+                let hij = dot_product(vi, &gws.w[..n]);
+                h_col[i] = hij;
+                if hij != 0.0 {
                     for (wi, &vii) in gws.w[..n].iter_mut().zip(vi.iter()) {
-                        *wi -= corr * vii;
+                        *wi -= hij * vii;
                     }
                 }
             }
-            h_next = l2_norm_safe(&gws.w[..n]);
-        }
 
+            let mut h_next = l2_norm_safe(&gws.w[..n]);
+            if h_next < 0.707_106_781_186_547_6 * w_norm_before {
+                reorth_count += 1;
+                for i in 0..=j {
+                    let vi = &gws.v[i * n..(i + 1) * n];
+                    let corr = dot_product(vi, &gws.w[..n]);
+                    h_col[i] += corr;
+                    if corr != 0.0 {
+                        for (wi, &vii) in gws.w[..n].iter_mut().zip(vi.iter()) {
+                            *wi -= corr * vii;
+                        }
+                    }
+                }
+                h_next = l2_norm_safe(&gws.w[..n]);
+            }
+
+            h_next
+        };
+        if !h_next.is_finite() {
+            break;
+        }
         h_col[j + 1] = h_next;
 
         // 5. Normalize v_{j+1} unless happy breakdown
         let happy_breakdown = h_next <= 1e-16 * w_norm_before || h_next == 0.0;
         if !happy_breakdown {
             let inv_h = 1.0 / h_next;
+            if gws.v.len() < (j + 2) * n {
+                gws.v.resize((j + 2) * n, 0.);
+            }
             let v_next = &mut gws.v[(j + 1) * n..(j + 2) * n];
             for (dst, &src) in v_next.iter_mut().zip(gws.w[..n].iter()) {
                 *dst = src * inv_h;
@@ -3964,7 +4044,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
         x.fill(0.0);
     }
 
-    let gmres_m = opts.gmres_restart.max(20);
+    let gmres_m = opts.gmres_restart.clamp(1, n);
     ws.ensure_gmres(n, gmres_m, opts.use_dd_residual);
 
     let weighted_l2_norm = |r: &[f64], eq: bool| -> f64 {
@@ -4608,6 +4688,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_numeric_panels_never_solve_with_old_workspace_contents() {
+        let n = 7;
+        let (_, mut lu) = make_synthetic_unsym_front(n);
+        let b = vec![1.; 2 * n];
+        let mut x = vec![0.; 2 * n];
+        let mut ws = SolveWorkspace::new();
+        solve_multifrontal_once_ws(&lu, &b[..n], &mut x[..n], true, &mut ws).unwrap();
+        lu.fronts.clear();
+        let mut work = vec![0.; 4 * n];
+        let failures = [
+            lu.solve_into(&b[..n], &mut x[..n], &mut work),
+            lu.solve_transpose_into(&b[..n], &mut x[..n], &mut work),
+            lu.solve_multi_rhs_into(&b, &mut x, 2, &mut work),
+            solve_multifrontal_once_ws(&lu, &b[..n], &mut x[..n], true, &mut ws),
+            solve_multifrontal_transpose_ws(&lu, &b[..n], &mut x[..n], true, &mut ws),
+            solve_multifrontal_multi_rhs_ws(&lu, &b, &mut x, 2, &mut ws),
+            solve_multifrontal_transpose_multi_rhs_ws(&lu, &b, &mut x, 2, &mut ws),
+        ];
+        for result in failures {
+            assert!(matches!(result, Err(LuError::NumericalBreakdown(_))));
+        }
+    }
+
+    #[test]
     fn test_multifrontal_solve_transpose_and_multi_rhs() {
         // Use n coprime with 3 and 5 so (3i+1)%n and (5j+2)%n are valid bijections.
         for n in [1usize, 2, 7, 17, 43] {
@@ -4759,6 +4863,107 @@ mod tests {
         let (_it_t, berr_t) =
             solve_transpose_with_ir_ws(&a, &klu_fac, &b_t, &mut x_t, &opts, &mut ws).unwrap();
         assert!(berr_t < 1e-13, "BTF transpose berr={berr_t:.3e}");
+    }
+
+    #[test]
+    fn parallel_gmres_solves_three_eigenspaces_after_a_short_restart() {
+        // An identity right preconditioner leaves three eigenvalues. Check the
+        // actual correction and both orientations across a workspace resize.
+        let n = 65536 + 3;
+        let mut a = CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: (0..=n).collect(),
+            row_idx: (0..n).collect(),
+            values: vec![1.; n],
+        };
+        let mut factors = GpFactors::default();
+        gp_factor_into(
+            &a,
+            None,
+            &LuOptions::default(),
+            GpPivotPolicy::Strict,
+            &mut GpWorkspace::with_capacity(n),
+            &mut factors,
+        )
+        .unwrap();
+        for (i, d) in a.values.iter_mut().enumerate() {
+            *d = [1., 2., 4.][i % 3];
+        }
+        let rhs: Vec<_> = (0..n).map(|i| if i % 2 == 0 { 1. } else { -1. }).collect();
+        let mut x = vec![0.; n];
+        let pool = DagPool::new(2);
+        let mut g = GmresWorkspace::default();
+        let mut ws = SolveWorkspace::new();
+        for (m, t) in [(1, false), (5, true), (3, false)] {
+            g.ensure(n, m);
+            let (its, reorth, rel) = gmres_cycle(
+                &a,
+                &factors,
+                &rhs,
+                &mut x,
+                1e-12,
+                false,
+                t,
+                Some(&pool),
+                &mut g,
+                &mut ws,
+            )
+            .unwrap();
+            assert_eq!(its, m.min(3));
+            if m == 1 {
+                assert!(rel > 0.1);
+                continue;
+            }
+            assert!(reorth >= 2);
+            assert!(rel <= 1e-12, "{rel}");
+            assert!(a.backward_error(&x, &rhs) < 1e-12);
+        }
+    }
+
+    #[test]
+    fn block_projection_preserves_a_small_orthogonal_residual() {
+        let n = 65536 + 3;
+        let dim = 5;
+        let mut basis = vec![0.; n * dim];
+        let mut w = vec![0.; n];
+        // Mutually orthogonal Walsh columns with a common, nonzero
+        // projection and a small sixth component. Exercise the final
+        // short tile with a nonzero residual outside the column span.
+        for i in 0..65536usize {
+            for j in 0..dim {
+                let v = if (i & j).count_ones() % 2 == 0 {
+                    1. / 256.
+                } else {
+                    -1. / 256.
+                };
+                basis[j * n + i] = v;
+                w[i] += (j + 1) as f64 * v;
+            }
+            w[i] += if i & 8 == 0 { 1e-10 } else { -1e-10 };
+        }
+        w[n - 1] = 1e-8;
+        let mut h = vec![0.; dim];
+        let mut scratch = Vec::new();
+        let mut serial = w.clone();
+        let mut serial_h = h.clone();
+        let single = project_twice(
+            &basis,
+            &mut serial,
+            &mut serial_h,
+            &mut scratch,
+            &DagPool::new(1),
+        );
+        let norm = project_twice(&basis, &mut w, &mut h, &mut scratch, &DagPool::new(2));
+        assert_eq!(norm, single);
+        assert_eq!(h, serial_h);
+        assert_eq!(w, serial);
+        for j in 0..dim {
+            assert!((h[j] - (j + 1) as f64).abs() < 1e-12);
+            assert!(dot_product(&basis[j * n..(j + 1) * n], &w).abs() < 1e-19);
+        }
+        assert!((norm - (65536e-20_f64 + 1e-16).sqrt()).abs() < 1e-14);
+        assert_eq!(w[n - 1], 1e-8);
     }
 
     #[test]

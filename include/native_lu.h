@@ -41,6 +41,9 @@ extern "C" {
 /* Arithmetic precision modes */
 #define NATIVE_LU_PRECISION_FP64             0
 #define NATIVE_LU_PRECISION_FP32_IR          1
+/* Additional output-only codes for native_lu_[z_]factor_precision. */
+#define NATIVE_LU_PRECISION_NOT_FACTORED    -1
+#define NATIVE_LU_PRECISION_FP64_FALLBACK    2
 
 /* Runtime CPU SIMD levels returned by native_lu_simd_level() */
 #define NATIVE_LU_SIMD_SCALAR                0
@@ -89,7 +92,7 @@ typedef struct NativeLuStats {
     double  backward_err;
 } NativeLuStats;
 
-/* Return static NUL-terminated SemVer string ("1.3.0"). Never returns NULL. */
+/* Return static NUL-terminated SemVer string ("1.3.0-alpha.1"). Never returns NULL. */
 const char *native_lu_version(void);
 
 /* Return thread-local NUL-terminated UTF-8 error message for the last failed call ("" on OK). */
@@ -201,12 +204,16 @@ int32_t native_lu_stats(
     NativeLuStats *out
 );
 
+/* Write the current NATIVE_LU_PRECISION_* code. A solve can cause fallback. */
+int32_t native_lu_factor_precision(const NativeLuHandle *h, int32_t *out);
+
 /* Destroy a handle allocated by native_lu_analyze[_i64]. Passing NULL is a safe no-op. */
 void native_lu_free(NativeLuHandle *h);
 
 /* Complex128 ABI. The real API's dimensions, raw CSC value order, alias
  * rules and error codes apply. Sizes count complex elements. Arrays contain
- * adjacent real and imaginary doubles. Use FP64. Free only with z_free.
+ * adjacent real and imaginary doubles in both precision modes. FP32_IR
+ * requests a single-precision preconditioner. Free only with z_free.
  * Multi-RHS buffers are column-major. N, T and H select A, A^T and A^H. */
 typedef struct NativeLuComplex64 {
     double re;
@@ -240,6 +247,7 @@ int32_t native_lu_z_solve(NativeLuZHandle *h, const NativeLuComplex64 *b, Native
 int32_t native_lu_z_solve_in_place(NativeLuZHandle *h, NativeLuComplex64 *rhs_and_sol);
 int32_t native_lu_z_solve_transpose(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
 int32_t native_lu_z_solve_adjoint(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
+/* With a factored handle and valid trans, nrhs == 0 accepts null B and X. */
 int32_t native_lu_z_solve_multi(
     NativeLuZHandle *h, int32_t nrhs, int32_t trans,
     const NativeLuComplex64 *B, NativeLuComplex64 *X);
@@ -250,6 +258,7 @@ int32_t native_lu_z_extract_lu_csc(
     int64_t *l_col_ptr, int64_t *l_row_idx, NativeLuComplex64 *l_vals,
     int64_t *u_col_ptr, int64_t *u_row_idx, NativeLuComplex64 *u_vals);
 int32_t native_lu_z_stats(const NativeLuZHandle *h, NativeLuStats *out);
+int32_t native_lu_z_factor_precision(const NativeLuZHandle *h, int32_t *out);
 void    native_lu_z_free(NativeLuZHandle *h);
 
 #ifdef __cplusplus

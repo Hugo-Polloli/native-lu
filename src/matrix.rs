@@ -7,6 +7,28 @@ use std::path::Path;
 
 use crate::types::LuError;
 
+// ||r||_inf / (||A||_inf * ||x||_inf + ||b||_inf). The two
+// terms in the denominator can overflow even with finite residuals,
+// for example when the largest row and solution entry do not interact.
+#[inline]
+pub(crate) fn backward_error_ratio(r: f64, a: f64, x: f64, b: f64) -> f64 {
+    if !r.is_finite() || !a.is_finite() || !x.is_finite() || !b.is_finite() || a < 0. {
+        return f64::INFINITY;
+    }
+    if r == 0. {
+        return 0.;
+    }
+    let den = a * x + b;
+    if den.is_infinite() {
+        // At least one factor must be large. Divide by the larger
+        // factor first so neither the product nor the sum can overflow.
+        let scale = a.max(x);
+        (r / scale) / (a.min(x) + b / scale)
+    } else {
+        r / den
+    }
+}
+
 /// General unsymmetric `n_rows x n_cols` sparse matrix in 0-based Compressed Sparse Column (CSC)
 /// format, with strictly ascending row indices within each column.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,11 +138,11 @@ impl CsrMatrix {
 
     /// Validate structural and numerical invariants of this CSR matrix.
     pub fn validate(&self) -> Result<(), LuError> {
-        if self.row_ptr.len() != self.n_rows + 1 {
+        if self.row_ptr.len().checked_sub(1) != Some(self.n_rows) {
             return Err(LuError::DimensionMismatch(format!(
-                "row_ptr.len() = {} != n_rows + 1 ({})",
+                "row_ptr.len() = {} incompatible with n_rows = {}",
                 self.row_ptr.len(),
-                self.n_rows + 1
+                self.n_rows
             )));
         }
         if self.row_ptr[0] != 0 {
@@ -519,11 +541,11 @@ impl CscMatrix {
     /// - Every row index is `< n_rows` and strictly ascending within its column.
     /// - Every value is finite.
     pub fn validate(&self) -> Result<(), LuError> {
-        if self.col_ptr.len() != self.n_cols + 1 {
+        if self.col_ptr.len().checked_sub(1) != Some(self.n_cols) {
             return Err(LuError::DimensionMismatch(format!(
-                "col_ptr.len() = {} != n_cols + 1 ({})",
+                "col_ptr.len() = {} incompatible with n_cols = {}",
                 self.col_ptr.len(),
-                self.n_cols + 1
+                self.n_cols
             )));
         }
         if self.col_ptr[0] != 0 {
@@ -958,12 +980,7 @@ impl CscMatrix {
                 b_inf = ab;
             }
         }
-        let denom = a_inf_norm * x_inf + b_inf;
-        if denom == 0.0 {
-            if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-        } else {
-            res_inf / denom
-        }
+        backward_error_ratio(res_inf, a_inf_norm, x_inf, b_inf)
     }
 
     /// Read a Matrix Market (`.mtx`) file into a full unsymmetric `CscMatrix` using a streaming
@@ -974,9 +991,8 @@ impl CscMatrix {
     /// skew-symmetric inputs into full unsymmetric CSC).
     pub fn from_mtx_file<P: AsRef<Path>>(path: P) -> Result<Self, LuError> {
         let path_ref = path.as_ref();
-        let file = File::open(path_ref).map_err(|e| {
-            LuError::IoError(format!("failed to open {}: {e}", path_ref.display()))
-        })?;
+        let file = File::open(path_ref)
+            .map_err(|e| LuError::IoError(format!("failed to open {}: {e}", path_ref.display())))?;
         let reader = BufReader::with_capacity(1 << 20, file);
         Self::from_mtx_reader(reader)
     }
@@ -1304,6 +1320,40 @@ fn parse_f64_tok(tok: Option<&[u8]>) -> Result<f64, LuError> {
         .map_err(|_| LuError::InvalidMatrix("non-UTF8 float token".into()))?;
     s.parse::<f64>()
         .map_err(|e| LuError::InvalidMatrix(format!("invalid float '{s}': {e}")))
+}
+
+#[test]
+fn normwise_error_preserves_large_finite_residuals() {
+    let a = CscMatrix::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![f64::MAX, 1.]).unwrap();
+    let x = [0.5, 2.];
+    let b = [f64::MAX * 0.25, 2.];
+    let expected = 1. / 9.;
+    let ans = a.backward_error(&x, &b);
+    assert!((ans - expected).abs() < 1e-15);
+    let calc = crate::numeric::solve::compute_backward_error(
+        &a,
+        &x,
+        &b,
+        &mut [0.; 2],
+        a.inf_norm(),
+        false,
+    );
+    assert_eq!(calc, ans);
+    let c = crate::ComplexCscMatrix::new(
+        2,
+        2,
+        a.col_ptr,
+        a.row_idx,
+        a.values.into_iter().map(crate::C64::from).collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.backward_error(&x.map(crate::C64::from), &b.map(crate::C64::from)),
+        ans
+    );
+    assert_eq!(backward_error_ratio(0., 0., 0., 0.), 0.);
+    assert!(backward_error_ratio(1., f64::INFINITY, 1., 1.).is_infinite());
+    assert!(backward_error_ratio(1., 0., 0., 0.).is_infinite());
 }
 
 #[cfg(test)]

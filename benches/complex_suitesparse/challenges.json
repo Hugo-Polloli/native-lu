@@ -1,0 +1,22 @@
+[
+  ["real", "Hohn", "sinc12"],
+  ["real", "HVDC", "hvdc1"],
+  ["real", "Bomhof", "circuit_4"],
+  ["real", "Schenk_IBMSDS", "2D_27628_bjtcai"],
+  ["real", "Schenk_IBMSDS", "3D_28984_Tetra"],
+  ["real", "VLSI", "mosfet2"],
+  ["real", "Schenk_IBMSDS", "2D_54019_highK"],
+  ["real", "Grund", "bayer01"],
+  ["real", "IBM_EDA", "dc1"],
+  ["real", "IBM_EDA", "trans4"],
+  ["real", "Hamm", "scircuit"],
+  ["real", "Rajat", "rajat24"],
+  ["real", "Rajat", "rajat29"],
+  ["real", "ATandT", "pre2"],
+  ["real", "CEMW", "tmt_unsym"],
+  ["real", "Shen", "e40r0100"],
+  ["real", "Schenk_IBMSDS", "3D_51448_3D"],
+  ["real", "Botonakis", "FEM_3D_thermal2"],
+  ["real", "Schenk_IBMSDS", "matrix-new_3"],
+  ["real", "Schenk_ISEI", "para-5"]
+]

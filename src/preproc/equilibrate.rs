@@ -40,8 +40,9 @@ unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}
 
 /// Resolve thread count for parallel equilibration passes (honors `NATIVE_LU_THREADS`, capped at 8).
-fn equil_num_threads(n_rows: usize, nnz: usize) -> usize {
-    if nnz < PAR_NNZ_THRESHOLD || n_rows == 0 {
+fn equil_num_threads(n_rows: usize, nnz: usize, limit: usize) -> usize {
+    let limit = crate::parallel::scoped_thread_limit(limit);
+    if nnz < PAR_NNZ_THRESHOLD || n_rows == 0 || limit <= 1 {
         return 1;
     }
     let desired = std::env::var("NATIVE_LU_THREADS")
@@ -56,7 +57,7 @@ fn equil_num_threads(n_rows: usize, nnz: usize) -> usize {
         .min(8);
     // Keep per-thread row_max scratch bounded (~32 MB max total).
     let mem_cap = (4_000_000 / n_rows.max(1)).clamp(1, 8);
-    desired.min(mem_cap)
+    desired.min(mem_cap).min(limit)
 }
 
 /// Partition `0..n_cols` into `n_threads` non-overlapping, nnz-balanced column ranges.
@@ -163,7 +164,7 @@ pub fn ruiz_equilibrate_with_options(csc: &CscMatrix, opts: RuizOptions) -> (Vec
 ///
 /// Uses a branchless `vmaxsd` inner loop whenever scaling factors and matrix entries are in the
 /// overflow/underflow-safe range `[1e-100, 1e100]`, and parallelizes column/row norm passes via
-/// `std::thread::scope` when `nnz >= 250_000`.
+/// `std::thread::scope` when `nnz >= 2_000_000`.
 ///
 /// Used directly by `ScalingMode::Mc64ThenRuiz` to refine MC64 dual scaling in O(k * nnz) time.
 pub fn ruiz_equilibrate_from(
@@ -172,17 +173,18 @@ pub fn ruiz_equilibrate_from(
     col_scale: &mut [f64],
     opts: RuizOptions,
 ) {
-    ruiz_equilibrate_from_with_initial_norms(csc, row_scale, col_scale, None, opts);
+    ruiz_equilibrate_from_with_initial_norms(csc, row_scale, col_scale, None, opts, usize::MAX);
 }
 
 /// Internal Ruiz driver that optionally consumes precomputed Pass-0 `(row_max, col_max)` for
 /// sweep 0 (saving a full O(nnz) scan in `ScalingMode::Auto`).
-fn ruiz_equilibrate_from_with_initial_norms(
+pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
     csc: &CscMatrix,
     row_scale: &mut [f64],
     col_scale: &mut [f64],
     initial_norms: Option<(Vec<f64>, Vec<f64>)>,
     opts: RuizOptions,
+    thread_limit: usize,
 ) {
     let m = csc.n_rows;
     let n = csc.n_cols;
@@ -276,7 +278,7 @@ fn ruiz_equilibrate_from_with_initial_norms(
         a_safe = false;
     }
 
-    let n_threads = equil_num_threads(m, nnz);
+    let n_threads = equil_num_threads(m, nnz, thread_limit);
     let col_ranges = if n_threads > 1 {
         partition_cols_by_nnz(col_ptr, n, n_threads)
     } else {
@@ -651,7 +653,7 @@ pub fn apply_scaling_in_place(
 /// Returns `strong_zero_free_diagonal = true` ONLY when every diagonal entry `(j, j)` is strictly
 /// nonzero and satisfies `|a_{j,j}| >= diag_rel_tol * max(row_max[j], col_max[j])`.
 pub fn analyze_diagonal_strength(csc: &CscMatrix, diag_rel_tol: f64) -> DiagonalCheck {
-    analyze_diagonal_strength_with_norms(csc, diag_rel_tol).0
+    analyze_diagonal_strength_with_norms(csc, diag_rel_tol, usize::MAX).0
 }
 
 /// Internal diagonal-strength pass returning `(check, row_max, col_max)` so `ScalingMode::Auto`
@@ -659,6 +661,7 @@ pub fn analyze_diagonal_strength(csc: &CscMatrix, diag_rel_tol: f64) -> Diagonal
 fn analyze_diagonal_strength_with_norms(
     csc: &CscMatrix,
     diag_rel_tol: f64,
+    thread_limit: usize,
 ) -> (DiagonalCheck, Vec<f64>, Vec<f64>) {
     if !csc.is_square() || csc.n_cols == 0 {
         return (
@@ -685,7 +688,7 @@ fn analyze_diagonal_strength_with_norms(
     let mut col_max = vec![0.0_f64; n];
 
     let n_threads = if nnz >= 4_000_000 {
-        equil_num_threads(n, nnz)
+        equil_num_threads(n, nnz, thread_limit)
     } else {
         1
     };
@@ -829,6 +832,49 @@ pub fn has_strong_zero_free_diagonal(csc: &CscMatrix, diag_rel_tol: f64) -> bool
     analyze_diagonal_strength(csc, diag_rel_tol).strong_zero_free_diagonal
 }
 
+/// Normalize every row by its largest entry, then every column by its
+/// largest row-scaled entry. Each row already has a unit entry, so the
+/// second pass preserves the row maxima. This gives a cheap certificate
+/// for the identity matching when every scaled diagonal passes the same
+/// relative test as the unscaled diagonal. Reject extreme reciprocal
+/// scales and let the usual exponent-safe paths handle them.
+fn equilibrated_diagonal(csc: &CscMatrix, row_max: &[f64]) -> Option<MatchingResult> {
+    let n = csc.n_cols;
+    let mut row_scale = Vec::with_capacity(n);
+    for &m in row_max {
+        if !(FAST_SAFE_MIN..=FAST_SAFE_MAX).contains(&m) {
+            return None;
+        }
+        row_scale.push(m.recip());
+    }
+    let mut col_scale = Vec::with_capacity(n);
+    for j in 0..n {
+        let mut d = 0.;
+        let mut m = 0.;
+        for p in csc.col_ptr[j]..csc.col_ptr[j + 1] {
+            let i = csc.row_idx[p];
+            let f = csc.values[p].abs() * row_scale[i];
+            m = fmax_fast(m, f);
+            if i == j {
+                d = f;
+            }
+        }
+        if !(FAST_SAFE_MIN..=FAST_SAFE_MAX).contains(&m) || d < DEFAULT_DIAG_REL_TOL * m {
+            return None;
+        }
+        col_scale.push(m.recip());
+    }
+    super::mc64::center_scales(&mut row_scale, &mut col_scale);
+    let id: Vec<usize> = (0..n).collect();
+    Some(MatchingResult {
+        structural_rank: n,
+        col_to_row: id.clone(),
+        row_to_col: id,
+        row_scale,
+        col_scale,
+    })
+}
+
 /// Unified preprocessing entry point for `LuSolver::analyze`, dispatching on [`ScalingMode`].
 pub fn preprocess_matrix(csc: &CscMatrix, mode: ScalingMode) -> Result<MatchingResult, LuError> {
     let mut ws = Mc64Workspace::new();
@@ -841,7 +887,7 @@ pub fn preprocess_matrix_with_workspace(
     mode: ScalingMode,
     ws: &mut Mc64Workspace,
 ) -> Result<MatchingResult, LuError> {
-    preprocess_matrix_with_workspace_and_pool(csc, mode, ws, None)
+    preprocess_limited(csc, mode, ws, None, usize::MAX)
 }
 
 /// Internal pool-aware preprocessing entry point threading `pool` into MC64 (including
@@ -851,6 +897,18 @@ pub(crate) fn preprocess_matrix_with_workspace_and_pool(
     mode: ScalingMode,
     ws: &mut Mc64Workspace,
     pool: Option<&DagPool>,
+) -> Result<MatchingResult, LuError> {
+    // A block being analyzed inside an outer DAG task has no inner pool.
+    // It must not start a separate team for equilibration.
+    preprocess_limited(csc, mode, ws, pool, pool.map_or(1, DagPool::num_threads))
+}
+
+fn preprocess_limited(
+    csc: &CscMatrix,
+    mode: ScalingMode,
+    ws: &mut Mc64Workspace,
+    pool: Option<&DagPool>,
+    thread_limit: usize,
 ) -> Result<MatchingResult, LuError> {
     if !csc.is_square() {
         return Err(LuError::DimensionMismatch(format!(
@@ -866,7 +924,16 @@ pub(crate) fn preprocess_matrix_with_workspace_and_pool(
     match mode {
         ScalingMode::None => Ok(MatchingResult::identity(n)),
         ScalingMode::Ruiz => {
-            let (row_scale, col_scale) = ruiz_equilibrate(csc);
+            let mut row_scale = vec![1.; n];
+            let mut col_scale = vec![1.; n];
+            ruiz_equilibrate_from_with_initial_norms(
+                csc,
+                &mut row_scale,
+                &mut col_scale,
+                None,
+                RuizOptions::default(),
+                thread_limit,
+            );
             let id: Vec<usize> = (0..n).collect();
             Ok(MatchingResult {
                 col_to_row: id.clone(),
@@ -886,138 +953,187 @@ pub(crate) fn preprocess_matrix_with_workspace_and_pool(
                 ws,
                 pool,
             )?;
-            ruiz_equilibrate_from(
+            ruiz_equilibrate_from_with_initial_norms(
                 csc,
                 &mut res.row_scale,
                 &mut res.col_scale,
+                None,
                 RuizOptions::default(),
+                thread_limit,
             );
             Ok(res)
         }
         ScalingMode::Auto => {
-            let (check, row_max, col_max) =
-                analyze_diagonal_strength_with_norms(csc, DEFAULT_DIAG_REL_TOL);
-            if check.already_well_scaled {
-                Ok(MatchingResult::identity(n))
-            } else if check.strong_zero_free_diagonal {
-                let mut row_scale = vec![1.0_f64; n];
-                let mut col_scale = vec![1.0_f64; n];
-                let max_iters = if check.norm_spread > 1e6 {
-                    10
+            let probe = diagonal_probe(csc, ws, thread_limit);
+            finish_auto(csc, ws, pool, thread_limit, probe)
+        }
+    }
+}
+
+// This part is independent of the structural matching and SCC search.
+// It never starts full MC64 or Ruiz sweeps, even on a failed certificate.
+pub(crate) enum DiagonalProbe {
+    Matched(MatchingResult),
+    Norms(DiagonalCheck, Vec<f64>, Vec<f64>),
+}
+
+pub(crate) fn diagonal_probe(
+    csc: &CscMatrix,
+    ws: &mut Mc64Workspace,
+    thread_limit: usize,
+) -> DiagonalProbe {
+    let n = csc.n_cols;
+    let (check, row_max, col_max) =
+        analyze_diagonal_strength_with_norms(csc, DEFAULT_DIAG_REL_TOL, thread_limit);
+    if n >= 8192
+        && (1..=n / 8).contains(&check.zero_diag_count)
+        && csc.nnz() <= n.saturating_mul(12)
+        && let Some(result) = super::mc64::match_near_diagonal(csc, &col_max, ws)
+    {
+        return DiagonalProbe::Matched(result);
+    }
+    if check.already_well_scaled {
+        return DiagonalProbe::Matched(MatchingResult::identity(n));
+    }
+    if !check.strong_zero_free_diagonal && check.zero_diag_count == 0 && check.norm_spread > 1e2 {
+        // Preserve the opportunity for congruence scaling on symmetric
+        // inputs. A one-sided row sweep can break D_r ~= D_c.
+        let paired = row_max
+            .iter()
+            .zip(&col_max)
+            .all(|(&x, &y)| (x - y).abs() <= 1e-8 * x.min(y));
+        if !paired && let Some(result) = equilibrated_diagonal(csc, &row_max) {
+            return DiagonalProbe::Matched(result);
+        }
+    }
+    DiagonalProbe::Norms(check, row_max, col_max)
+}
+
+pub(crate) fn finish_auto(
+    csc: &CscMatrix,
+    ws: &mut Mc64Workspace,
+    pool: Option<&DagPool>,
+    thread_limit: usize,
+    probe: DiagonalProbe,
+) -> Result<MatchingResult, LuError> {
+    let n = csc.n_cols;
+    let (check, row_max, col_max) = match probe {
+        DiagonalProbe::Matched(m) => return Ok(m),
+        DiagonalProbe::Norms(check, row_max, col_max) => (check, row_max, col_max),
+    };
+    if check.strong_zero_free_diagonal {
+        let mut row_scale = vec![1.0_f64; n];
+        let mut col_scale = vec![1.0_f64; n];
+        let max_iters = if check.norm_spread > 1e6 {
+            10
+        } else {
+            AUTO_RUIZ_MAX_ITERS
+        };
+        ruiz_equilibrate_from_with_initial_norms(
+            csc,
+            &mut row_scale,
+            &mut col_scale,
+            Some((row_max, col_max)),
+            RuizOptions {
+                max_iters,
+                tol: if check.norm_spread > 1e6 {
+                    1e-2
                 } else {
-                    AUTO_RUIZ_MAX_ITERS
-                };
-                ruiz_equilibrate_from_with_initial_norms(
-                    csc,
-                    &mut row_scale,
-                    &mut col_scale,
-                    Some((row_max, col_max)),
-                    RuizOptions {
-                        max_iters,
-                        tol: if check.norm_spread > 1e6 {
-                            1e-2
-                        } else {
-                            AUTO_RUIZ_TOL
-                        },
-                        ..RuizOptions::default()
-                    },
-                );
-                let id: Vec<usize> = (0..n).collect();
-                Ok(MatchingResult {
-                    col_to_row: id.clone(),
-                    row_to_col: id,
-                    structural_rank: n,
-                    row_scale,
-                    col_scale,
-                })
-            } else if check.zero_diag_count == 0 && check.norm_spread > 1e2 {
-                // Badly scaled zero-free-diagonal matrices (e.g. TCAD & circuit Jacobians like
-                // dc1, trans4, 2D_27628_bjtcai, 3D_28984_Tetra, 2D_54019_highK) often become
-                // strongly diagonally dominant after fast O(nnz) Ruiz equilibration, avoiding
-                // expensive MC64 while matrices with genuinely weak post-Ruiz diagonals
-                // (e.g. mosfet2, e40r0100) still route to full MC64.
-                let mut row_scale = vec![1.0_f64; n];
-                let mut col_scale = vec![1.0_f64; n];
-                let max_iters = 6;
-                ruiz_equilibrate_from_with_initial_norms(
-                    csc,
-                    &mut row_scale,
-                    &mut col_scale,
-                    Some((row_max, col_max)),
-                    RuizOptions {
-                        max_iters,
-                        tol: 1e-2,
-                        ..RuizOptions::default()
-                    },
-                );
-                let mut s_rmax = vec![0.0_f64; n];
-                let mut s_cmax = vec![0.0_f64; n];
-                let mut s_diag = vec![0.0_f64; n];
-                for j in 0..n {
-                    let cj = col_scale[j];
-                    let mut cmax = 0.0_f64;
-                    let mut d = 0.0_f64;
-                    for k in csc.col_ptr[j]..csc.col_ptr[j + 1] {
-                        let i = csc.row_idx[k];
-                        let a = scale_entry(row_scale[i], csc.values[k], cj).abs();
-                        cmax = fmax_fast(cmax, a);
-                        s_rmax[i] = fmax_fast(s_rmax[i], a);
-                        if i == j {
-                            d = a;
-                        }
-                    }
-                    s_cmax[j] = cmax;
-                    s_diag[j] = d;
+                    AUTO_RUIZ_TOL
+                },
+                ..RuizOptions::default()
+            },
+            thread_limit,
+        );
+        let id: Vec<usize> = (0..n).collect();
+        Ok(MatchingResult {
+            col_to_row: id.clone(),
+            row_to_col: id,
+            structural_rank: n,
+            row_scale,
+            col_scale,
+        })
+    } else if check.zero_diag_count == 0 && check.norm_spread > 1e2 {
+        // Badly scaled zero-free-diagonal matrices (e.g. TCAD & circuit Jacobians like
+        // dc1, trans4, 2D_27628_bjtcai, 3D_28984_Tetra, 2D_54019_highK) often become
+        // strongly diagonally dominant after fast O(nnz) Ruiz equilibration, avoiding
+        // expensive MC64 while matrices with genuinely weak post-Ruiz diagonals
+        // (e.g. mosfet2, e40r0100) still route to full MC64.
+        let mut row_scale = vec![1.0_f64; n];
+        let mut col_scale = vec![1.0_f64; n];
+        let max_iters = 6;
+        ruiz_equilibrate_from_with_initial_norms(
+            csc,
+            &mut row_scale,
+            &mut col_scale,
+            Some((row_max, col_max)),
+            RuizOptions {
+                max_iters,
+                tol: 1e-2,
+                ..RuizOptions::default()
+            },
+            thread_limit,
+        );
+        let mut s_rmax = vec![0.0_f64; n];
+        let mut s_cmax = vec![0.0_f64; n];
+        let mut s_diag = vec![0.0_f64; n];
+        for j in 0..n {
+            let cj = col_scale[j];
+            let mut cmax = 0.0_f64;
+            let mut d = 0.0_f64;
+            for k in csc.col_ptr[j]..csc.col_ptr[j + 1] {
+                let i = csc.row_idx[k];
+                let a = scale_entry(row_scale[i], csc.values[k], cj).abs();
+                cmax = fmax_fast(cmax, a);
+                s_rmax[i] = fmax_fast(s_rmax[i], a);
+                if i == j {
+                    d = a;
                 }
-                let mut min_dom = f64::INFINITY;
-                let mut strong_cnt = 0usize;
-                for j in 0..n {
-                    let denom = fmax_fast(s_rmax[j], s_cmax[j]);
-                    if s_diag[j] < f64::MIN_POSITIVE
-                        || !s_diag[j].is_finite()
-                        || denom <= 0.0
-                        || !denom.is_finite()
-                    {
-                        min_dom = 0.0;
-                        break;
-                    }
-                    let dom = s_diag[j] / denom;
-                    if dom < min_dom {
-                        min_dom = dom;
-                    }
-                    if dom >= DEFAULT_DIAG_REL_TOL {
-                        strong_cnt += 1;
-                    }
-                }
-                if min_dom.is_finite()
-                    && min_dom >= 1e-8
-                    && strong_cnt.saturating_mul(100) >= n.saturating_mul(85)
-                {
-                    let id: Vec<usize> = (0..n).collect();
-                    Ok(MatchingResult {
-                        col_to_row: id.clone(),
-                        row_to_col: id,
-                        structural_rank: n,
-                        row_scale,
-                        col_scale,
-                    })
-                } else {
-                    mc64_match_and_scale_with_workspace_and_pool(
-                        csc,
-                        Mc64Options::default(),
-                        ws,
-                        pool,
-                    )
-                }
-            } else {
-                mc64_match_and_scale_with_workspace_and_pool(
-                    csc,
-                    Mc64Options::default(),
-                    ws,
-                    pool,
-                )
+            }
+            s_cmax[j] = cmax;
+            s_diag[j] = d;
+        }
+        let mut min_dom = f64::INFINITY;
+        let mut strong_cnt = 0usize;
+        for j in 0..n {
+            let denom = fmax_fast(s_rmax[j], s_cmax[j]);
+            if s_diag[j] < f64::MIN_POSITIVE
+                || !s_diag[j].is_finite()
+                || denom <= 0.0
+                || !denom.is_finite()
+            {
+                min_dom = 0.0;
+                break;
+            }
+            let dom = s_diag[j] / denom;
+            if dom < min_dom {
+                min_dom = dom;
+            }
+            if dom >= DEFAULT_DIAG_REL_TOL {
+                strong_cnt += 1;
             }
         }
+        if min_dom.is_finite()
+            && min_dom >= 1e-8
+            && strong_cnt.saturating_mul(100) >= n.saturating_mul(85)
+        {
+            let id: Vec<usize> = (0..n).collect();
+            Ok(MatchingResult {
+                col_to_row: id.clone(),
+                row_to_col: id,
+                structural_rank: n,
+                row_scale,
+                col_scale,
+            })
+        } else if check.norm_spread > 1e18 {
+            // MC64 would immediately warm-start on this spread.
+            // Preserve its ordinary cold start on moderate systems.
+            super::mc64::match_after_ruiz(csc, ws, pool, &row_scale, &col_scale)
+        } else {
+            mc64_match_and_scale_with_workspace_and_pool(csc, Mc64Options::default(), ws, pool)
+        }
+    } else {
+        mc64_match_and_scale_with_workspace_and_pool(csc, Mc64Options::default(), ws, pool)
     }
 }
 
@@ -1042,6 +1158,53 @@ mod tests {
             }
         }
         (rmax, cmax)
+    }
+
+    #[test]
+    fn auto_keeps_congruence_scaling_when_an_unscaled_diagonal_is_weak() {
+        for edge in [1., 1. + 8. * f64::EPSILON] {
+            let a = CscMatrix {
+                n_rows: 2,
+                n_cols: 2,
+                col_ptr: vec![0, 2, 4],
+                row_idx: vec![0, 1, 0, 1],
+                values: vec![0.01, edge, 1., 1e4],
+            };
+            let pre = preprocess_matrix(&a, ScalingMode::Auto).unwrap();
+            assert!(
+                pre.row_scale
+                    .iter()
+                    .zip(&pre.col_scale)
+                    .all(|(&x, &y)| (x - y).abs() <= 1e-12 * x.min(y))
+            );
+            let scaled = apply_scaling(&a, &pre.row_scale, &pre.col_scale).unwrap();
+            assert!(has_strong_zero_free_diagonal(&scaled, DEFAULT_DIAG_REL_TOL));
+        }
+    }
+
+    #[test]
+    fn row_then_column_certificate_requires_every_scaled_diagonal() {
+        let mut a = CscMatrix {
+            n_rows: 3,
+            n_cols: 3,
+            col_ptr: vec![0, 2, 4, 6],
+            row_idx: vec![0, 1, 1, 2, 0, 2],
+            values: vec![1e-12, 1., 1e12, 0.5, 1e-10, 1.],
+        };
+        let (r, _) = row_col_max_norms(&a);
+        let matching = equilibrated_diagonal(&a, &r).unwrap();
+        let scaled = apply_scaling(&a, &matching.row_scale, &matching.col_scale).unwrap();
+        let (r, c) = row_col_max_norms(&scaled);
+        assert!(r.iter().chain(&c).all(|m| (m - 1.).abs() < 1e-14));
+        assert!(has_strong_zero_free_diagonal(&scaled, DEFAULT_DIAG_REL_TOL));
+        a.values[0] = 1e-25;
+        let (r, _) = row_col_max_norms(&a);
+        assert!(equilibrated_diagonal(&a, &r).is_none());
+        a.values[0] = 0.;
+        assert!(equilibrated_diagonal(&a, &r).is_none());
+        a.values[0] = 1e250;
+        let (r, _) = row_col_max_norms(&a);
+        assert!(equilibrated_diagonal(&a, &r).is_none());
     }
 
     #[test]
@@ -1171,8 +1334,8 @@ mod tests {
 
     #[test]
     fn ruiz_parallel_matches_serial_bit_identically() {
-        // Matrix with nnz >= PAR_NNZ_THRESHOLD (250k) to exercise the single-scope Barrier path.
-        let n = 10_000usize;
+        // Exercise the parallel path above its actual threshold.
+        let n = PAR_NNZ_THRESHOLD.div_ceil(26);
         let deg = 26usize;
         let nnz = n * deg;
         let mut col_ptr = Vec::with_capacity(n + 1);
@@ -1207,8 +1370,18 @@ mod tests {
             ..RuizOptions::default()
         };
 
-        // Run parallel (default threads) vs reference single-thread sweep.
-        let (dr_par, dc_par) = ruiz_equilibrate_with_options(&m, opts);
+        // Compare a two-worker call with a one-worker call and an
+        // independent serial sweep. The surrounding host may cap threads.
+        let run = |limit| {
+            let mut dr = vec![1.; n];
+            let mut dc = vec![1.; n];
+            ruiz_equilibrate_from_with_initial_norms(&m, &mut dr, &mut dc, None, opts, limit);
+            (dr, dc)
+        };
+        let (dr_par, dc_par) = run(2);
+        let (dr_one, dc_one) = run(1);
+        assert_eq!(dr_par, dr_one);
+        assert_eq!(dc_par, dc_one);
 
         let mut dr_ser = vec![1.0_f64; n];
         let mut dc_ser = vec![1.0_f64; n];

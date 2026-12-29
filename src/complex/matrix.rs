@@ -1,5 +1,5 @@
 use super::C64;
-use crate::{CscMatrix, LuError};
+use crate::LuError;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -59,15 +59,6 @@ impl ComplexCscMatrix {
             }
         }
         Ok(())
-    }
-    pub(crate) fn magnitudes(&self) -> CscMatrix {
-        CscMatrix {
-            n_rows: self.n_rows,
-            n_cols: self.n_cols,
-            col_ptr: self.col_ptr.clone(),
-            row_idx: self.row_idx.clone(),
-            values: self.values.iter().map(|z| z.norm()).collect(),
-        }
     }
     pub fn from_triplets(
         m: usize,

@@ -51,7 +51,7 @@ jobs:
           python -m venv venv
           .\venv\Scripts\python.exe -m pip install --upgrade pip
           .\venv\Scripts\python.exe -m pip install $wheel
-          .\venv\Scripts\python.exe $verify --expected-version 1.3.0 --repo-root $repo
+          .\venv\Scripts\python.exe $verify --expected-version 1.3.0-alpha.1 --repo-root $repo
           .\venv\Scripts\python.exe "$repo\examples\refactor.py"
           .\venv\Scripts\python.exe "$repo\examples\complex_refactor.py"
 
@@ -108,7 +108,7 @@ jobs:
           /opt/python/cp312-cp312/bin/python -m venv venv
           ./venv/bin/python -m pip install --upgrade pip
           ./venv/bin/python -m pip install "$WHEEL"
-          ./venv/bin/python "$VERIFY" --expected-version 1.3.0 --repo-root "$REPO"
+          ./venv/bin/python "$VERIFY" --expected-version 1.3.0-alpha.1 --repo-root "$REPO"
           ./venv/bin/python "$REPO/examples/refactor.py"
           ./venv/bin/python "$REPO/examples/complex_refactor.py"
 
@@ -166,7 +166,7 @@ jobs:
           /opt/python/cp312-cp312/bin/python -m venv venv
           ./venv/bin/python -m pip install --upgrade pip
           ./venv/bin/python -m pip install "$WHEEL"
-          ./venv/bin/python "$VERIFY" --expected-version 1.3.0 --expected-simd neon --repo-root "$REPO"
+          ./venv/bin/python "$VERIFY" --expected-version 1.3.0-alpha.1 --expected-simd neon --repo-root "$REPO"
           ./venv/bin/python "$REPO/examples/refactor.py"
           ./venv/bin/python "$REPO/examples/complex_refactor.py"
 
@@ -224,7 +224,7 @@ jobs:
           python -m venv venv
           ./venv/bin/python -m pip install --upgrade pip
           ./venv/bin/python -m pip install "$WHEEL"
-          ./venv/bin/python "$VERIFY" --expected-version 1.3.0 --expected-simd neon --repo-root "$REPO"
+          ./venv/bin/python "$VERIFY" --expected-version 1.3.0-alpha.1 --expected-simd neon --repo-root "$REPO"
           ./venv/bin/python "$REPO/examples/refactor.py"
           ./venv/bin/python "$REPO/examples/complex_refactor.py"
 

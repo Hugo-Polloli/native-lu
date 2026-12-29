@@ -5,7 +5,10 @@
 pub mod amd_aat;
 pub mod btf;
 pub mod colamd;
+pub(crate) mod equations;
+mod grid;
 pub mod nd_aat;
+mod prefix;
 
 use crate::matrix::CscMatrix;
 use crate::types::OrderingStrategy;
@@ -52,6 +55,29 @@ pub fn compute_ordering_with_matching(
     strategy: OrderingStrategy,
     num_threads: usize,
 ) -> OrderingResult {
+    compute_ordering_for_analysis(
+        csc,
+        row_to_col,
+        strategy,
+        num_threads,
+        None,
+        None,
+        &mut None,
+    )
+}
+
+/// Preserve an exact fill probe if it supplied the selected permutation.
+/// Callers may finish the symbolic analysis directly from the same graph.
+pub(crate) fn compute_ordering_for_analysis(
+    csc: &CscMatrix,
+    row_to_col: Option<&[usize]>,
+    strategy: OrderingStrategy,
+    num_threads: usize,
+    equation_groups: Option<&[usize]>,
+    pool: Option<&crate::parallel::DagPool>,
+    envelope: &mut Option<crate::symbolic::SymbolicEnvelope>,
+) -> OrderingResult {
+    *envelope = None;
     let n = csc.n_cols;
     if n == 0 {
         return OrderingResult {
@@ -99,12 +125,28 @@ pub fn compute_ordering_with_matching(
         };
     }
 
+    if matches!(
+        strategy,
+        OrderingStrategy::Auto | OrderingStrategy::NestedDissection
+    ) && row_to_col.is_none_or(|m| m.iter().enumerate().all(|(i, &r)| i == r))
+        && let Some(perm_c) = grid::dissection(csc)
+    {
+        return OrderingResult {
+            inv_perm_c: invert_and_validate_perm(n, &perm_c),
+            perm_c,
+            strategy_used: OrderingStrategy::NestedDissection,
+        };
+    }
+
     let (perm_c, strategy_used) = match strategy {
         OrderingStrategy::Natural => ((0..n).collect(), OrderingStrategy::Natural),
         OrderingStrategy::Colamd => (colamd::compute_colamd_csc(csc), OrderingStrategy::Colamd),
         OrderingStrategy::AmdAat => {
             let (sym_ptr, sym_row, _) = build_sym_pattern_fast(csc, row_to_col);
-            (run_amd_compressed(n, &sym_ptr, &sym_row), OrderingStrategy::AmdAat)
+            (
+                run_amd_compressed(n, &sym_ptr, &sym_row),
+                OrderingStrategy::AmdAat,
+            )
         }
         OrderingStrategy::NestedDissection => {
             let (sym_ptr, sym_row, _) = build_sym_pattern_fast(csc, row_to_col);
@@ -114,8 +156,21 @@ pub fn compute_ordering_with_matching(
             )
         }
         OrderingStrategy::Auto => {
-            let (sym_ptr, sym_row, off_diag_a) = build_sym_pattern_fast(csc, row_to_col);
-            let nnz_sym = sym_row.len();
+            // These bounds select the mesh branch below even including
+            // the diagonal, and rule out the high-degree prefix. Its ND
+            // and elimination-tree builders ignore self edges. Exact
+            // twins can compare the original closed columns directly.
+            let borrow = pool.is_some()
+                && equation_groups.is_none()
+                && n >= 8000
+                && (9.0..=129.).contains(&(csc.nnz() as f64 / n as f64))
+                && csc.col_ptr.windows(2).all(|p| p[1] - p[0] <= n / 8);
+            let pattern = symmetric_pattern(csc, row_to_col, borrow);
+            let (sym_ptr, sym_row, off_diag_a, diag) = match &pattern {
+                SymmetricPattern::Open(cp, ri, off) => (cp, ri, *off, 0),
+                SymmetricPattern::Closed(a) => (&a.col_ptr, &a.row_idx, a.nnz() - n, 1),
+            };
+            let nnz_sym = sym_row.len() - diag * n;
             // Exact pattern symmetry of P_m A in O(1) from |A_off| and |A_off U A_off^T|:
             // every matched symmetric pair contributes 2 to off_diag_a and 2 to nnz_sym;
             // every unmatched asymmetric edge contributes 1 to off_diag_a and 2 to nnz_sym.
@@ -128,7 +183,7 @@ pub fn compute_ordering_with_matching(
             let avg_deg_sym = nnz_sym as f64 / n as f64;
             let mut max_deg_sym = 0usize;
             for j in 0..n {
-                let d = sym_ptr[j + 1] - sym_ptr[j];
+                let d = sym_ptr[j + 1] - sym_ptr[j] - diag;
                 if d > max_deg_sym {
                     max_deg_sym = d;
                 }
@@ -150,8 +205,38 @@ pub fn compute_ordering_with_matching(
                 Some(_) => pattern_sym < 0.15 && avg_deg_sym < 10.0 && n < 4_000,
             };
 
+            let prefix_choice =
+                if n >= 32_768 && max_deg_sym >= 128 && (2.5..8.).contains(&avg_deg_sym) {
+                    // In sparse circuits, a high-degree rail divides many small
+                    // components. A shorter prefix also works without a rail.
+                    let cap = if max_deg_sym >= n / 8 && max_deg_sym < n - n / 8 {
+                        10
+                    } else {
+                        6
+                    };
+                    Some((cap, OrderingStrategy::AmdAat))
+                } else if n >= 32_768 && max_deg_sym >= n / 8 && (8.0..=16.).contains(&avg_deg_sym)
+                {
+                    Some((8, OrderingStrategy::NestedDissection))
+                } else {
+                    None
+                };
+
             if use_colamd_direct {
                 (colamd::compute_colamd_csc(csc), OrderingStrategy::Colamd)
+            } else if let Some((limit, method)) = prefix_choice
+                && let Some((p, plan)) = prefix::try_order(
+                    sym_ptr,
+                    sym_row,
+                    limit,
+                    num_threads,
+                    method,
+                    pattern_sym,
+                    pool,
+                )
+            {
+                *envelope = Some(plan);
+                (p, method)
             } else if (n >= 8_000
                 && (8.0..=128.0).contains(&avg_deg_sym)
                 && !(is_hub_irregular && avg_deg_sym <= 12.0))
@@ -162,12 +247,97 @@ pub fn compute_ordering_with_matching(
                 // parallel Multilevel Nested Dissection minimizes fill and maximizes top-level
                 // supernode parallelism. Regular low-degree stencils (e.g. 5-point/7-point
                 // tmt_unsym, chem_master1) have no identical twins and skip graph compression.
-                let perm = if max_deg_sym <= 8 {
-                    nd_aat::compute_nested_dissection_par(n, &sym_ptr, &sym_row, num_threads)
+                let equations =
+                    equation_groups.and_then(|labels| equations::graph(sym_ptr, sym_row, labels));
+                let exact = equations.is_none();
+                let graph = equations.or_else(|| {
+                    (max_deg_sym > 8)
+                        .then(|| {
+                            compress_graph_inner(
+                                n,
+                                sym_ptr,
+                                sym_row,
+                                COMPRESS_MIN_RATIO_ND,
+                                pool,
+                                diag != 0,
+                            )
+                        })
+                        .flatten()
+                });
+                if let Some(cg) = graph {
+                    // Probe AMD on a small low-degree quotient. A broad
+                    // separator can still make a 3D mesh expensive even
+                    // when the mean degree resembles a planar circuit.
+                    let amd = (cg.n_comp <= 24_000
+                        && 2 * cg.n_comp <= n
+                        && cg.row_idx.len() <= 7 * cg.n_comp)
+                        .then(|| amd_aat::compute_amd(cg.n_comp, &cg.col_ptr, &cg.row_idx))
+                        .filter(|p| {
+                            let cost = estimate_sym_cost(cg.n_comp, &cg.col_ptr, &cg.row_idx, p);
+                            cost.max_col.saturating_mul(cost.max_col)
+                                <= (if equation_groups.is_some() { 24 } else { 16 }) * cg.n_comp
+                        });
+                    let (order, method) = if let Some(p) = amd {
+                        (p, OrderingStrategy::AmdAat)
+                    } else {
+                        let p = nd_aat::weighted_nd(
+                            cg.n_comp,
+                            &cg.col_ptr,
+                            &cg.row_idx,
+                            &cg.vwgt,
+                            num_threads,
+                        );
+                        (p, OrderingStrategy::NestedDissection)
+                    };
+                    let perm = cg.expand_perm(&order);
+                    if pool.is_some() {
+                        // Equation groups need not be structural twins.
+                        *envelope = Some(if exact {
+                            crate::symbolic::SymbolicEnvelope::from_twins(
+                                &cg,
+                                &order,
+                                &perm,
+                                pattern_sym,
+                            )
+                        } else {
+                            crate::symbolic::SymbolicEnvelope::from_graph(
+                                sym_ptr,
+                                sym_row,
+                                &perm,
+                                pattern_sym,
+                            )
+                        });
+                    }
+                    (perm, method)
+                } else if n >= 32768
+                    && max_deg_sym >= 128
+                    && pattern_sym < 2. / 3.
+                    && (8.0..=24.).contains(&avg_deg_sym)
+                    && let Some((p, plan)) = prefix::try_order(
+                        sym_ptr,
+                        sym_row,
+                        32,
+                        num_threads,
+                        OrderingStrategy::NestedDissection,
+                        pattern_sym,
+                        pool,
+                    )
+                {
+                    *envelope = Some(plan);
+                    (p, OrderingStrategy::NestedDissection)
                 } else {
-                    run_nd_compressed(n, &sym_ptr, &sym_row, num_threads)
-                };
-                (perm, OrderingStrategy::NestedDissection)
+                    let perm =
+                        nd_aat::compute_nested_dissection_par(n, sym_ptr, sym_row, num_threads);
+                    if pool.is_some() {
+                        *envelope = Some(crate::symbolic::SymbolicEnvelope::from_graph(
+                            sym_ptr,
+                            sym_row,
+                            &perm,
+                            pattern_sym,
+                        ));
+                    }
+                    (perm, OrderingStrategy::NestedDissection)
+                }
             } else if n >= 8_000
                 && ((2.5..8.0).contains(&avg_deg_sym)
                     || (is_hub_irregular && (8.0..=12.0).contains(&avg_deg_sym)))
@@ -177,28 +347,43 @@ pub fn compute_ordering_with_matching(
                 // keep AMD whenever storage and work stay compact (`nnz_l <= 40 * n` and
                 // `work <= 5e10`), avoiding expensive ND on hub graphs while escalating to ND if
                 // fill or elimination work explodes.
-                let perm_amd = run_amd_compressed(n, &sym_ptr, &sym_row);
-                let cost_amd = estimate_sym_cost(n, &sym_ptr, &sym_row, &perm_amd);
+                let perm_amd = run_amd_compressed(n, sym_ptr, sym_row);
+                let amd = crate::symbolic::SymbolicEnvelope::from_graph(
+                    sym_ptr,
+                    sym_row,
+                    &perm_amd,
+                    pattern_sym,
+                );
+                let cost_amd = amd.cost();
                 if cost_amd.nnz_l <= 40 * n && cost_amd.work <= 50_000_000_000 {
+                    *envelope = Some(amd);
                     (perm_amd, OrderingStrategy::AmdAat)
                 } else {
-                    let perm_nd = run_nd_compressed(n, &sym_ptr, &sym_row, num_threads);
-                    let cost_nd = estimate_sym_cost(n, &sym_ptr, &sym_row, &perm_nd);
+                    let perm_nd = run_nd_compressed(n, sym_ptr, sym_row, num_threads);
+                    let nd = crate::symbolic::SymbolicEnvelope::from_graph(
+                        sym_ptr,
+                        sym_row,
+                        &perm_nd,
+                        pattern_sym,
+                    );
+                    let cost_nd = nd.cost();
                     if (cost_nd.nnz_l <= cost_amd.nnz_l && cost_nd.work <= cost_amd.work)
                         || cost_nd.work.saturating_mul(10) < cost_amd.work.saturating_mul(8)
                     {
+                        *envelope = Some(nd);
                         (perm_nd, OrderingStrategy::NestedDissection)
                     } else {
+                        *envelope = Some(amd);
                         (perm_amd, OrderingStrategy::AmdAat)
                     }
                 }
             } else if (256..4_000).contains(&n) && pattern_sym < 0.75 && avg_deg_sym < 16.0 {
                 // Medium sparse transition band: fast dual-probe comparing AMD-on-(A+A^T) vs
                 // COLAMD using exact O(nnz * alpha(n)) symbolic fill count.
-                let perm_amd = run_amd_compressed(n, &sym_ptr, &sym_row);
+                let perm_amd = run_amd_compressed(n, sym_ptr, sym_row);
                 let perm_col = colamd::compute_colamd_csc(csc);
-                let fill_amd = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_amd);
-                let fill_col = estimate_sym_fill_nnz(n, &sym_ptr, &sym_row, &perm_col);
+                let fill_amd = estimate_sym_fill_nnz(n, sym_ptr, sym_row, &perm_amd);
+                let fill_col = estimate_sym_fill_nnz(n, sym_ptr, sym_row, &perm_col);
                 if fill_col * 100 < fill_amd * 98 {
                     (perm_col, OrderingStrategy::Colamd)
                 } else {
@@ -207,7 +392,7 @@ pub fn compute_ordering_with_matching(
             } else {
                 // Small/medium symmetric-like, very sparse tree-like, or ultra-dense graphs.
                 (
-                    run_amd_compressed(n, &sym_ptr, &sym_row),
+                    run_amd_compressed(n, sym_ptr, sym_row),
                     OrderingStrategy::AmdAat,
                 )
             }
@@ -291,61 +476,52 @@ pub fn compute_ordering_sym(
     }
 }
 
-/// Cursor-sweep structural symmetry check. When `A` has a symmetric pattern, returns
-/// `(col_ptr, row_idx, off_diag_nnz)` of `A` with diagonal removed (already sorted/unique);
-/// otherwise `None` after an early exit on the first mismatch.
-fn try_symmetric_identity_pattern(csc: &CscMatrix) -> Option<(Vec<usize>, Vec<usize>, usize)> {
+enum SymmetricPattern<'a> {
+    /// A sorted, full closed neighborhood per column, including the diagonal.
+    Closed(&'a CscMatrix),
+    /// An off-diagonal symmetric pattern and the off-diagonal nnz of P_m A.
+    Open(Vec<usize>, Vec<usize>, usize),
+}
+
+// At step j, every preceding column has consumed its matching entries in
+// the upper half of column j. The next entry must be diagonal or below.
+// Only the lower half needs to advance the other columns' cursors.
+fn try_symmetric_identity_pattern(csc: &CscMatrix, borrow: bool) -> Option<SymmetricPattern<'_>> {
     let n = csc.n_cols;
-    let cp = &csc.col_ptr;
-    let ri = &csc.row_idx;
-    // `cursor[r]` = next unconsumed absolute position in column `r`.
-    let mut cursor: Vec<usize> = cp[..n].to_vec();
+    let (ptr, row) = (&csc.col_ptr, &csc.row_idx);
+    let mut next = ptr[..n].to_vec();
+    let mut diagonal = 0;
     for j in 0..n {
-        for &r in &ri[cp[j]..cp[j + 1]] {
-            if r == j {
-                continue;
-            }
-            let mut c = cursor[r];
-            let end = cp[r + 1];
-            if c < end && ri[c] == r {
-                c += 1;
-            }
-            if c >= end || ri[c] != j {
-                return None;
-            }
-            cursor[r] = c + 1;
-        }
-    }
-    // Every column must be fully consumed (excluding its diagonal entry).
-    let mut total_diag = 0usize;
-    for r in 0..n {
-        let end = cp[r + 1];
-        let mut c = cursor[r];
-        if c < end && ri[c] == r {
-            c += 1;
-        }
-        if c != end {
+        let p = next[j];
+        let end = ptr[j + 1];
+        if p < end && row[p] < j {
             return None;
         }
-        if csc.row_idx[cp[r]..end].binary_search(&r).is_ok() {
-            total_diag += 1;
-        }
-    }
-    let off_diag = ri.len() - total_diag;
-    let mut sym_ptr = vec![0usize; n + 1];
-    let mut sym_row = Vec::with_capacity(off_diag);
-    for j in 0..n {
-        let col = &ri[cp[j]..cp[j + 1]];
-        match col.binary_search(&j) {
-            Ok(p) => {
-                sym_row.extend_from_slice(&col[..p]);
-                sym_row.extend_from_slice(&col[p + 1..]);
+        let present = usize::from(p < end && row[p] == j);
+        diagonal += present;
+        for &i in &row[p + present..end] {
+            let at = next[i];
+            if at >= ptr[i + 1] || row[at] != j {
+                return None;
             }
-            Err(_) => sym_row.extend_from_slice(col),
+            next[i] = at + 1;
         }
-        sym_ptr[j + 1] = sym_row.len();
     }
-    Some((sym_ptr, sym_row, off_diag))
+    if borrow && diagonal == n {
+        return Some(SymmetricPattern::Closed(csc));
+    }
+    let off = row.len() - diagonal;
+    let mut cp = Vec::with_capacity(n + 1);
+    let mut ri = Vec::with_capacity(off);
+    cp.push(0);
+    for j in 0..n {
+        let p = next[j];
+        let start = p + usize::from(p < ptr[j + 1] && row[p] == j);
+        ri.extend_from_slice(&row[ptr[j]..p]);
+        ri.extend_from_slice(&row[start..ptr[j + 1]]);
+        cp.push(ri.len());
+    }
+    Some(SymmetricPattern::Open(cp, ri, off))
 }
 
 /// Strictly `O(n + nnz)` zero-sort builder for the sorted, deduplicated symmetric adjacency
@@ -358,9 +534,20 @@ pub(crate) fn build_sym_pattern_fast(
     csc: &CscMatrix,
     row_to_col: Option<&[usize]>,
 ) -> (Vec<usize>, Vec<usize>, usize) {
+    let SymmetricPattern::Open(cp, ri, off) = symmetric_pattern(csc, row_to_col, false) else {
+        unreachable!()
+    };
+    (cp, ri, off)
+}
+
+fn symmetric_pattern<'a>(
+    csc: &'a CscMatrix,
+    row_to_col: Option<&[usize]>,
+    borrow: bool,
+) -> SymmetricPattern<'a> {
     let n = csc.n_cols;
     if n == 0 {
-        return (vec![0], Vec::new(), 0);
+        return SymmetricPattern::Open(vec![0], Vec::new(), 0);
     }
 
     let is_identity = match row_to_col {
@@ -374,7 +561,7 @@ pub(crate) fn build_sym_pattern_fast(
     if is_identity {
         // Structurally symmetric fast path (CFD/TCAD/FEM): a single cursor-sweep verifies
         // `A == A^T` pattern without writing a transpose, then `G = A \ diag` is a plain copy.
-        if let Some(res) = try_symmetric_identity_pattern(csc) {
+        if let Some(res) = try_symmetric_identity_pattern(csc, borrow) {
             return res;
         }
 
@@ -446,7 +633,7 @@ pub(crate) fn build_sym_pattern_fast(
             }
             sym_ptr[j + 1] = sym_row.len();
         }
-        return (sym_ptr, sym_row, off_diag_a);
+        return SymmetricPattern::Open(sym_ptr, sym_row, off_diag_a);
     }
 
     // Non-identity `P_m`: two linear u32 bucket transposes produce both `B_T` and `B`
@@ -537,7 +724,7 @@ pub(crate) fn build_sym_pattern_fast(
         sym_ptr[j + 1] = sym_row.len();
     }
 
-    (sym_ptr, sym_row, off_diag_a)
+    SymmetricPattern::Open(sym_ptr, sym_row, off_diag_a)
 }
 
 fn run_amd_compressed(n: usize, sym_ptr: &[usize], sym_row: &[usize]) -> Vec<usize> {
@@ -556,12 +743,8 @@ fn run_nd_compressed(
     num_threads: usize,
 ) -> Vec<usize> {
     if let Some(cg) = try_compress_graph(n, sym_ptr, sym_row, COMPRESS_MIN_RATIO_ND) {
-        let c_perm = nd_aat::compute_nested_dissection_par(
-            cg.n_comp,
-            &cg.col_ptr,
-            &cg.row_idx,
-            num_threads,
-        );
+        let c_perm =
+            nd_aat::weighted_nd(cg.n_comp, &cg.col_ptr, &cg.row_idx, &cg.vwgt, num_threads);
         cg.expand_perm(&c_perm)
     } else {
         nd_aat::compute_nested_dissection_par(n, sym_ptr, sym_row, num_threads)
@@ -600,20 +783,6 @@ pub fn invert_and_validate_perm(n: usize, perm: &[usize]) -> Vec<usize> {
 // Fast Exact O(nnz * alpha(n)) Symbolic Fill Estimator (Gilbert-Ng-Peyton 1994)
 // =============================================================================
 
-#[inline(always)]
-fn uf_find(ancestor: &mut [usize], mut x: usize) -> usize {
-    let mut root = x;
-    while ancestor[root] != root {
-        root = ancestor[root];
-    }
-    while ancestor[x] != root {
-        let nxt = ancestor[x];
-        ancestor[x] = root;
-        x = nxt;
-    }
-    root
-}
-
 /// Internal symmetric Cholesky cost summary returned by [`estimate_sym_cost`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SymCost {
@@ -644,211 +813,131 @@ pub(crate) fn estimate_sym_cost(
     sym_row_idx: &[usize],
     perm: &[usize],
 ) -> SymCost {
-    if n == 0 {
-        return SymCost {
-            nnz_l: 0,
-            work: 0,
-            max_col: 0,
-        };
-    }
-    if n == 1 {
-        return SymCost {
-            nnz_l: 1,
-            work: 1,
-            max_col: 1,
-        };
-    }
-    let mut inv = vec![0usize; n];
-    for (new_i, &old_i) in perm.iter().enumerate() {
-        inv[old_i] = new_i;
-    }
-
-    // Build permuted lower-triangle adjacency (column u stores rows v > u) in O(nnz).
-    let mut col_cnt = vec![0usize; n];
-    for old_u in 0..n {
-        let u = inv[old_u];
-        for &old_v in &sym_row_idx[sym_col_ptr[old_u]..sym_col_ptr[old_u + 1]] {
-            let v = inv[old_v];
-            if v > u {
-                col_cnt[u] += 1;
-            }
-        }
-    }
-    let mut lo_ptr = vec![0usize; n + 1];
-    for u in 0..n {
-        lo_ptr[u + 1] = lo_ptr[u] + col_cnt[u];
-    }
-    let mut lo_row = vec![0usize; lo_ptr[n]];
-    let mut cursor = lo_ptr[..n].to_vec();
-    for old_u in 0..n {
-        let u = inv[old_u];
-        for &old_v in &sym_row_idx[sym_col_ptr[old_u]..sym_col_ptr[old_u + 1]] {
-            let v = inv[old_v];
-            if v > u {
-                let p = cursor[u];
-                lo_row[p] = v;
-                cursor[u] = p + 1;
-            }
-        }
-    }
-
-    // Build upper-triangle CSC (column k stores rows i < k) to compute etree in O(nnz * alpha(n)).
-    let mut up_cnt = vec![0usize; n];
-    for u in 0..n {
-        for &v in &lo_row[lo_ptr[u]..lo_ptr[u + 1]] {
-            up_cnt[v] += 1;
-        }
-    }
-    let mut up_ptr = vec![0usize; n + 1];
-    for v in 0..n {
-        up_ptr[v + 1] = up_ptr[v] + up_cnt[v];
-    }
-    let mut up_row = vec![0usize; up_ptr[n]];
-    cursor.copy_from_slice(&up_ptr[..n]);
-    for u in 0..n {
-        for &v in &lo_row[lo_ptr[u]..lo_ptr[u + 1]] {
-            let p = cursor[v];
-            up_row[p] = u;
-            cursor[v] = p + 1;
-        }
-    }
-
-    // Step 1: Elimination tree with path compression.
-    let mut parent = vec![usize::MAX; n];
-    let mut ancestor = vec![usize::MAX; n];
-    for k in 0..n {
-        for &i in &up_row[up_ptr[k]..up_ptr[k + 1]] {
-            let mut r = i;
-            while r != usize::MAX && r != k {
-                let nxt = ancestor[r];
-                ancestor[r] = k;
-                if nxt == usize::MAX {
-                    parent[r] = k;
-                    break;
-                }
-                r = nxt;
-            }
-        }
-    }
-
-    // Step 2: Iterative DFS postordering of the elimination tree.
-    let mut child_head = vec![usize::MAX; n];
-    let mut child_next = vec![usize::MAX; n];
-    let mut roots = Vec::new();
-    for u in (0..n).rev() {
-        let p = parent[u];
-        if p == usize::MAX {
-            roots.push(u);
-        } else {
-            child_next[u] = child_head[p];
-            child_head[p] = u;
-        }
-    }
-
-    let mut post = Vec::with_capacity(n);
-    let mut stack = Vec::with_capacity(64);
-    for root in roots {
-        stack.push(root);
-        while let Some(&u) = stack.last() {
-            let c = child_head[u];
-            if c != usize::MAX {
-                child_head[u] = child_next[c];
-                stack.push(c);
-            } else {
-                stack.pop();
-                post.push(u);
-            }
-        }
-    }
-    debug_assert_eq!(post.len(), n);
-
-    // Step 3: Compute `first[u]` (smallest postorder index in subtree(u)).
-    let mut first = vec![usize::MAX; n];
-    for (k, &u) in post.iter().enumerate() {
-        let mut r = u;
-        while r != usize::MAX && first[r] == usize::MAX {
-            first[r] = k;
-            r = parent[r];
-        }
-    }
-
-    // Step 4: Gilbert-Ng-Peyton skeleton graph & disjoint-set LCA column counts.
-    // `delta[x]` accumulates the strict lower-triangle column-count difference:
-    // for each row `i` and each skeleton leaf `u` of row subtree `T_r(i)` (`u < i`):
-    //   - first leaf of row `i`: `delta[u] += 1; delta[i] -= 1;`
-    //   - subsequent leaf of row `i`: `delta[u] += 1; delta[LCA(prev, u)] -= 1;`
-    // Propagating `delta` bottom-up gives exact strict lower-triangle column counts.
-    let mut delta = vec![0isize; n];
-    let mut uf_anc: Vec<usize> = (0..n).collect();
-    let mut prev_leaf = vec![usize::MAX; n];
-    let mut last_k = vec![usize::MAX; n];
-
-    for (k, &u) in post.iter().enumerate() {
-        // Iterate over lower-triangle row neighbors `i > u` of column `u`.
-        for &i in &lo_row[lo_ptr[u]..lo_ptr[u + 1]] {
-            // `u` is a leaf of row subtree `T_r(i)` iff no previously seen leaf of `i`
-            // lies inside `subtree(u)` (whose postorder interval is `[first[u]..=k]`).
-            let lk = last_k[i];
-            if lk == usize::MAX || first[u] > lk {
-                last_k[i] = k;
-                let prev = prev_leaf[i];
-                prev_leaf[i] = u;
-                if prev == usize::MAX {
-                    delta[u] += 1;
-                    delta[i] -= 1;
-                } else {
-                    let q = uf_find(&mut uf_anc, prev);
-                    delta[u] += 1;
-                    delta[q] -= 1;
-                }
-            }
-        }
-        let p = parent[u];
-        if p != usize::MAX {
-            uf_anc[u] = p;
-        }
-    }
-
-    // Propagate strict lower-triangle column counts up the elimination tree in postorder.
-    let mut colcount = delta;
-    for &u in &post {
-        let p = parent[u];
-        if p != usize::MAX {
-            colcount[p] += colcount[u];
-        }
-    }
-
-    let mut nnz_l = n; // include diagonal
-    let mut work = 0u128;
-    let mut max_col = 0usize;
-    for &cc in &colcount {
-        debug_assert!(cc >= 0, "invalid strict lower column count {cc}");
-        let c = cc as usize;
-        nnz_l += c;
-        let col_tot = c + 1;
-        work += (col_tot as u128) * (col_tot as u128);
-        if col_tot > max_col {
-            max_col = col_tot;
-        }
-    }
-    SymCost {
-        nnz_l,
-        work,
-        max_col,
-    }
+    assert_eq!(perm.len(), n);
+    crate::symbolic::SymbolicEnvelope::from_graph(sym_col_ptr, sym_row_idx, perm, 1.).cost()
 }
 
 // =============================================================================
 // Exact Closed-Neighborhood Graph Compression (O(n + nnz))
 // =============================================================================
 
-/// Fast bijective 64-bit integer mixer (SplitMix64 finalizer).
-#[inline(always)]
-fn mix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+// A commutative fingerprint of a closed neighborhood. Squaring spreads
+// consecutive vertex IDs without making equality depend on adjacency order.
+#[inline]
+fn twin_key(u: usize) -> u64 {
+    let v = u as u64;
+    v.wrapping_mul(v.wrapping_add(1))
+}
+
+// The graph built from a matched CSC is simple, loop-free, and sorted.
+// Preserve the public helper's arbitrary-order input by normalizing only
+// when needed. A loop represents the vertex already included in N[u].
+fn canonical_twin_pattern(
+    n: usize,
+    ptr: &[usize],
+    idx: &[usize],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    if (0..n).all(|u| {
+        let ns = &idx[ptr[u]..ptr[u + 1]];
+        ns.windows(2).all(|w| w[0] < w[1]) && !ns.contains(&u)
+    }) {
+        return None;
+    }
+    let mut cp = Vec::with_capacity(n + 1);
+    let mut row = Vec::with_capacity(idx.len());
+    cp.push(0);
+    for u in 0..n {
+        let start = row.len();
+        row.extend(idx[ptr[u]..ptr[u + 1]].iter().copied().filter(|&v| v != u));
+        row[start..].sort_unstable();
+        let mut end = start;
+        for i in start..row.len() {
+            if end == start || row[end - 1] != row[i] {
+                row[end] = row[i];
+                end += 1;
+            }
+        }
+        row.truncate(end);
+        cp.push(end);
+    }
+    Some((cp, row))
+}
+
+fn fill_chunks<T: Send>(
+    pool: Option<&crate::parallel::DagPool>,
+    dst: &mut [T],
+    chunk: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if let Some(p) = pool.filter(|p| p.num_threads() > 1 && dst.len() > chunk) {
+        crate::parallel::for_chunks_mut(p, dst, chunk, f);
+    } else {
+        f(0, dst);
+    }
+}
+
+// Equal closed neighborhoods imply adjacency. All members see the
+// smallest representative, so each choice is independent of every other
+// one. The fingerprint is only a filter. In the sorted columns, skipping
+// each other's ID leaves three spans that must be identical.
+fn twin_representatives<const CLOSED: bool>(
+    n: usize,
+    ptr: &[usize],
+    row: &[usize],
+    pool: Option<&crate::parallel::DagPool>,
+) -> Vec<usize> {
+    let neighbors = |u: usize| &row[ptr[u]..ptr[u + 1]];
+    let mut hash = vec![0u64; n];
+    fill_chunks(pool, &mut hash, 8192, |off, chunk| {
+        for (i, key) in chunk.iter_mut().enumerate() {
+            let u = off + i;
+            *key = neighbors(u)
+                .iter()
+                .fold(if CLOSED { 0 } else { twin_key(u) }, |h, &v| {
+                    h.wrapping_add(twin_key(v))
+                });
+        }
+    });
+    let mut rep = vec![0usize; n];
+    fill_chunks(pool, &mut rep, 4096, |off, chunk| {
+        for (i, r) in chunk.iter_mut().enumerate() {
+            let u = off + i;
+            let ns = neighbors(u);
+            *r = u;
+            for (p, &v) in ns.iter().enumerate() {
+                if v >= u {
+                    break;
+                }
+                if hash[v] != hash[u] {
+                    continue;
+                }
+                let other = neighbors(v);
+                if CLOSED {
+                    if ns == other {
+                        *r = v;
+                        break;
+                    }
+                    continue;
+                }
+                if ns.len() != other.len() || ns[..p] != other[..p] {
+                    continue;
+                }
+                let q = if other[p] == u {
+                    p
+                } else {
+                    p + other[p..].partition_point(|&w| w < u)
+                };
+                if other.get(q) == Some(&u)
+                    && ns[p + 1..q + 1] == other[p..q]
+                    && ns[q + 1..] == other[q + 1..]
+                {
+                    *r = v;
+                    break;
+                }
+            }
+        }
+    });
+    rep
 }
 
 /// Lossless vertex-weighted compressed graph and expansion map.
@@ -919,7 +1008,8 @@ impl CompressedGraph {
 /// Compresses a symmetric graph given as full symmetric adjacency CSC `(col_ptr, row_idx)`
 /// by merging all vertices with identical closed neighborhoods `N[u] = N[v]`.
 pub fn compress_graph(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> CompressedGraph {
-    compress_graph_inner(n, col_ptr, row_idx, 0.0).expect("min_ratio=0.0 always returns Some")
+    compress_graph_inner(n, col_ptr, row_idx, 0.0, None, false)
+        .expect("min_ratio=0.0 always returns Some")
 }
 
 /// Attempts exact identical-adjacency compression on full symmetric CSC `(col_ptr, row_idx)`,
@@ -931,7 +1021,7 @@ pub fn try_compress_graph(
     row_idx: &[usize],
     min_ratio: f64,
 ) -> Option<CompressedGraph> {
-    compress_graph_inner(n, col_ptr, row_idx, min_ratio)
+    compress_graph_inner(n, col_ptr, row_idx, min_ratio, None, false)
 }
 
 fn compress_graph_inner(
@@ -939,6 +1029,8 @@ fn compress_graph_inner(
     col_ptr: &[usize],
     row_idx: &[usize],
     min_ratio: f64,
+    pool: Option<&crate::parallel::DagPool>,
+    closed: bool,
 ) -> Option<CompressedGraph> {
     assert!(
         col_ptr.len() >= n + 1,
@@ -948,6 +1040,9 @@ fn compress_graph_inner(
     );
 
     if n == 0 {
+        if min_ratio > 1.0 {
+            return None;
+        }
         return Some(CompressedGraph {
             n_orig: 0,
             n_comp: 0,
@@ -976,136 +1071,39 @@ fn compress_graph_inner(
         });
     }
 
-    // Pass 1: Order-independent closed-neighborhood hash and degree.
-    let mut hashes = vec![0u64; n];
-    let mut deg = vec![0u32; n];
-
-    for u in 0..n {
-        let mut h = mix64(u as u64);
-        let mut d = 0u32;
-        for &v in &row_idx[col_ptr[u]..col_ptr[u + 1]] {
-            if v != u {
-                h = h.wrapping_add(mix64(v as u64));
-                d += 1;
-            }
-        }
-        hashes[u] = h;
-        deg[u] = d;
-    }
-
-    // Pass 2: Power-of-two hash table (load factor <= 0.5), tracking multi-occupant buckets.
-    let table_size = (n.saturating_mul(2)).next_power_of_two().max(4);
-    let mask = table_size - 1;
-    let mut head = vec![EMPTY_U32; table_size];
-    let mut next = vec![EMPTY_U32; n];
-    let mut multi_buckets: Vec<u32> = Vec::with_capacity(n / 4);
-
-    for u in (0..n).rev() {
-        let b = (hashes[u] as usize) & mask;
-        let prev_head = head[b];
-        if prev_head != EMPTY_U32 && next[prev_head as usize] == EMPTY_U32 {
-            multi_buckets.push(b as u32);
-        }
-        next[u] = prev_head;
-        head[b] = u as u32;
-    }
-
-    // Pass 3: Exact adjacency verification inside each multi-occupant bucket.
-    let mut parent_rep: Vec<u32> = (0..n as u32).collect();
-    let mut marker = vec![0u32; n];
-    let mut stamp = 0u32;
-    let mut num_merged = 0usize;
-
-    for &b_u32 in &multi_buckets {
-        let mut cur = head[b_u32 as usize];
-        while cur != EMPTY_U32 {
-            let rep = cur as usize;
-            let nxt = next[rep];
-            if nxt == EMPTY_U32 {
-                break;
-            }
-
-            let h_rep = hashes[rep];
-            let d_rep = deg[rep];
-
-            let mut has_candidate = false;
-            let mut probe = nxt;
-            while probe != EMPTY_U32 {
-                let v = probe as usize;
-                if hashes[v] == h_rep && deg[v] == d_rep {
-                    has_candidate = true;
-                    break;
-                }
-                probe = next[v];
-            }
-
-            if !has_candidate {
-                cur = nxt;
-                continue;
-            }
-
-            stamp = stamp.wrapping_add(1);
-            if stamp == 0 {
-                marker.fill(0);
-                stamp = 1;
-            }
-            marker[rep] = stamp;
-            let mut distinct_rep = 1u32;
-            for &w in &row_idx[col_ptr[rep]..col_ptr[rep + 1]] {
-                if marker[w] != stamp {
-                    marker[w] = stamp;
-                    distinct_rep += 1;
-                }
-            }
-            let rep_has_dups = distinct_rep != d_rep + 1;
-
-            let mut prev = rep;
-            let mut v_cur = nxt;
-            while v_cur != EMPTY_U32 {
-                let v = v_cur as usize;
-                let v_next = next[v];
-
-                let mut matched = false;
-                if hashes[v] == h_rep && deg[v] == d_rep && marker[v] == stamp && !rep_has_dups {
-                    let mut all_in = true;
-                    for &w in &row_idx[col_ptr[v]..col_ptr[v + 1]] {
-                        if marker[w] != stamp {
-                            all_in = false;
-                            break;
-                        }
-                    }
-                    matched = all_in;
-                }
-
-                if matched {
-                    parent_rep[v] = rep as u32;
-                    num_merged += 1;
-                    next[prev] = v_next;
-                } else {
-                    prev = v;
-                }
-                v_cur = v_next;
-            }
-
-            cur = next[rep];
-        }
-    }
-
+    let normalized = if !closed && pool.is_none() {
+        canonical_twin_pattern(n, col_ptr, row_idx)
+    } else {
+        None
+    };
+    let (col_ptr, row_idx) = normalized.as_ref().map_or((col_ptr, row_idx), |(cp, ri)| {
+        (cp.as_slice(), ri.as_slice())
+    });
+    let parent_rep = if closed {
+        twin_representatives::<true>(n, col_ptr, row_idx, pool)
+    } else {
+        twin_representatives::<false>(n, col_ptr, row_idx, pool)
+    };
+    let num_merged = parent_rep
+        .iter()
+        .enumerate()
+        .filter(|&(u, &r)| u != r)
+        .count();
     let n_comp = n - num_merged;
 
     if min_ratio > 0.0 && (n as f64) < (n_comp as f64) * min_ratio {
         return None;
     }
 
-    // Pass 4: Assign compressed IDs `0..n_comp`, weights `vwgt`, and expansion CSR.
+    // Assign compressed IDs `0..n_comp`, weights `vwgt`, and expansion CSR.
     let mut orig_to_comp = vec![0usize; n];
-    let mut orig_to_comp_u32 = vec![0u32; n];
+    let mut orig_to_comp_u32 = vec![EMPTY_U32; n];
     let mut rep_of_comp = Vec::with_capacity(n_comp);
     let mut vwgt = vec![0u32; n_comp];
 
     let mut next_cid = 0usize;
     for u in 0..n {
-        let r = parent_rep[u] as usize;
+        let r = parent_rep[u];
         if r == u {
             orig_to_comp[u] = next_cid;
             orig_to_comp_u32[u] = next_cid as u32;
@@ -1115,7 +1113,6 @@ fn compress_graph_inner(
         } else {
             let cid = orig_to_comp[r];
             orig_to_comp[u] = cid;
-            orig_to_comp_u32[u] = cid as u32;
             vwgt[cid] += 1;
         }
     }
@@ -1133,56 +1130,52 @@ fn compress_graph_inner(
         comp_cursor[c] = pos + 1;
     }
 
-    // Pass 5: Build compressed adjacency CSC scanning ONLY each supervertex's representative.
-    if num_merged == 0 {
-        let mut c_col_ptr = Vec::with_capacity(n + 1);
-        c_col_ptr.push(0);
-        let mut c_row_idx = Vec::with_capacity(row_idx.len());
-        for u in 0..n {
-            for &v in &row_idx[col_ptr[u]..col_ptr[u + 1]] {
-                if v != u {
-                    c_row_idx.push(v);
+    // Each edge of a full symmetric graph between two twin classes is
+    // complete bipartite. Keep the two smallest representatives. Their
+    // original order agrees with class order, so no sort or deduplication
+    // pass is needed. Only representatives have a valid compressed ID.
+    let mut c_col_ptr = vec![0usize; n_comp + 1];
+    let candidates = |c: usize| {
+        let u = rep_of_comp[c];
+        let ids = &orig_to_comp_u32;
+        row_idx[col_ptr[u]..col_ptr[u + 1]]
+            .iter()
+            .filter_map(move |&v| {
+                let id = ids[v];
+                (id != EMPTY_U32 && id as usize != c).then_some(id as usize)
+            })
+    };
+    fill_chunks(pool, &mut c_col_ptr[1..], 4096, |off, counts| {
+        for (i, count) in counts.iter_mut().enumerate() {
+            *count = candidates(off + i).count();
+        }
+    });
+    for c in 0..n_comp {
+        c_col_ptr[c + 1] += c_col_ptr[c];
+    }
+    let mut c_row_idx = vec![0usize; c_col_ptr[n_comp]];
+    let mut rest = c_row_idx.as_mut_slice();
+    let mut pieces = Vec::new();
+    const CHUNK: usize = 4096;
+    for start in (0..n_comp).step_by(CHUNK) {
+        let end = (start + CHUNK).min(n_comp);
+        let len = c_col_ptr[end] - c_col_ptr[start];
+        let (part, tail) = rest.split_at_mut(len);
+        pieces.push((start, end, part));
+        rest = tail;
+    }
+    fill_chunks(pool, &mut pieces, 1, |_, pieces| {
+        for (first, end, dst) in pieces {
+            let mut k = 0;
+            for c in *first..*end {
+                for v in candidates(c) {
+                    dst[k] = v;
+                    k += 1;
                 }
             }
-            c_col_ptr.push(c_row_idx.len());
+            assert_eq!(k, dst.len());
         }
-        return Some(CompressedGraph {
-            n_orig: n,
-            n_comp,
-            col_ptr: c_col_ptr,
-            row_idx: c_row_idx,
-            vwgt,
-            orig_to_comp,
-            comp_ptr,
-            comp_members,
-        });
-    }
-
-    let mut c_col_ptr = vec![0usize; n_comp + 1];
-    let ratio = (n as f64) / (n_comp as f64);
-    let est_c_nnz = ((row_idx.len() as f64) / (ratio * ratio) * 1.25) as usize + n_comp;
-    let mut c_row_idx = Vec::with_capacity(est_c_nnz.min(row_idx.len()));
-
-    for c in 0..n_comp {
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            marker[..n_comp].fill(0);
-            stamp = 1;
-        }
-        marker[c] = stamp;
-
-        let col_start = c_row_idx.len();
-        let rep = rep_of_comp[c];
-        for &v in &row_idx[col_ptr[rep]..col_ptr[rep + 1]] {
-            let cv = orig_to_comp_u32[v] as usize;
-            if marker[cv] != stamp {
-                marker[cv] = stamp;
-                c_row_idx.push(cv);
-            }
-        }
-        c_row_idx[col_start..].sort_unstable();
-        c_col_ptr[c + 1] = c_row_idx.len();
-    }
+    });
 
     Some(CompressedGraph {
         n_orig: n,
@@ -1200,6 +1193,114 @@ fn compress_graph_inner(
 mod tests {
     use super::*;
     use crate::matrix::TripletMatrix;
+
+    #[test]
+    fn cursor_sweep_checks_both_orientations_and_every_diagonal() {
+        // Every possible three-column pattern, including empty rows,
+        // missing diagonals and unmatched entries on either side.
+        for mask in 0..512 {
+            let present = |i: usize, j: usize| mask & (1 << (3 * i + j)) != 0;
+            let mut t = TripletMatrix::new(3, 3);
+            let mut symmetric = true;
+            for j in 0..3 {
+                for i in 0..3 {
+                    if present(i, j) {
+                        t.push(i, j, 1.);
+                    }
+                    symmetric &= present(i, j) == present(j, i);
+                }
+            }
+            let a = t.to_csc().unwrap();
+            let borrowed = try_symmetric_identity_pattern(&a, true);
+            assert_eq!(borrowed.is_some(), symmetric, "mask={mask}");
+            assert_eq!(
+                matches!(borrowed, Some(SymmetricPattern::Closed(_))),
+                symmetric && (0..3).all(|j| present(j, j))
+            );
+            let (ptr, row, off) = build_sym_pattern_fast(&a, None);
+            assert_eq!(off, a.nnz() - (0..3).filter(|&j| present(j, j)).count());
+            for j in 0..3 {
+                let expected: Vec<_> = (0..3)
+                    .filter(|&i| i != j && (present(i, j) || present(j, i)))
+                    .collect();
+                assert_eq!(&row[ptr[j]..ptr[j + 1]], &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_twins_and_their_quotient_are_exact_on_interleaved_classes() {
+        // Three copies of a cycle in interleaved-ID classes. Every
+        // adjacent pair of classes induces a complete bipartite graph.
+        let groups = 8193;
+        let n = groups * 3;
+        let mut ptr = vec![0];
+        let mut row = Vec::new();
+        for u in 0..n {
+            let c = u % groups;
+            let start = row.len();
+            for offset in [groups - 1, 0, 1] {
+                for lane in 0..3 {
+                    let v = (c + offset) % groups + lane * groups;
+                    if v != u {
+                        row.push(v);
+                    }
+                }
+            }
+            row[start..].sort_unstable();
+            ptr.push(row.len());
+        }
+        let pool = crate::parallel::DagPool::new(2);
+        let x = compress_graph_inner(n, &ptr, &row, 1.05, Some(&pool), false).unwrap();
+        let serial = compress_graph(n, &ptr, &row);
+        let mut closed = Vec::new();
+        let mut cp = vec![0];
+        for u in 0..n {
+            let first = closed.len();
+            closed.extend_from_slice(&row[ptr[u]..ptr[u + 1]]);
+            closed.push(u);
+            closed[first..].sort_unstable();
+            cp.push(closed.len());
+        }
+        let direct = compress_graph_inner(n, &cp, &closed, 1.05, Some(&pool), true).unwrap();
+        let alone = compress_graph_inner(n, &cp, &closed, 1.05, None, true).unwrap();
+        assert_eq!(alone.orig_to_comp, serial.orig_to_comp);
+        assert_eq!(alone.col_ptr, serial.col_ptr);
+        assert_eq!(alone.row_idx, serial.row_idx);
+        assert_eq!(direct.orig_to_comp, serial.orig_to_comp);
+        assert_eq!(direct.col_ptr, serial.col_ptr);
+        assert_eq!(direct.row_idx, serial.row_idx);
+        assert_eq!(x.n_comp, groups);
+        assert_eq!(x.orig_to_comp, serial.orig_to_comp);
+        assert_eq!(x.col_ptr, serial.col_ptr);
+        assert_eq!(x.row_idx, serial.row_idx);
+        for c in 0..groups {
+            assert_eq!(x.members(c), [c, c + groups, c + 2 * groups]);
+            let mut expected = [(c + 1) % groups, (c + groups - 1) % groups];
+            expected.sort_unstable();
+            assert_eq!(&x.row_idx[x.col_ptr[c]..x.col_ptr[c + 1]], &expected);
+        }
+    }
+
+    #[test]
+    fn exact_twins_resist_fingerprint_collisions_and_unsorted_columns() {
+        // key(0)+key(6) == key(3)+key(5). Adjacent vertices 1 and 2
+        // have the same degree and fingerprint, but are not twins.
+        assert_eq!(twin_key(0) + twin_key(6), twin_key(3) + twin_key(5));
+        let ptr = [0, 1, 4, 7, 8, 8, 9, 10];
+        let adj = [1, 0, 2, 6, 1, 3, 5, 2, 2, 1];
+        let g = compress_graph(7, &ptr, &adj);
+        assert_ne!(g.orig_to_comp[1], g.orig_to_comp[2]);
+        // The first two vertices share a closed neighborhood despite
+        // a self loop and a different order of the adjacent vertices.
+        let ptr = [0, 4, 7, 9, 11];
+        let adj = [0, 3, 1, 2, 0, 2, 3, 1, 0, 0, 1];
+        let g = compress_graph(4, &ptr, &adj);
+        assert_eq!(g.members(0), &[0, 1]);
+        assert_eq!(g.n_comp, 3);
+        assert_eq!(g.row_idx, [1, 2, 0, 0]);
+        assert!(try_compress_graph(4, &ptr, &adj, 1.34).is_none());
+    }
 
     fn build_conv_diff_2d(nx: usize, ny: usize) -> CscMatrix {
         let n = nx * ny;

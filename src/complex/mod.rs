@@ -26,7 +26,13 @@ impl C64 {
         Self::new(self.re, -self.im)
     }
     pub fn norm(self) -> f64 {
-        self.re.hypot(self.im)
+        if self.im == 0. {
+            self.re.abs()
+        } else if self.re == 0. {
+            self.im.abs()
+        } else {
+            self.re.hypot(self.im)
+        }
     }
     pub fn abs1(self) -> f64 {
         self.re.abs() + self.im.abs()

@@ -11,7 +11,7 @@
 //!     and reusable `CbBufferPoolF32` / `LargeFrontPoolF32` pools eliminating Windows page faults
 //!     and TLB shootdowns on both `factor` and `refactor_values`.
 //!   - RLE contiguous-slice AVX-512 `vaddps` extend-add and parallel CB packing (`m2 >= 192`).
-//!   - Precomputed compact scatter map with fused combined `f64` scaling factors.
+//!   - The analyzed assembly map for hybrid solves and a compact map for standalone calls.
 //! - Solves triangular factors in `f32` (`k == 1, 2` unrolled fast paths + `strsv_*`/`sgemv_*` +
 //!   BLAS-3 `strsm_*`/`sgemm_sub`) with dynamic `f64` RHS normalization (`||rhs||_inf`) so tiny
 //!   IR residuals (`1e-12..1e-35`) never underflow to `f32` subnormals.
@@ -41,8 +41,9 @@ use crate::numeric::solve::{
     GmresIrOptions, GmresIrReport, LinearFactor, SolveWorkspace, check_rhs_finite,
     solve_with_gmres_ir_par_ws,
 };
+use crate::numeric::workspace::UnsymPermMap;
 use crate::parallel::{DagPool, current_worker_id};
-use crate::preproc::{RuizOptions, ruiz_equilibrate_from};
+use crate::preproc::{RuizOptions, equilibrate::ruiz_equilibrate_from_with_initial_norms};
 use crate::symbolic::etree::NO_PARENT;
 use crate::symbolic::supernode::SymbolicLu;
 use crate::types::{ActualPrecision, LuError, LuOptions, LuStats, MatchingResult, PrecisionMode};
@@ -84,49 +85,6 @@ const LARGE_FRONT_MIN_ELEMS: usize = 262_144; // 1 MiB
 const LARGE_FRONT_MAX_ELEMS: usize = 64 * 1024 * 1024; // 256 MiB
 const LARGE_FRONT_GLOBAL_CAP: usize = 4;
 
-/// Scoped RAII guard enabling x86 MXCSR Flush-to-Zero (FTZ, bit 15) and Denormals-Are-Zero
-/// (DAZ, bit 6) during `f32` factorization (Zounon et al. 2022), preventing severe x86 subnormal
-/// microcode stalls during sparse fill-in while restoring the caller's exact MXCSR on exit.
-struct FtzDazGuard {
-    #[cfg(target_arch = "x86_64")]
-    prev_mxcsr: u32,
-}
-
-impl FtzDazGuard {
-    #[inline]
-    fn enter() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            const FTZ_DAZ_MASK: u32 = 0x8040;
-            #[allow(deprecated)]
-            unsafe {
-                let prev = std::arch::x86_64::_mm_getcsr();
-                if (prev & FTZ_DAZ_MASK) != FTZ_DAZ_MASK {
-                    std::arch::x86_64::_mm_setcsr(prev | FTZ_DAZ_MASK);
-                }
-                Self { prev_mxcsr: prev }
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Self {}
-        }
-    }
-}
-
-impl Drop for FtzDazGuard {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            #[allow(deprecated)]
-            unsafe {
-                std::arch::x86_64::_mm_setcsr(self.prev_mxcsr);
-            }
-        }
-    }
-}
-
 /// Returns `true` when `mode` explicitly opts into `PrecisionMode::Fp32Ir`.
 #[inline]
 pub const fn is_fp32_ir_mode(mode: PrecisionMode) -> bool {
@@ -136,7 +94,7 @@ pub const fn is_fp32_ir_mode(mode: PrecisionMode) -> bool {
 /// Returns `true` when a mixed-precision refinement backward error satisfies the target tolerance.
 #[inline]
 pub fn fp32_ir_converged(berr: f64, ir_tol: f64) -> bool {
-    berr.is_finite() && berr <= ir_tol.max(FP32_IR_TARGET_TOL)
+    berr.is_finite() && berr <= ir_tol.min(FP32_IR_TARGET_TOL)
 }
 
 /// Padded column-major leading dimension for `f32` fronts (multiple of 16 for AVX-512 ZMM,
@@ -361,7 +319,7 @@ impl LargeFrontPoolF32 {
     /// Acquire a `Vec<f32>` whose `[0..elems]` (including any stride padding) is fully
     /// initialized. Pooled buffers retain their initialized `len` across release/acquire so
     /// warm reuse avoids re-zeroing padding while never exposing uninitialized floats.
-    fn acquire(&self, elems: usize, max_bytes: usize) -> Result<Vec<f32>, LuError> {
+    fn acquire(&self, elems: usize, max_bytes: usize) -> Result<(Vec<f32>, bool), LuError> {
         let req_bytes = elems.saturating_mul(size_of::<f32>());
         if req_bytes > max_bytes {
             return Err(LuError::AllocationFailed(format!(
@@ -383,7 +341,7 @@ impl LargeFrontPoolF32 {
                     if v.len() < elems {
                         v.resize(elems, 0.0);
                     }
-                    return Ok(v);
+                    return Ok((v, false));
                 }
             }
             if let Ok(mut g) = GLOBAL_LARGE_FRONT_POOL_F32.lock() {
@@ -399,11 +357,11 @@ impl LargeFrontPoolF32 {
                     if v.len() < elems {
                         v.resize(elems, 0.0);
                     }
-                    return Ok(v);
+                    return Ok((v, false));
                 }
             }
         }
-        alloc_zeroed_f32(elems)
+        alloc_zeroed_f32(elems).map(|v| (v, true))
     }
 
     fn release(&self, v: Vec<f32>) {
@@ -580,7 +538,7 @@ impl Fp32ScatterMap {
                 cursor[s] = dst + 1;
                 entries[dst] = (base_r as u32, base_c as u32, val_idx as u32);
                 let prod = row_scale[old_i] * cs;
-                if prod.is_finite() && prod != 0.0 {
+                if prod.is_normal() {
                     combined_scale[dst] = prod;
                 } else {
                     combined_scale[dst] = f64::NAN;
@@ -633,6 +591,15 @@ pub struct Fp32LuFactors {
 }
 
 impl Fp32LuFactors {
+    fn check_factored(&self) -> Result<(), LuError> {
+        if self.fronts.is_empty() {
+            return Err(LuError::NumericalBreakdown(
+                "incomplete FP32 update requires a successful refactor".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Estimated diagonal pivot ratio `max|u_kk| / min|u_kk|`.
     #[inline]
     pub fn pivot_ratio(&self) -> f64 {
@@ -692,21 +659,39 @@ struct ContribBlockF32 {
     rows: Vec<usize>,
     cols: Vec<usize>,
     data: Vec<f32>,
+    // None denotes a packed square. Otherwise the child owns the complete
+    // frontal slab, starting its update at the indicated offset and stride.
+    direct: Option<(usize, usize)>,
+}
+
+impl ContribBlockF32 {
+    fn recycle(self, small: &CbPoolF32, large: &LargeFrontPoolF32) {
+        if self.direct.is_some() {
+            large.release(self.data);
+        } else {
+            small.release(self.data);
+        }
+    }
 }
 
 // ============================================================================
 // FP64 Scaling Preparation & RLE Extend-Add Helpers
 // ============================================================================
 
-fn prepare_fp32_scaling(a: &CscMatrix, matching: &MatchingResult) -> (Vec<f64>, Vec<f64>) {
+fn prepare_fp32_scaling(
+    a: &CscMatrix,
+    row: &[f64],
+    col: &[f64],
+    threads: usize,
+) -> (Vec<f64>, Vec<f64>) {
     let n = a.n_cols;
-    let mut row_scale = if matching.row_scale.len() == n {
-        matching.row_scale.clone()
+    let mut row_scale = if row.len() == n {
+        row.to_vec()
     } else {
         vec![1.0_f64; n]
     };
-    let mut col_scale = if matching.col_scale.len() == n {
-        matching.col_scale.clone()
+    let mut col_scale = if col.len() == n {
+        col.to_vec()
     } else {
         vec![1.0_f64; n]
     };
@@ -733,22 +718,27 @@ fn prepare_fp32_scaling(a: &CscMatrix, matching: &MatchingResult) -> (Vec<f64>, 
         || (max_abs > 0.0 && max_abs < 1e-6)
         || (min_nz.is_finite() && max_abs > 0.0 && max_abs / min_nz > 1e8);
     if needs_ruiz {
-        ruiz_equilibrate_from(
+        ruiz_equilibrate_from_with_initial_norms(
             a,
             &mut row_scale,
             &mut col_scale,
+            None,
             RuizOptions {
                 max_iters: 10,
                 tol: 1e-2,
                 ..RuizOptions::default()
             },
+            threads,
         );
     }
 
     (row_scale, col_scale)
 }
 
-fn build_perms_from_symbolic(sym: &SymbolicLu, matching: &MatchingResult) -> (Vec<usize>, Vec<usize>) {
+fn build_perms_from_symbolic(
+    sym: &SymbolicLu,
+    matching: &MatchingResult,
+) -> (Vec<usize>, Vec<usize>) {
     let n = sym.n;
     let perm_c = sym.postorder_perm.clone();
     let perm_r = if matching.col_to_row.len() == n {
@@ -838,6 +828,37 @@ pub fn factor_multifrontal_fp32_with_ws(
     pool: &DagPool,
     ws: &mut Fp32FactorWorkspace,
 ) -> Result<Fp32LuFactors, LuError> {
+    factor_fp32_using_plan(a, sym, matching, opts, pool, ws, None)
+}
+
+pub(crate) fn factor_fp32_using_plan(
+    a: &CscMatrix,
+    sym: &SymbolicLu,
+    matching: &MatchingResult,
+    opts: &LuOptions,
+    pool: &DagPool,
+    ws: &mut Fp32FactorWorkspace,
+    cached: Option<&UnsymPermMap>,
+) -> Result<Fp32LuFactors, LuError> {
+    factor_with_layout(a, sym, Layout::Matched(matching), opts, pool, ws, cached)
+}
+
+// A reduced diagonal block uses the original symbolic plan and scatter map.
+// Its permutations already contain the local matching and etree postorder.
+enum Layout<'a> {
+    Matched(&'a MatchingResult),
+    Block(&'a crate::numeric::multifrontal::PreAnalyzedMfBlock),
+}
+
+fn factor_with_layout(
+    a: &CscMatrix,
+    sym: &SymbolicLu,
+    layout: Layout<'_>,
+    opts: &LuOptions,
+    pool: &DagPool,
+    ws: &mut Fp32FactorWorkspace,
+    cached: Option<&UnsymPermMap>,
+) -> Result<Fp32LuFactors, LuError> {
     let t0 = Instant::now();
     let n = sym.n;
     if !a.is_square() || a.n_cols != n {
@@ -847,8 +868,19 @@ pub fn factor_multifrontal_fp32_with_ws(
         )));
     }
 
-    let (perm_r, perm_c) = build_perms_from_symbolic(sym, matching);
-    let (row_scale, col_scale) = prepare_fp32_scaling(a, matching);
+    let ((perm_r, perm_c), row, col) = match layout {
+        Layout::Matched(m) => (
+            build_perms_from_symbolic(sym, m),
+            &m.row_scale,
+            &m.col_scale,
+        ),
+        Layout::Block(pre) => (
+            (pre.perm_r.clone(), pre.perm_c.clone()),
+            &pre.row_scale,
+            &pre.col_scale,
+        ),
+    };
+    let (row_scale, col_scale) = prepare_fp32_scaling(a, row, col, pool.num_threads());
 
     if n == 0 {
         return Ok(Fp32LuFactors {
@@ -871,7 +903,11 @@ pub fn factor_multifrontal_fp32_with_ws(
         });
     }
 
-    let scatter_map = Fp32ScatterMap::build(a, sym, &perm_r, &perm_c, &row_scale, &col_scale)?;
+    let scatter_map = if cached.is_some() {
+        Fp32ScatterMap::default()
+    } else {
+        Fp32ScatterMap::build(a, sym, &perm_r, &perm_c, &row_scale, &col_scale)?
+    };
     let mut factors = Fp32LuFactors {
         n,
         fronts: Vec::new(),
@@ -894,7 +930,16 @@ pub fn factor_multifrontal_fp32_with_ws(
         solve_sched: None,
     };
 
-    run_fp32_multifrontal_dag(&a.values, Some(a), sym, &mut factors, opts, pool, ws)?;
+    run_fp32_multifrontal_dag(
+        &a.values,
+        Some(a),
+        sym,
+        &mut factors,
+        opts,
+        pool,
+        ws,
+        cached,
+    )?;
     factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok(factors)
 }
@@ -909,6 +954,18 @@ pub fn refactor_multifrontal_fp32(
     pool: &DagPool,
     ws: &mut Fp32FactorWorkspace,
 ) -> Result<(), LuError> {
+    refactor_fp32_using_plan(a_values, sym, factors, opts, pool, ws, None)
+}
+
+pub(crate) fn refactor_fp32_using_plan(
+    a_values: &[f64],
+    sym: &SymbolicLu,
+    factors: &mut Fp32LuFactors,
+    opts: &LuOptions,
+    pool: &DagPool,
+    ws: &mut Fp32FactorWorkspace,
+    cached: Option<&UnsymPermMap>,
+) -> Result<(), LuError> {
     let t0 = Instant::now();
     if factors.n == 0 {
         return Ok(());
@@ -920,7 +977,14 @@ pub fn refactor_multifrontal_fp32(
             factors.stats.nnz_a
         )));
     }
-    run_fp32_multifrontal_dag(a_values, None, sym, factors, opts, pool, ws)?;
+    if let Err(error) =
+        run_fp32_multifrontal_dag(a_values, None, sym, factors, opts, pool, ws, cached)
+    {
+        // A subset of the recycled panels may still hold the previous values.
+        factors.fronts.clear();
+        factors.solve_sched = None;
+        return Err(error);
+    }
     factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok(())
 }
@@ -956,6 +1020,29 @@ fn effective_pivot_tol_f32(
     tol as f32
 }
 
+// Sample only the active envelope, including the updated Schur complement.
+// Widespread subnormal fill on a large front signals loss of FP32 dynamic
+// range and can make every subsequent SGEMM take the processor's slow path.
+// Retry in FP64 instead of changing MXCSR or dropping small values. Low-level
+// callers that requested an FP32 factor alone retain their original contract.
+fn underflowing_front(front: &[f32], ld: usize, n: usize) -> bool {
+    if n < 512 {
+        return false;
+    }
+    const SAMPLES: usize = 1024;
+    let stride = (n * n / SAMPLES) | 1;
+    let mut tiny = 0;
+    for offset in (0..n * n).step_by(stride).take(SAMPLES) {
+        if front[(offset / n) * ld + offset % n].is_subnormal() {
+            tiny += 1;
+            if tiny >= SAMPLES / 64 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn run_fp32_multifrontal_dag(
     a_values: &[f64],
     a_mat: Option<&CscMatrix>,
@@ -964,6 +1051,7 @@ fn run_fp32_multifrontal_dag(
     opts: &LuOptions,
     pool: &DagPool,
     ws: &mut Fp32FactorWorkspace,
+    cached: Option<&UnsymPermMap>,
 ) -> Result<(), LuError> {
     let num_sn = sym.num_supernodes;
     if num_sn == 0 {
@@ -1054,9 +1142,13 @@ fn run_fp32_multifrontal_dag(
         let k_f = own_k + total_del;
         let m_f = k_f + u_s;
         let n_f = m_f;
-        if total_del > 0 && m_f > max_bloat_dim {
+        // A front twice its predicted size already needs four times the
+        // storage. Stop before a large delay cascade consumes the savings
+        // from FP32. The high-level solver retries with FP64 pivoting.
+        let local_bloat = total_del >= 512 && total_del >= own_k + u_s;
+        if total_del > 0 && (m_f > max_bloat_dim || local_bloat) {
             set_err(LuError::NumericalBreakdown(format!(
-                "FP32 delayed-pivot front bloat at supernode {s}: {m_f} > {max_bloat_dim} (delayed={total_del})"
+                "FP32 delayed-pivot front bloat at supernode {s}: dim={m_f}, cap={max_bloat_dim}, delayed={total_del}"
             )));
             return;
         }
@@ -1076,8 +1168,8 @@ fn run_fp32_multifrontal_dag(
         let fdata = unsafe { front_slots.get_mut(s) };
         fdata.front_rows.clear();
         fdata.front_cols.clear();
-        fdata.front_rows.reserve(m_f.saturating_sub(fdata.front_rows.capacity()));
-        fdata.front_cols.reserve(n_f.saturating_sub(fdata.front_cols.capacity()));
+        fdata.front_rows.reserve(m_f);
+        fdata.front_cols.reserve(n_f);
         fdata.front_rows.extend(own_cols.clone());
         fdata.front_cols.extend(own_cols);
         for &(_, ref cb) in &child_cbs {
@@ -1089,14 +1181,19 @@ fn run_fp32_multifrontal_dag(
 
         // Decide whether intra-front parallelism is active for this front.
         let allow_par = nthreads > 1
-            && (top_level || (m_f >= NESTED_PAR_DIM_F32 && (m_f >= 512 || pool.has_idle_workers())));
+            && (top_level
+                || (m_f >= NESTED_PAR_DIM_F32 && (m_f >= 512 || pool.has_idle_workers())));
 
         // 3. Acquire front buffer: use `LargeFrontPoolF32` for large fronts (>= 1 MiB) so
         //    per-worker TLS slabs stay compact, and per-worker TLS slab for small/medium fronts.
         let use_large_pool = front_elems >= LARGE_FRONT_MIN_ELEMS;
+        let mut fresh = false;
         let mut large_buf: Option<Vec<f32>> = if use_large_pool {
             match large_front_pool.acquire(front_elems, max_front_bytes) {
-                Ok(v) => Some(v),
+                Ok((v, zeroed)) => {
+                    fresh = zeroed;
+                    Some(v)
+                }
                 Err(e) => {
                     set_err(e);
                     return;
@@ -1111,13 +1208,18 @@ fn run_fp32_multifrontal_dag(
         if !use_large_pool {
             let cur_len = scratch.front_buf.len();
             if cur_len < front_elems {
-                if scratch.front_buf.try_reserve(front_elems - cur_len).is_err() {
+                if scratch
+                    .front_buf
+                    .try_reserve(front_elems - cur_len)
+                    .is_err()
+                {
                     set_err(LuError::AllocationFailed(format!(
                         "OOM allocating FP32 front {s} ({m_f}x{n_f})"
                     )));
                     return;
                 }
                 scratch.front_buf.resize(front_elems, 0.0);
+                fresh = cur_len == 0;
             }
         }
 
@@ -1128,7 +1230,9 @@ fn run_fp32_multifrontal_dag(
         };
 
         // 4. Zero active `[0..m_f, 0..n_f]` (parallel for large fronts).
-        if allow_par && n_f >= PAR_ZERO_DIM_F32 {
+        if fresh {
+            // alloc_zeroed or resize from an empty initialized slab.
+        } else if allow_par && n_f >= PAR_ZERO_DIM_F32 {
             let base = SyncMutPtrF32(front_slice.as_mut_ptr());
             let chunks = (nthreads * 2).min(n_f).max(2);
             let cols_per = n_f.div_ceil(chunks);
@@ -1148,46 +1252,71 @@ fn run_fp32_multifrontal_dag(
                 pool.parallel_for_nested(chunks, run_zero);
             }
         } else {
-            let ptr = front_slice.as_mut_ptr();
-            for c in 0..n_f {
-                unsafe {
-                    std::ptr::write_bytes(ptr.add(c * ld), 0, m_f);
-                }
-            }
+            front_slice.fill(0.);
         }
 
-        // 5. Scatter original scaled entries into front `s` using precomputed `combined_scale`.
-        let sc_start = scatter_map.snode_ptr[s];
-        let sc_end = scatter_map.snode_ptr[s + 1];
-        let f_ptr = front_slice.as_mut_ptr();
-        for sc_idx in sc_start..sc_end {
-            let (br, bc, vidx) = scatter_map.entries[sc_idx];
-            let br = br as usize;
-            let bc = bc as usize;
-            let lr = if br < own_k { br } else { br + total_del };
-            let lc = if bc < own_k { bc } else { bc + total_del };
-            let cscale = scatter_map.combined_scale[sc_idx];
-            let raw_v = a_values[vidx as usize];
-            let val_f64 = if cscale.is_finite() {
-                raw_v * cscale
-            } else {
-                let (oi, oj) = scatter_map.orig_rc[sc_idx];
-                scale_entry_f64(row_scale[oi as usize], raw_v, col_scale[oj as usize])
-            };
-            let val_f32 = val_f64 as f32;
-            if !val_f32.is_finite() || val_f32.abs() > F32_SAFE_ENTRY_LIMIT {
-                if let Some(lb) = large_buf {
-                    large_front_pool.release(lb);
-                }
+        // 5. The hybrid solver already located each input in the FP64
+        // assembly plan. Read it directly, avoiding a second nnz-sized
+        // scatter map and a binary search for every off-panel entry.
+        // Standalone low-level callers still own a compact Fp32ScatterMap.
+        let shift = |i: u32| {
+            let i = i as usize;
+            if i < own_k { i } else { i + total_del }
+        };
+        let mut scatter = |lr: usize, lc: usize, value: f64| {
+            let x = value as f32;
+            if !x.is_finite() || x.abs() > F32_SAFE_ENTRY_LIMIT {
                 set_err(LuError::NumericalBreakdown(format!(
-                    "FP32 entry overflow at supernode {s}: f64={val_f64:e} -> f32={val_f32:e}"
+                    "FP32 entry overflow at supernode {s}: f64={value:e} -> f32={x:e}"
                 )));
-                return;
+                return false;
             }
-            unsafe {
-                *f_ptr.add(lc * ld + lr) += val_f32;
+            front_slice[lc * ld + lr] += x;
+            true
+        };
+        if let Some(map) = cached {
+            let scaled = |i: usize, j: usize, index: usize| {
+                let r = row_scale[factors.perm_r[i]];
+                let c = col_scale[factors.perm_c[j]];
+                let factor = r * c;
+                let v = a_values[index];
+                if factor.is_normal() {
+                    v * factor
+                } else {
+                    scale_entry_f64(r, v, c)
+                }
+            };
+            for (local, j) in sym.snode_own_cols(s).enumerate() {
+                for p in map.lower_col_ptr[j]..map.lower_col_ptr[j + 1] {
+                    let v = scaled(map.lower_new_row[p] as usize, j, map.lower_val_map[p]);
+                    if !scatter(shift(map.lower_local_row[p]), local, v) {
+                        return;
+                    }
+                }
+                for p in map.upper_row_ptr[j]..map.upper_row_ptr[j + 1] {
+                    let v = scaled(j, map.upper_new_col[p] as usize, map.upper_val_map[p]);
+                    if !scatter(local, shift(map.upper_local_col[p]), v) {
+                        return;
+                    }
+                }
+            }
+        } else {
+            for sc_idx in scatter_map.snode_ptr[s]..scatter_map.snode_ptr[s + 1] {
+                let (br, bc, vidx) = scatter_map.entries[sc_idx];
+                let cscale = scatter_map.combined_scale[sc_idx];
+                let raw_v = a_values[vidx as usize];
+                let value = if cscale.is_finite() {
+                    raw_v * cscale
+                } else {
+                    let (oi, oj) = scatter_map.orig_rc[sc_idx];
+                    scale_entry_f64(row_scale[oi as usize], raw_v, col_scale[oj as usize])
+                };
+                if !scatter(shift(br), shift(bc), value) {
+                    return;
+                }
             }
         }
+        let f_ptr = front_slice.as_mut_ptr();
 
         // 6. Extend-add child contribution blocks using RLE contiguous AVX-512 slice adds + CB recycling.
         let mut del_off = own_k;
@@ -1196,6 +1325,9 @@ fn run_fp32_multifrontal_dag(
             let u_c = rel.len();
             let cb_dim = cb.dim;
             debug_assert_eq!(cb_dim, cb.n_delayed + u_c);
+            let (offset, stride) = cb.direct.unwrap_or((0, cb_dim));
+            let src = &cb.data[offset..];
+            assert!(cb_dim > 0 && stride >= cb_dim && (cb_dim - 1) * stride + cb_dim <= src.len());
 
             if scratch.rel_map.len() < cb_dim {
                 scratch.rel_map.resize(cb_dim, 0);
@@ -1208,18 +1340,14 @@ fn run_fp32_multifrontal_dag(
                 scratch.rel_map[cb.n_delayed + t] = if rm < own_k { rm } else { rm + total_del };
             }
 
-            let WorkerScratchF32 {
-                rel_map,
-                runs,
-                ..
-            } = &mut *scratch;
+            let WorkerScratchF32 { rel_map, runs, .. } = &mut *scratch;
             let map = &rel_map[..cb_dim];
             build_rle_runs(map, runs);
             let use_rle = runs.len() * 2 <= cb_dim;
 
             if allow_par && cb_dim >= PAR_CB_DIM_F32 {
                 let f_dst = SyncMutPtrF32(f_ptr);
-                let cb_src = SyncConstPtrF32(cb.data.as_ptr());
+                let cb_src = SyncConstPtrF32(src.as_ptr());
                 let runs_sl = runs.as_slice();
                 let chunks = (nthreads * 2).min(cb_dim).max(2);
                 let cols_per = cb_dim.div_ceil(chunks);
@@ -1228,7 +1356,7 @@ fn run_fp32_multifrontal_dag(
                     let c1 = (c0 + cols_per).min(cb_dim);
                     for cj in c0..c1 {
                         let dst_col = unsafe { f_dst.ptr().add(map[cj] * ld) };
-                        let src_col = unsafe { cb_src.ptr().add(cj * cb_dim) };
+                        let src_col = unsafe { cb_src.ptr().add(cj * stride) };
                         unsafe {
                             extend_add_col_rle(dst_col, src_col, map, runs_sl, use_rle);
                         }
@@ -1243,7 +1371,7 @@ fn run_fp32_multifrontal_dag(
                 let runs_sl = runs.as_slice();
                 for cj in 0..cb_dim {
                     let dst_col = unsafe { f_ptr.add(map[cj] * ld) };
-                    let src_col = unsafe { cb.data.as_ptr().add(cj * cb_dim) };
+                    let src_col = unsafe { src.as_ptr().add(cj * stride) };
                     unsafe {
                         extend_add_col_rle(dst_col, src_col, map, runs_sl, use_rle);
                     }
@@ -1252,7 +1380,7 @@ fn run_fp32_multifrontal_dag(
 
             del_off += cb.n_delayed;
             // Recycle `cb.data` immediately so subsequent supernodes reuse warm pages!
-            cb_pool.release(cb.data);
+            cb.recycle(cb_pool, large_front_pool);
         }
 
         // 7. Partial blocked AVX-512 FP32 LU factorization with threshold pivoting + parallel SGEMM.
@@ -1382,6 +1510,33 @@ fn run_fp32_multifrontal_dag(
             }
         }
 
+        // A cancellation-sized pivot in a normalized front cannot certify
+        // rank in single precision. A stateful factorization can confirm it
+        // immediately in FP64, before the error reaches ancestor fronts.
+        if cached.is_some()
+            && opts.small_pivot_tol == 0.
+            && opts.scaling == crate::ScalingMode::Auto
+            && min_piv <= 16. * f32::EPSILON as f64 * max_piv.max(1.)
+        {
+            if let Some(lb) = large_buf {
+                large_front_pool.release(lb);
+            }
+            set_err(LuError::NumericalBreakdown(format!(
+                "weak FP32 pivot at supernode {s} (min={min_piv:e}, max={max_piv:e})"
+            )));
+            return;
+        }
+
+        if cached.is_some() && underflowing_front(front_ref, ld, m_f) {
+            if let Some(lb) = large_buf {
+                large_front_pool.release(lb);
+            }
+            set_err(LuError::NumericalBreakdown(format!(
+                "widespread FP32 underflow in supernode {s} (dim={m_f})"
+            )));
+            return;
+        }
+
         let lu_len = m_f * k_elim;
         if let Err(e) = reserve_exact_cleared_f32(&mut fdata.lu_panel, lu_len) {
             if let Some(lb) = large_buf {
@@ -1440,63 +1595,72 @@ fn run_fp32_multifrontal_dag(
         debug_assert_eq!(m2, n2);
         if !is_root && m2 > 0 {
             let cb_len = m2 * m2;
-            let mut cb_data = match cb_pool.acquire_with_capacity(cb_len) {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(lb) = large_buf {
-                        large_front_pool.release(lb);
+            let (cb_data, direct) = if large_buf
+                .as_ref()
+                .is_some_and(|v| v.capacity() <= cb_len + cb_len / 2)
+            {
+                (large_buf.take().unwrap(), Some((k_elim * (ld + 1), ld)))
+            } else {
+                let mut cb_data = match cb_pool.acquire_with_capacity(cb_len) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(lb) = large_buf {
+                            large_front_pool.release(lb);
+                        }
+                        set_err(e);
+                        return;
                     }
-                    set_err(e);
-                    return;
-                }
-            };
-            let cb_raw = cb_data.spare_capacity_mut()[..cb_len].as_mut_ptr() as *mut f32;
-            if allow_par && m2 >= PAR_CB_DIM_F32 {
-                let dst_p = SyncMutPtrF32(cb_raw);
-                let src_p = SyncConstPtrF32(front_ref.as_ptr());
-                let chunks = (nthreads * 2).min(m2).max(2);
-                let cols_per = m2.div_ceil(chunks);
-                let run_pack = |ci: usize| {
-                    let c0 = ci * cols_per;
-                    let c1 = (c0 + cols_per).min(m2);
-                    for j in c0..c1 {
+                };
+                let cb_raw = cb_data.spare_capacity_mut()[..cb_len].as_mut_ptr() as *mut f32;
+                if allow_par && m2 >= PAR_CB_DIM_F32 {
+                    let dst_p = SyncMutPtrF32(cb_raw);
+                    let src_p = SyncConstPtrF32(front_ref.as_ptr());
+                    let chunks = (nthreads * 2).min(m2).max(2);
+                    let cols_per = m2.div_ceil(chunks);
+                    let run_pack = |ci: usize| {
+                        let c0 = ci * cols_per;
+                        let c1 = (c0 + cols_per).min(m2);
+                        for j in c0..c1 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src_p.ptr().add((k_elim + j) * ld + k_elim),
+                                    dst_p.ptr().add(j * m2),
+                                    m2,
+                                );
+                            }
+                        }
+                    };
+                    if top_level {
+                        pool.parallel_for(chunks, run_pack);
+                    } else {
+                        pool.parallel_for_nested(chunks, run_pack);
+                    }
+                } else {
+                    let dst_p = cb_raw;
+                    let src_p = front_ref.as_ptr();
+                    for j in 0..m2 {
                         unsafe {
                             std::ptr::copy_nonoverlapping(
-                                src_p.ptr().add((k_elim + j) * ld + k_elim),
-                                dst_p.ptr().add(j * m2),
+                                src_p.add((k_elim + j) * ld + k_elim),
+                                dst_p.add(j * m2),
                                 m2,
                             );
                         }
                     }
-                };
-                if top_level {
-                    pool.parallel_for(chunks, run_pack);
-                } else {
-                    pool.parallel_for_nested(chunks, run_pack);
                 }
-            } else {
-                let dst_p = cb_raw;
-                let src_p = front_ref.as_ptr();
-                for j in 0..m2 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src_p.add((k_elim + j) * ld + k_elim),
-                            dst_p.add(j * m2),
-                            m2,
-                        );
-                    }
+                // SAFETY: Every element `0..cb_len` (`m2` columns x `m2` rows) has been written.
+                unsafe {
+                    cb_data.set_len(cb_len);
                 }
-            }
-            // SAFETY: Every element `0..cb_len` (`m2` columns x `m2` rows) has been written.
-            unsafe {
-                cb_data.set_len(cb_len);
-            }
+                (cb_data, None)
+            };
             let cb = ContribBlockF32 {
                 dim: m2,
                 n_delayed,
-                rows: fdata.front_rows[k_elim..m_f].to_vec(),
-                cols: fdata.front_cols[k_elim..n_f].to_vec(),
+                rows: fdata.front_rows[k_elim..k_f].to_vec(),
+                cols: fdata.front_cols[k_elim..k_f].to_vec(),
                 data: cb_data,
+                direct,
             };
             unsafe {
                 *cb_slots.get_mut(s) = Some(cb);
@@ -1516,9 +1680,10 @@ fn run_fp32_multifrontal_dag(
         }
     };
 
-    // Execute assembly forest bottom-up, deferring giant roots to top-level 8T execution.
+    // Leave the floating-point environment untouched. Rust requires the
+    // default handling of denormals even across a scoped save and restore.
+    // Execute the assembly forest bottom-up, deferring giant roots.
     if !use_dag_par {
-        let _ftz = FtzDazGuard::enter();
         for s in 0..num_sn {
             factor_snode(s, true);
             if aborted.load(Ordering::Acquire) {
@@ -1534,12 +1699,10 @@ fn run_fp32_multifrontal_dag(
             &sym.cp_weight,
             |s| {
                 if !is_deferred_root[s] {
-                    let _ftz = FtzDazGuard::enter();
                     factor_snode(s, false);
                 }
             },
         );
-        let _ftz = FtzDazGuard::enter();
         for &r in &deferred_roots {
             if aborted.load(Ordering::Acquire) {
                 break;
@@ -1552,13 +1715,11 @@ fn run_fp32_multifrontal_dag(
     let cbs_left = cb_slots.into_vec();
     for cb_opt in cbs_left {
         if let Some(cb) = cb_opt {
-            cb_pool.release(cb.data);
+            cb.recycle(cb_pool, large_front_pool);
         }
     }
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        // Restore recycled front vectors even on error so memory isn't lost if caller inspects.
-        factors.fronts = front_slots.into_vec();
         return Err(err);
     }
 
@@ -1745,6 +1906,32 @@ fn run_fp32_multifrontal_dag(
 // with Dynamic FP64 RHS Normalization (Zero FP32 Subnormal Underflow)
 // ============================================================================
 
+// A nonzero subnormal peak can have an infinite reciprocal. Direct
+// division still produces a bounded ratio in that case, including at zero.
+fn normalize_rhs(values: &[f64], peak: f64, dst: &mut [f32]) -> Result<(), LuError> {
+    debug_assert_eq!(values.len(), dst.len());
+    if !peak.is_finite() {
+        return Err(LuError::NumericalBreakdown(
+            "non-finite scaled RHS in FP32 solve".into(),
+        ));
+    }
+    if peak == 0. {
+        dst.fill(0.);
+    } else {
+        let inv = 1. / peak;
+        if inv.is_finite() {
+            for (out, x) in dst.iter_mut().zip(values) {
+                *out = (*x * inv) as f32;
+            }
+        } else {
+            for (out, x) in dst.iter_mut().zip(values) {
+                *out = (*x / peak) as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Single-RHS FP32 triangular solve `M x = b` (or `M x = D_r^{-1} b` when `!apply_row_scale`).
 pub fn solve_fp32_once_ws(
     factors: &Fp32LuFactors,
@@ -1765,6 +1952,7 @@ pub fn solve_fp32_once_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     ws.ensure_fp32_single(n, max_f);
@@ -1796,16 +1984,7 @@ pub fn solve_fp32_once_ws(
         x.fill(0.0);
         return Ok(());
     }
-    if !rhs_scale.is_finite() {
-        return Err(LuError::NumericalBreakdown(
-            "non-finite scaled RHS in FP32 solve".into(),
-        ));
-    }
-
-    let inv_scale = 1.0 / rhs_scale;
-    for i in 0..n {
-        ws.y_f32[i] = (ws.y[i] * inv_scale) as f32;
-    }
+    normalize_rhs(&ws.y[..n], rhs_scale, &mut ws.y_f32[..n])?;
 
     // 2. Forward substitution L * y = y (bottom-up postorder, with k=1,2 unrolled fast paths).
     for f in &factors.fronts {
@@ -1956,6 +2135,7 @@ pub fn solve_fp32_once_par_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     let n_threads = pool.num_threads();
@@ -1996,7 +2176,7 @@ pub fn solve_fp32_once_par_ws(
     }
 
     let inv_scale = 1.0 / rhs_scale;
-    if n >= 262_144 {
+    if n >= 262_144 && inv_scale.is_finite() {
         let y_ro = SyncConstPtrF64(ws.y.as_ptr());
         let yf_p = SyncMutPtrF32(ws.y_f32.as_mut_ptr());
         let chunk = (n.div_ceil(n_threads)).max(4096);
@@ -2008,9 +2188,7 @@ pub fn solve_fp32_once_par_ws(
             }
         });
     } else {
-        for i in 0..n {
-            ws.y_f32[i] = (ws.y[i] * inv_scale) as f32;
-        }
+        normalize_rhs(&ws.y[..n], rhs_scale, &mut ws.y_f32[..n])?;
     }
 
     // 2. Phase F1: Parallel independent leaf subtrees (forward L solve).
@@ -2574,6 +2752,7 @@ pub fn solve_fp32_transpose_once_ws(
         return Ok(());
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     ws.ensure_fp32_single(n, max_f);
@@ -2604,16 +2783,7 @@ pub fn solve_fp32_transpose_once_ws(
         x.fill(0.0);
         return Ok(());
     }
-    if !rhs_scale.is_finite() {
-        return Err(LuError::NumericalBreakdown(
-            "non-finite scaled RHS in FP32 transpose solve".into(),
-        ));
-    }
-
-    let inv_scale = 1.0 / rhs_scale;
-    for j in 0..n {
-        ws.z_f32[j] = (ws.y[j] * inv_scale) as f32;
-    }
+    normalize_rhs(&ws.y[..n], rhs_scale, &mut ws.z_f32[..n])?;
 
     // 2. Forward U^T solve (with k=1,2 unrolled fast paths)
     for f in &factors.fronts {
@@ -2756,6 +2926,7 @@ pub fn solve_fp32_multi_rhs_once_ws(
         return solve_fp32_once_ws(factors, b, x, true, ws);
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     ws.ensure_fp32_batch(n, max_f, nrhs);
@@ -2779,18 +2950,7 @@ pub fn solve_fp32_multi_rhs_once_ws(
         }
         ws.rhs_scales[c] = col_scale;
         let dst = &mut ws.batch_y_f32[c * n..(c + 1) * n];
-        if col_scale == 0.0 {
-            dst.fill(0.0);
-        } else if !col_scale.is_finite() {
-            return Err(LuError::NumericalBreakdown(format!(
-                "non-finite RHS column {c} in FP32 multi-RHS solve"
-            )));
-        } else {
-            let inv = 1.0 / col_scale;
-            for i in 0..n {
-                dst[i] = (ws.y[i] * inv) as f32;
-            }
-        }
+        normalize_rhs(&ws.y[..n], col_scale, dst)?;
     }
 
     for f in &factors.fronts {
@@ -2916,6 +3076,7 @@ pub fn solve_fp32_transpose_multi_rhs_once_ws(
         return solve_fp32_transpose_once_ws(factors, b, x, true, ws);
     }
     check_rhs_finite(b)?;
+    factors.check_factored()?;
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     ws.ensure_fp32_batch(n, max_f, nrhs);
@@ -2939,14 +3100,7 @@ pub fn solve_fp32_transpose_multi_rhs_once_ws(
         }
         ws.rhs_scales[c] = col_scale;
         let dst = &mut ws.batch_z_f32[c * n..(c + 1) * n];
-        if col_scale == 0.0 {
-            dst.fill(0.0);
-        } else {
-            let inv = 1.0 / col_scale;
-            for j in 0..n {
-                dst[j] = (ws.y[j] * inv) as f32;
-            }
-        }
+        normalize_rhs(&ws.y[..n], col_scale, dst)?;
     }
 
     for f in &factors.fronts {
@@ -3120,13 +3274,57 @@ impl LinearFactor for Fp32LuFactors {
 /// Optional adapter allowing `KluBlockFactors` to plug `Fp32LuFactors` into giant BTF diagonal
 /// blocks (such as `ecl32`'s 42k block) via `LargeBlockFactor`.
 #[derive(Debug)]
-pub struct Fp32BlockFactor {
-    pub symbolic: SymbolicLu,
+pub struct Fp32BlockFactor<P = SymbolicLu> {
+    pub symbolic: P,
     pub factors: Fp32LuFactors,
     pub workspace: Fp32FactorWorkspace,
 }
 
-impl LargeBlockFactor for Fp32BlockFactor {
+// The existing standalone adapter owns its symbolic plan. A solver with
+// BTF analysis shares the immutable plan and scatter map across refactors.
+trait BlockPlan: std::fmt::Debug + Send + Sync + 'static {
+    fn parts(&self) -> (&SymbolicLu, Option<&UnsymPermMap>);
+}
+impl BlockPlan for SymbolicLu {
+    fn parts(&self) -> (&SymbolicLu, Option<&UnsymPermMap>) {
+        (self, None)
+    }
+}
+type SharedPlan = (Arc<SymbolicLu>, Arc<UnsymPermMap>);
+impl BlockPlan for SharedPlan {
+    fn parts(&self) -> (&SymbolicLu, Option<&UnsymPermMap>) {
+        (&self.0, Some(&self.1))
+    }
+}
+pub(crate) type SharedFp32Block = Fp32BlockFactor<SharedPlan>;
+
+pub(crate) fn factor_dominant_block(
+    a: &CscMatrix,
+    pre: &crate::numeric::multifrontal::PreAnalyzedMfBlock,
+    opts: &LuOptions,
+    pool: &DagPool,
+) -> Result<Box<dyn LargeBlockFactor>, LuError> {
+    let mut workspace = Fp32FactorWorkspace::with_threads(pool.num_threads());
+    let factors = factor_with_layout(
+        a,
+        &pre.symbolic,
+        Layout::Block(pre),
+        opts,
+        pool,
+        &mut workspace,
+        Some(&pre.perm_map),
+    )?;
+    Ok(Box::new(Fp32BlockFactor {
+        symbolic: (Arc::clone(&pre.symbolic), Arc::clone(&pre.perm_map)),
+        factors,
+        workspace,
+    }))
+}
+
+impl<P: BlockPlan> LargeBlockFactor for Fp32BlockFactor<P> {
+    fn symbolic_est_flops(&self) -> Option<f64> {
+        Some(self.symbolic.parts().0.est_flops)
+    }
     fn dim(&self) -> usize {
         self.factors.n
     }
@@ -3177,13 +3375,15 @@ impl LargeBlockFactor for Fp32BlockFactor {
         opts: &LuOptions,
         pool: &DagPool,
     ) -> Result<(), LuError> {
-        refactor_multifrontal_fp32(
+        let (symbolic, map) = self.symbolic.parts();
+        refactor_fp32_using_plan(
             values,
-            &self.symbolic,
+            symbolic,
             &mut self.factors,
             opts,
             pool,
             &mut self.workspace,
+            map,
         )
     }
     fn as_any(&self) -> &dyn Any {
@@ -3221,15 +3421,33 @@ pub fn solve_fp32_with_gmres_ir_par(
     cached_a_inf: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    let target = opts.ir_tol.min(FP32_IR_TARGET_TOL).max(1e-15);
+    solve_mixed_ir(a, factors, b, x, opts, false, pool, cached_a_inf, ws, false)
+}
+
+/// Refine in the original coordinates, including off-diagonal entries
+/// and FP64 blocks when the preconditioner is a mixed BTF factorization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_mixed_ir(
+    a: &CscMatrix,
+    factors: &dyn LinearFactor,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &LuOptions,
+    transpose: bool,
+    pool: Option<&DagPool>,
+    cached_norm: Option<f64>,
+    ws: &mut SolveWorkspace,
+    short_cycle: bool,
+) -> Result<(usize, f64, GmresIrReport), LuError> {
+    let target = opts.ir_tol.min(FP32_IR_TARGET_TOL);
     let gmres_opts = GmresIrOptions {
         max_classical_ir_steps: opts.ir_max_iters.max(4),
         classical_stall_ratio: 0.25,
         ir_tol: target,
         gmres_trigger_tol: target,
-        target_berr: target.min(1e-14),
-        gmres_restart: 20,
-        max_gmres_outer_steps: 8,
+        target_berr: 0.5 * target,
+        gmres_restart: if short_cycle { 2 } else { 20 },
+        max_gmres_outer_steps: if short_cycle { 1 } else { 8 },
         use_dd_residual: true,
         use_equilibrated_gmres: true,
         use_gmres_fallback: true,
@@ -3242,15 +3460,18 @@ pub fn solve_fp32_with_gmres_ir_par(
         b,
         x,
         &gmres_opts,
-        false,
+        transpose,
         pool,
-        cached_a_inf,
+        cached_norm,
         ws,
     )?;
+    if crate::symbolic::profile_enabled() {
+        eprintln!("[FP32-IR] {report:?}");
+    }
     if !fp32_ir_converged(berr, opts.ir_tol) {
         return Err(LuError::NumericalBreakdown(format!(
             "FP32-IR failed to reach tolerance {:e} (achieved berr={berr:e} after {iters} iters)",
-            opts.ir_tol.max(FP32_IR_TARGET_TOL)
+            opts.ir_tol.min(FP32_IR_TARGET_TOL)
         )));
     }
     Ok((iters, berr, report))
@@ -3280,39 +3501,7 @@ pub fn solve_fp32_transpose_with_gmres_ir_par(
     cached_a_one: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    let target = opts.ir_tol.min(FP32_IR_TARGET_TOL).max(1e-15);
-    let gmres_opts = GmresIrOptions {
-        max_classical_ir_steps: opts.ir_max_iters.max(4),
-        classical_stall_ratio: 0.25,
-        ir_tol: target,
-        gmres_trigger_tol: target,
-        target_berr: target.min(1e-14),
-        gmres_restart: 20,
-        max_gmres_outer_steps: 8,
-        use_dd_residual: true,
-        use_equilibrated_gmres: true,
-        use_gmres_fallback: true,
-        min_full_cycle_improvement: 10.0,
-    };
-
-    let (iters, berr, report) = solve_with_gmres_ir_par_ws(
-        a,
-        factors,
-        b,
-        x,
-        &gmres_opts,
-        true,
-        pool,
-        cached_a_one,
-        ws,
-    )?;
-    if !fp32_ir_converged(berr, opts.ir_tol) {
-        return Err(LuError::NumericalBreakdown(format!(
-            "FP32-IR transpose failed to reach tolerance {:e} (achieved berr={berr:e})",
-            opts.ir_tol.max(FP32_IR_TARGET_TOL)
-        )));
-    }
-    Ok((iters, berr, report))
+    solve_mixed_ir(a, factors, b, x, opts, true, pool, cached_a_one, ws, false)
 }
 
 #[cfg(test)]
@@ -3348,6 +3537,321 @@ mod tests {
             }
         }
         trip.to_csc().unwrap()
+    }
+
+    #[test]
+    fn underflow_probe_ignores_padding_and_normal_values() {
+        let n = 512;
+        let ld = n + 63;
+        let tiny = f32::from_bits(1);
+        let mut front = vec![tiny; ld * n];
+        for col in front.chunks_exact_mut(ld) {
+            col[..n].fill(f32::MIN_POSITIVE);
+        }
+        front[0] = tiny;
+        assert!(!underflowing_front(&front, ld, n));
+        for col in front.chunks_exact_mut(ld) {
+            col[..n / 2].fill(-tiny);
+        }
+        assert!(underflowing_front(&front[..(n - 1) * ld + n], ld, n));
+    }
+
+    #[test]
+    fn fp32_rhs_normalization_handles_subnormal_peaks_and_scaled_overflow() {
+        let n = 8;
+        let mut trip = TripletMatrix::with_capacity(n, n, n);
+        for i in 0..n {
+            trip.push(i, i, 1.);
+        }
+        let a = trip.to_csc().unwrap();
+        let matching = MatchingResult::identity(n);
+        let opts = LuOptions {
+            num_threads: 2,
+            precision: PrecisionMode::Fp32Ir,
+            ..Default::default()
+        };
+        let perm: Vec<_> = (0..n).collect();
+        let sym = analyze_symbolic(&a, Some(&matching), &perm, &opts).unwrap();
+        let pool = DagPool::new(2);
+        let mut f = factor_multifrontal_fp32(&a, &sym, &matching, &opts, &pool).unwrap();
+        let mut ws = SolveWorkspace::new();
+        let mut b = vec![0.; 2 * n];
+        b[0] = f64::from_bits(4);
+        b[2] = -f64::from_bits(1);
+        let mut x = vec![0.; 2 * n];
+        solve_fp32_once_ws(&f, &b[..n], &mut x[..n], true, &mut ws).unwrap();
+        assert_eq!(x, b);
+        solve_fp32_once_par_ws(&f, &b[..n], &mut x[..n], true, &pool, &mut ws).unwrap();
+        assert_eq!(x, b);
+        solve_fp32_transpose_once_ws(&f, &b[..n], &mut x[..n], true, &mut ws).unwrap();
+        assert_eq!(x, b);
+        for solve in [
+            solve_fp32_multi_rhs_once_ws,
+            solve_fp32_transpose_multi_rhs_once_ws,
+        ] {
+            x.fill(f64::NAN);
+            solve(&f, &b, &mut x, 2, &mut ws).unwrap();
+            assert_eq!(x, b);
+        }
+        let mut work = Fp32FactorWorkspace::with_threads(2);
+        let mut bad = a.values.clone();
+        bad[1] = 0.;
+        assert!(refactor_multifrontal_fp32(&bad, &sym, &mut f, &opts, &pool, &mut work).is_err());
+        assert!(matches!(
+            solve_fp32_once_ws(&f, &b[..n], &mut x[..n], true, &mut ws),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        assert!(matches!(
+            solve_fp32_transpose_multi_rhs_once_ws(&f, &b, &mut x, 2, &mut ws),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        refactor_multifrontal_fp32(&a.values, &sym, &mut f, &opts, &pool, &mut work).unwrap();
+        solve_fp32_multi_rhs_once_ws(&f, &b, &mut x, 2, &mut ws).unwrap();
+        assert_eq!(x, b);
+        f.row_scale[2] = 4.;
+        f.col_scale[2] = 4.;
+        b[n + 2] = f64::MAX / 2.;
+        for solve in [
+            solve_fp32_multi_rhs_once_ws,
+            solve_fp32_transpose_multi_rhs_once_ws,
+        ] {
+            assert!(matches!(
+                solve(&f, &b, &mut x, 2, &mut ws),
+                Err(LuError::NumericalBreakdown(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn intermediate_btf_overflow_is_numerical_and_retries_in_double() {
+        let side = 24usize;
+        let large = side * side;
+        let n = large + 2;
+        let mut trip = TripletMatrix::with_capacity(n, n, 10 * n);
+        for j in 0..large {
+            let (x, y) = (j % side, j / side);
+            for k in 0..large {
+                if x.abs_diff(k % side) <= 1 && y.abs_diff(k / side) <= 1 {
+                    trip.push(k + 1, j + 1, if j == k { 10. } else { -0.5 });
+                }
+            }
+        }
+        // A singleton on each side drives the intermediate RHS of the
+        // large block out of range in N and T, respectively.
+        trip.push(0, 0, 1.);
+        trip.push(n - 1, n - 1, 1.);
+        trip.push(0, 1, 4.);
+        trip.push(1, n - 1, 4.);
+        let a = trip.to_csc().unwrap();
+        for op in 0..3 {
+            let mut solver = crate::LuSolver::new(LuOptions {
+                num_threads: 2,
+                btf: crate::BtfMode::Force,
+                scaling: crate::ScalingMode::None,
+                precision: PrecisionMode::Fp32Ir,
+                ..Default::default()
+            });
+            solver.factor(&a).unwrap();
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+            let mut b = vec![0.; 2 * n];
+            b[0] = f64::INFINITY;
+            assert!(matches!(
+                solver.solve(&b[..n]),
+                Err(LuError::InvalidMatrix(_))
+            ));
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+            b[0] = 0.;
+            b[[n - 1, 0, 2 * n - 1][op]] = f64::MAX / 2.;
+            let Some(crate::SolverFactors::Hybrid(
+                crate::numeric::multifrontal::HybridFactors::BtfKlu { factors, .. },
+            )) = &solver.factors
+            else {
+                panic!("expected BTF factors")
+            };
+            let mut klu_ws = crate::numeric::klu_block::KluSolveWorkspace::new();
+            let mut x = vec![0.; 2 * n];
+            let failure = match op {
+                0 => factors.solve_into(&b[..n], &mut x[..n], &mut klu_ws),
+                1 => factors.solve_transpose_into(&b[..n], &mut x[..n], &mut klu_ws),
+                _ => factors.solve_multi_rhs_into(&b, &mut x, 2, &mut klu_ws),
+            };
+            assert!(
+                matches!(failure, Err(LuError::NumericalBreakdown(_))),
+                "{failure:?}"
+            );
+            assert!(klu_ws.rhs_btf.len() >= n);
+            factors
+                .solve_into(&vec![1.; n], &mut x[..n], &mut klu_ws)
+                .unwrap();
+            assert!(x[..n].iter().all(|v| v.is_finite()));
+            let error = match op {
+                0 => solver.solve(&b[..n]),
+                1 => solver.solve_transpose(&b[..n]),
+                _ => solver.solve_multi_rhs(&b, 2),
+            }
+            .unwrap_err();
+            assert!(matches!(error, LuError::NumericalBreakdown(_)), "{error:?}");
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+            assert!(solver.solve(&vec![1.; n]).is_ok());
+        }
+    }
+
+    #[test]
+    fn mixed_diagonal_block_refines_the_full_btf_and_upgrades_on_rank_loss() {
+        let side = 24usize;
+        let large = side * side;
+        let n = large + 64;
+        let mut trip = TripletMatrix::with_capacity(n, n, 10 * n);
+        for j in 0..large {
+            let (x, y) = (j % side, j / side);
+            for k in 0..large {
+                if x.abs_diff(k % side) <= 1 && y.abs_diff(k / side) <= 1 {
+                    trip.push(
+                        k,
+                        j,
+                        if j == k {
+                            10.
+                        } else if j < k {
+                            -0.875
+                        } else {
+                            -0.625
+                        },
+                    );
+                }
+            }
+        }
+        for j in large..n {
+            trip.push(j, j, 1.2);
+            trip.push(j - large, j, -0.25);
+            if j > large {
+                trip.push(j - 1, j, 0.2);
+            }
+        }
+        let mut a = trip.to_csc().unwrap();
+        let mut solver = crate::LuSolver::new(LuOptions {
+            num_threads: 2,
+            btf: crate::BtfMode::Force,
+            precision: PrecisionMode::Fp32Ir,
+            ..Default::default()
+        });
+        solver.factor(&a).unwrap();
+        let b = (0..4 * n)
+            .map(|i| (i as f64 * 0.7).sin())
+            .collect::<Vec<_>>();
+        for pass in 0..2 {
+            if pass != 0 {
+                for (p, value) in a.values.iter_mut().enumerate() {
+                    *value *= 1. + 0.01 * (p as f64).cos();
+                }
+                solver.refactor_values(&a.values).unwrap();
+            }
+            assert_eq!(solver.stats().max_btf_block, large);
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+            let x = solver.solve(&b[..n]).unwrap();
+            assert!(a.backward_error(&x, &b[..n]) <= FP32_IR_TARGET_TOL);
+            let x = solver.solve_transpose(&b[..n]).unwrap();
+            assert!(a.transpose().backward_error(&x, &b[..n]) <= FP32_IR_TARGET_TOL);
+            let x = solver.solve_multi_rhs(&b, 4).unwrap();
+            for (x, b) in x.chunks_exact(n).zip(b.chunks_exact(n)) {
+                assert!(a.backward_error(x, b) <= FP32_IR_TARGET_TOL);
+            }
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+        }
+
+        // Two columns in the large block become identical in FP32 only.
+        // Confirm with a fresh FP64 factorization of the entire BTF.
+        let original = a.values.clone();
+        for j in 0..n {
+            for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                let i = a.row_idx[p];
+                if i < 2 || j < 2 {
+                    a.values[p] = if i < 2 && j < 2 {
+                        if i == 1 && j == 1 { 1. + 1e-10 } else { 1. }
+                    } else {
+                        0.
+                    };
+                }
+            }
+        }
+        solver.refactor_values(&a.values).unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+        let x = solver.solve(&b[..n]).unwrap();
+        assert!(a.backward_error(&x, &b[..n]) <= 1e-12);
+        solver.refactor_values(&original).unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+    }
+
+    #[test]
+    fn block_ir_keeps_a_usable_factor_under_a_loose_application_tolerance() {
+        let a = build_conv_diff_2d(16, 16, 5.);
+        let n = a.n_cols;
+        let mut solver = crate::LuSolver::new(LuOptions {
+            num_threads: 2,
+            precision: PrecisionMode::Fp32Ir,
+            ir_tol: 1e-4,
+            ..Default::default()
+        });
+        solver.factor(&a).unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+        let b = (0..n * 3)
+            .map(|i| (i as f64 * 0.17).cos())
+            .collect::<Vec<_>>();
+        let x = solver.solve_multi_rhs(&b, 3).unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+        for (x, b) in x.chunks_exact(n).zip(b.chunks_exact(n)) {
+            assert!(a.backward_error(x, b) <= FP32_IR_TARGET_TOL);
+        }
+    }
+
+    #[test]
+    fn mixed_refinement_honors_tolerances_below_fifteen_digits() {
+        let n = 256;
+        let mut t = TripletMatrix::with_capacity(n, n, 3 * n);
+        for j in 0..n {
+            t.push(j, j, 3.8);
+            t.push((j + 1) % n, j, -0.5);
+            t.push((j + n - 1) % n, j, -0.1);
+        }
+        let a = t.to_csc().unwrap();
+        let mut s = crate::LuSolver::analyze_and_factor(
+            &a,
+            LuOptions {
+                num_threads: 2,
+                precision: PrecisionMode::Fp32Ir,
+                btf: crate::BtfMode::Off,
+                ir_tol: 1e-16,
+                ir_max_iters: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b: Vec<_> = (0..n).map(|i| (i as f64 * 1.2).sin()).collect();
+        for t in [false, true] {
+            let x = if t {
+                s.solve_transpose(&b)
+            } else {
+                s.solve(&b)
+            }
+            .unwrap();
+            assert!(s.stats().backward_err <= 1e-16);
+            assert_eq!(s.stats().precision_used, ActualPrecision::Fp32);
+            assert!(
+                (if t {
+                    a.transpose().backward_error(&x, &b)
+                } else {
+                    a.backward_error(&x, &b)
+                }) <= 3e-16
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_precision_accepts_only_the_requested_accuracy() {
+        assert!(fp32_ir_converged(1e-13, 1e-12));
+        assert!(!fp32_ir_converged(1e-13, 1e-14));
+        assert!(!fp32_ir_converged(1e-9, 1e-6));
+        assert!(!fp32_ir_converged(f64::NAN, 1e-12));
+        assert!(fp32_ir_converged(0., 0.));
     }
 
     #[test]

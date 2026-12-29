@@ -18,11 +18,112 @@ from scipy.sparse.linalg import splu
 
 IPARM = {0: 1, 1: 3, 7: 2, 9: 13, 10: 1, 11: 0, 12: 1, 26: 0, 27: 0, 34: 1, 59: 0}
 TIMEOUT = 60.0
+# Keep measurements of a slow native baseline for a separate, paired
+# before/after table. Only full series within TIMEOUT enter the primary
+# PARDISO and SuperLU results. Neither external solver needs an extension.
+VERSION_TIMEOUT = 120.0
 GOLD = 1e-10
 ROOT = Path(__file__).resolve().parent
 CLOCK = time.perf_counter
+MATRIX_HASHES = json.loads((ROOT / "matrix_hashes.json").read_text())
 FIELDS = ["id", "n", "nnz", "mtx_sha256", "solver", "status", "reason",
-          "repeat", "order", "factor_ms", "solve_ms", "total_ms", "eta", "ir_steps"]
+          "repeat", "order", "factor_ms", "solve_ms", "total_ms", "eta", "ir_steps",
+          "analyze_ms", "numeric_ms", "ordering_used", "num_supernodes", "nnz_l", "nnz_u",
+          "flops_factor", "delayed_pivots", "tiny_pivots", "mkl_nnz", "mkl_mflops",
+          "precision_used", "precision_factor", "elapsed_s", "rel_res", "x_inf",
+          "structural_rank", "mkl_perturbed", "superlu_nnz"]
+
+# Diagnostic runs use one untimed warmup and a single observation. Their
+# output is deliberately separate from the complete comparison.
+PROBE = set(filter(None, os.getenv("NLU_PROBE", "").split(",")))
+REPEATS = 1 if PROBE else 3
+
+
+def selected():
+    cases = json.loads((ROOT / "manifest.json").read_text())
+    cases.extend(json.loads((ROOT / "challenges.json").read_text()))
+    if PROBE:
+        cases = [case for case in cases if case[-1] in PROBE]
+        assert len(cases) == len(PROBE), PROBE
+    return cases
+
+
+def solver_root(solver):
+    if solver == "baseline_fp32":
+        return Path("baseline_fp32").resolve()
+    return Path(solver.split("_")[0]).resolve()
+
+
+def native_solver(solver):
+    """Pin the wrapper and library to the exact tree in this worker."""
+    source = solver_root(solver)
+    python = source / "python"
+    path = (source / "target/release/libnative_lu.so").resolve(strict=True)
+    sys.path.insert(0, str(python))
+    import native_lu
+    if not Path(native_lu.__file__).resolve().is_relative_to(python):
+        raise RuntimeError(f"wrong wrapper: {native_lu.__file__}")
+    options = dict(num_threads=1 if solver.endswith("_1t") else 8, lib_path=path,
+                   precision="fp32" if solver.endswith("_fp32") else None)
+    # Load and resolve the shared object before any timed calls. No handle
+    # or worker pool survives the warmup or any timed repetition.
+    with native_lu.NativeLuSolver(**options) as probe:
+        if Path(probe._lib._name).resolve(strict=True) != path:
+            raise RuntimeError(f"wrong library: {probe._lib._name}")
+    return lambda: native_lu.NativeLuSolver(**options)
+
+
+def diagnostics(a, x, b, norm):
+    """Independent per-column normwise error and unscaled diagnostics."""
+    b_inf = np.max(np.abs(b), axis=0)
+    x_inf = np.max(np.abs(x), axis=0)
+    r_inf = np.max(np.abs(a @ x - b), axis=0)
+    den = norm * x_inf + b_inf
+    if not (np.all(np.isfinite(den)) and np.all(den > 0) and np.all(b_inf > 0)):
+        raise ValueError("invalid error denominator")
+    eta = np.max(r_inf / den)
+    rel = np.max(r_inf / b_inf)
+    if not np.isfinite(eta) or not np.isfinite(rel) or eta > GOLD:
+        raise ValueError(f"backward error {eta}, relative residual {rel}, |x| {np.max(x_inf)}")
+    return dict(eta=float(eta), rel_res=float(rel), x_inf=float(np.max(x_inf)))
+
+
+def input_matrix(group, name, kind):
+    from scipy.sparse.csgraph import structural_rank
+    path = Path(name + ".mtx")
+    digest = verify_input(path, group, name)
+    a = mmread(path, spmatrix=True).tocsc()
+    a.sum_duplicates()
+    a.sort_indices()
+    assert a.dtype == (np.complex128 if kind == "complex" else np.float64)
+    assert a.shape[0] == a.shape[1] and np.isfinite(a.data).all()
+    # Full structural rank follows from a zero-free diagonal. Otherwise
+    # test the active pattern, excluding explicitly stored zero entries.
+    rank = a.shape[0]
+    if not np.all(a.diagonal()):
+        active = a.copy()
+        active.eliminate_zeros()
+        rank = int(structural_rank(active))
+    return a, dict(n=a.shape[0], nnz=a.nnz, mtx_sha256=digest, structural_rank=rank)
+
+
+def verify_input(path, group, name):
+    with path.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest != MATRIX_HASHES[f"{group}/{name}"]:
+        raise ValueError(f"unrecognized input {name}: {digest}")
+    return digest
+
+
+def cold_solvers(complex_case):
+    solvers = ["current", "pardiso", "baseline"]
+    if not PROBE:
+        solvers.append("superlu")
+    solvers.append("current_fp32")
+    if not complex_case:
+        solvers.append("baseline_fp32")
+    solvers.append("pardiso_noir")
+    return solvers
 
 
 def mkl():
@@ -34,79 +135,131 @@ def mkl():
     return lib
 
 
-def pardiso(lib, a, b, check=False):
-    assert a.format == "csr" and a.indices.dtype == a.indptr.dtype == np.int32
-    assert a.has_canonical_format and a.data.dtype == b.dtype == np.complex128
-    pt = (ct.c_void_p * 64)()
-    ip = (ct.c_int * 64)()
-    x = np.empty_like(b)
-    perm = np.zeros(len(b), dtype=np.int32)
-    ptr = lambda v: v.ctypes.data_as(ct.c_void_p)
-    integer = lambda i: ct.byref(ct.c_int(i))
-    err = ct.c_int()
-    lib.pardisoinit(pt, integer(13), ip)
-    for k, v in IPARM.items():
-        ip[k] = v
-    ip[26] = int(check)
+class Pardiso:
+    """LP64, full CSR, with one symbolic plan reusable across numeric phases."""
 
-    def call(phase):
-        lib.pardiso(pt, integer(1), integer(1), integer(13), integer(phase),
-                    integer(len(b)), ptr(a.data), ptr(a.indptr), ptr(a.indices),
-                    ptr(perm), integer(1), ip, integer(0), ptr(b), ptr(x), ct.byref(err))
+    def __init__(self, lib, a, check=False):
+        assert a.format == "csr" and a.indices.dtype == a.indptr.dtype == np.int32
+        assert a.has_canonical_format and a.dtype in (np.float64, np.complex128)
+        self.lib, self.a = lib, a
+        self.mtype = 13 if np.iscomplexobj(a) else 11
+        self.pt = (ct.c_void_p * 64)()
+        self.ip = (ct.c_int * 64)()
+        self.perm = np.zeros(a.shape[0], dtype=np.int32)
+        lib.pardisoinit(self.pt, ct.byref(ct.c_int(self.mtype)), self.ip)
+        for k, v in IPARM.items():
+            self.ip[k] = v
+        self.ip[26] = int(check)
+
+    def call(self, phase, b, x):
+        a = self.a
+        assert b.dtype == a.dtype == x.dtype and b.shape == x.shape
+        assert b.flags.f_contiguous and x.flags.f_contiguous and len(b) == a.shape[0]
+        nrhs = 1 if b.ndim == 1 else b.shape[1]
+        ptr = lambda v: v.ctypes.data_as(ct.c_void_p)
+        integer = lambda i: ct.byref(ct.c_int(i))
+        err = ct.c_int()
+        self.lib.pardiso(self.pt, integer(1), integer(1), integer(self.mtype), integer(phase),
+                         integer(len(b)), ptr(a.data), ptr(a.indptr), ptr(a.indices),
+                         ptr(self.perm), integer(nrhs), self.ip, integer(0), ptr(b), ptr(x),
+                         ct.byref(err))
         if err.value:
             raise RuntimeError(f"PARDISO phase {phase} code {err.value}")
 
+
+def pardiso(lib, a, b, check=False, refinement=IPARM[7]):
+    start = CLOCK()
+    factor = Pardiso(lib, a, check)
+    factor.ip[7] = refinement
+    # Validation and factorization do not reference the output vector.
+    x = np.empty_like(b)
     try:
-        start = CLOCK()
-        call(11)
-        call(22)
+        factor.call(11, b, x)
+        analyzed = CLOCK()
+        factor.call(22, b, x)
         factored = CLOCK()
-        call(33)
+        factor.call(33, b, x)
         end = CLOCK()
-        return x, factored - start, end - factored, ip[6]
+        return x, factored - start, end - factored, factor.ip[6], dict(
+            analyze_ms=1000 * (analyzed - start), numeric_ms=1000 * (factored - analyzed),
+            mkl_nnz=factor.ip[17], mkl_mflops=factor.ip[18], mkl_perturbed=factor.ip[13])
     finally:
-        call(-1)
+        factor.call(-1, b, x)
 
 
 def worker(conn, solver, a, b, norm):
     try:
-        if solver == "pardiso":
+        use_mkl = solver in ("pardiso", "pardiso_noir")
+        if use_mkl:
             lib = mkl()
             csr = a.tocsr()
         elif solver != "superlu":
-            source = Path(solver).resolve()
-            sys.path.insert(0, str(source / "python"))
-            os.environ["NATIVE_LU_LIB"] = str(source / "target/release/libnative_lu.so")
-            from native_lu import NativeLuSolver
+            if PROBE:
+                os.environ["NATIVE_LU_PROFILE"] = "1"
+            make_solver = native_solver(solver)
         conn.send("ready")
         while conn.recv():
-            ir = ""
-            if solver == "pardiso":
-                x, factor, solve, ir = pardiso(lib, csr, b.copy())
+            ir, details = "", {}
+            if use_mkl:
+                x, factor, solve, ir, details = pardiso(
+                    lib, csr, b, refinement=0 if solver == "pardiso_noir" else IPARM[7])
             else:
                 start = CLOCK()
                 if solver == "superlu":
                     lu = splu(a)
                 else:
-                    lu = NativeLuSolver(num_threads=8)
+                    lu = make_solver()
                     lu.analyze(len(b), a.indptr, a.indices, a.data)
-                    lu.factor(a.data)
+                    analyzed = CLOCK()
+                    initial = lu.factor(a.data)
                 factored = CLOCK()
                 x = lu.solve(b)
                 end = CLOCK()
                 factor, solve = factored - start, end - factored
+                if solver != "superlu":
+                    stats = lu.stats()
+                    details = {k: stats[k] for k in ("ordering_used", "num_supernodes", "nnz_l", "nnz_u",
+                               "flops_factor", "delayed_pivots", "tiny_pivots")}
+                    details.update(analyze_ms=1000 * (analyzed - start), numeric_ms=1000 * (factored - analyzed),
+                                   precision_factor=initial.get("precision_used", ""),
+                                   precision_used=stats.get("precision_used", ""))
+                    ir = stats.ir_iters
+                    lu.close()
+                else:
+                    details = dict(superlu_nnz=lu.nnz)
                 del lu
-            den = norm * np.max(np.abs(x)) + np.max(np.abs(b))
-            eta = np.max(np.abs(a @ x - b)) / den
-            if not np.isfinite(den) or not np.isfinite(eta) or eta > GOLD:
-                raise ValueError(f"backward error {eta} denominator {den}")
-            conn.send(dict(factor_ms=1000 * factor, solve_ms=1000 * solve,
-                           total_ms=1000 * (factor + solve), eta=eta, ir_steps=ir))
+            conn.send(dict(factor_ms=1000 * factor, solve_ms=1000 * solve, total_ms=1000 * (factor + solve),
+                           ir_steps=ir, **diagnostics(a, x, b, norm), **details))
     except Exception as e:
         conn.send(f"{type(e).__name__} {str(e)[:200]}")
 
 
-def measure(a, solvers):
+def worker_setup(target, conn, solver, a, b, norm):
+    # A library's auxiliary preprocessing may use host concurrency.
+    # Pin all scalar circuit workers to exactly the same core.
+    try:
+        cpus = os.sched_getaffinity(0)
+        if solver == "klu" or solver.endswith("_1t"):
+            cpus = {min(cpus)}
+            os.sched_setaffinity(0, cpus)
+        if os.sched_getaffinity(0) != cpus:
+            raise RuntimeError(f"worker affinity {os.sched_getaffinity(0)} != {cpus}")
+        os.environ["NATIVE_LU_THREADS"] = str(len(cpus))
+    except Exception as exc:
+        conn.send(f"worker affinity: {exc}")
+        return
+    target(conn, solver, a, b, norm)
+
+
+def receive(conn, proc):
+    try:
+        return conn.recv()
+    except EOFError as exc:
+        proc.join(1)
+        raise RuntimeError(f"solver exited without a result, exitcode={proc.exitcode}") from exc
+
+
+def measure(a, solvers, target=worker):
     # The RHS is independent of A, including for rank-deficient controls.
     rng = np.random.default_rng(130)
     b = rng.standard_normal(a.shape[0])
@@ -115,48 +268,69 @@ def measure(a, solvers):
     norm = np.max(abs(a).sum(axis=1))
     ctx = mp.get_context("fork")
     active = {}
-    remaining = dict.fromkeys(solvers, TIMEOUT)
-    for name in solvers:
-        parent, child = ctx.Pipe()
-        p = ctx.Process(target=worker, args=(child, name, a, b, norm), daemon=True)
-        p.start()
-        child.close()
-        active[name] = (parent, p)
-    for rep in range(-1, 3):
-        offset = (rep + 1) % len(solvers)
-        for order, name in enumerate(solvers[offset:] + solvers[:offset]):
-            if name not in active:
-                continue
+    budgets = {s: VERSION_TIMEOUT if target is worker and s in ("baseline", "current") and np.iscomplexobj(a)
+               else TIMEOUT for s in solvers}
+    remaining = budgets.copy()
+    def close(name):
+        conn, proc = active.pop(name)
+        conn.close()
+        if proc.is_alive():
+            proc.kill()
+        proc.join()
+        proc.close()
+
+    try:
+        # Worker setup includes sparse-format conversion and dynamic loader
+        # initialization. Finish it for every solver before the first warmup.
+        for name in solvers:
+            parent, child = ctx.Pipe()
+            p = ctx.Process(target=worker_setup, args=(target, child, name, a, b, norm), daemon=True)
+            p.start()
+            child.close()
+            active[name] = (parent, p)
+        for order, name in enumerate(solvers):
             conn, proc = active[name]
-            row = dict(solver=name, repeat=rep, order=order)
             try:
-                if rep == -1:
-                    if not conn.poll(30):
-                        raise TimeoutError("setup")
-                    msg = conn.recv()
-                    if msg != "ready":
-                        raise RuntimeError(msg)
-                start = CLOCK()
-                conn.send(True)
-                if not conn.poll(remaining[name]):
-                    raise TimeoutError("60 s total")
-                data = conn.recv()
-                remaining[name] -= CLOCK() - start
-                if isinstance(data, str):
-                    raise RuntimeError(data)
-                yield dict(row, status="gold", **data)
-                if rep < 2:
-                    continue
-                conn.send(False)
-                proc.join(2)
-            except TimeoutError as e:
-                yield dict(row, status="timeout", reason=str(e))
+                if not conn.poll(45):
+                    raise TimeoutError("setup")
+                msg = receive(conn, proc)
+                if msg != "ready":
+                    raise RuntimeError(msg)
             except Exception as e:
-                yield dict(row, status="error", reason=f"{type(e).__name__} {e}")
-            if proc.is_alive():
-                proc.kill()
-            proc.join()
-            del active[name]
+                close(name)
+                yield dict(solver=name, repeat=-1, order=order, status="error",
+                           reason=f"worker setup: {type(e).__name__} {e}")
+        for rep in range(-1, REPEATS):
+            offset = (rep + 1) % len(solvers)
+            for order, name in enumerate(solvers[offset:] + solvers[:offset]):
+                if name not in active:
+                    continue
+                conn, proc = active[name]
+                row = dict(solver=name, repeat=rep, order=order)
+                try:
+                    start = CLOCK()
+                    conn.send(True)
+                    if not conn.poll(remaining[name]):
+                        raise TimeoutError(f"{budgets[name]:g} s total")
+                    data = receive(conn, proc)
+                    remaining[name] -= CLOCK() - start
+                    if isinstance(data, str):
+                        raise RuntimeError(data)
+                    if remaining[name] < 0:
+                        raise TimeoutError(f"{budgets[name]:g} s total")
+                    yield dict(row, status="gold", elapsed_s=budgets[name] - remaining[name], **data)
+                    if rep < REPEATS - 1:
+                        continue
+                    conn.send(False)
+                    proc.join(2)
+                except TimeoutError as e:
+                    yield dict(row, status="timeout", reason=str(e))
+                except Exception as e:
+                    yield dict(row, status="error", reason=f"{type(e).__name__} {e}")
+                close(name)
+    finally:
+        for name in list(active):
+            close(name)
 
 
 def smoke():
@@ -186,7 +360,7 @@ def save(path, uri):
     if uri:
         for attempt in range(3):
             try:
-                sp.run(["gcloud", "storage", "cp", str(path), uri + "/" + path.name],
+                sp.run(["gcloud", "storage", "cp", str(path), uri.rstrip("/") + "/" + path.name],
                        check=True, timeout=60)
                 return
             except sp.SubprocessError:
@@ -195,11 +369,42 @@ def save(path, uri):
                 time.sleep(2)
 
 
-def run(arch, uri):
-    cases = json.loads((ROOT / "manifest.json").read_text())
-    assert len(os.sched_getaffinity(0)) == 8
-    out = Path(f"results_complex_{arch}.csv")
-    meta = Path(f"bench_env_complex_{arch}.json")
+def binary_info():
+    # Keep runtime introspection in a separate process. Timed workers
+    # should never inherit any library handles from their parent.
+    result = {}
+    for solver in ("current", "baseline", "baseline_fp32"):
+        path = (solver_root(solver) / "target/release/libnative_lu.so").resolve(strict=True)
+        lib = ct.CDLL(str(path))
+        lib.native_lu_version.restype = ct.c_char_p
+        lib.native_lu_simd_level.restype = ct.c_int32
+        with path.open("rb") as f:
+            sha = hashlib.file_digest(f, "sha256").hexdigest()
+        result[solver] = dict(version=lib.native_lu_version().decode(),
+                              simd=lib.native_lu_simd_level(), sha256=sha)
+    print(json.dumps(result))
+
+
+def assigned_cores():
+    cpus = sorted(os.sched_getaffinity(0))
+    topology = sp.check_output(["lscpu", "-p=CPU,CORE,SOCKET"], text=True)
+    physical = {}
+    for line in topology.splitlines():
+        if line and not line.startswith("#"):
+            cpu, core, socket = map(int, line.split(","))
+            physical[cpu] = (socket, core)
+    if len(cpus) != 8 or len({physical[c] for c in cpus}) != 8:
+        raise RuntimeError("eight distinct physical cores required")
+    return cpus, [[c, *physical[c]] for c in cpus]
+
+
+def environment():
+    cpus, topology = assigned_cores()
+    builds = json.loads(sp.check_output([sys.executable, __file__, "binaries"], text=True))
+    for label, item in builds.items():
+        expected = "1.3.0-alpha.1" if label == "current" else "1.3.0"
+        if item["version"] != expected or item["simd"] != 2:
+            raise RuntimeError(f"{label} version or SIMD mismatch {item}")
     test = sp.run([sys.executable, __file__, "smoke"], stderr=sp.STDOUT,
                   stdout=sp.PIPE, text=True, env=dict(os.environ, MKL_VERBOSE="1"))
     print(test.stdout[-1500:], flush=True)
@@ -207,14 +412,28 @@ def run(arch, uri):
     if "MKL_VERBOSE" not in test.stdout or "NThr:8" not in test.stdout or "2026.3" not in test.stdout:
         raise RuntimeError("Unexpected oneMKL runtime or thread count")
     env = dict(platform=platform.platform(), cpu=sp.check_output(["lscpu"], text=True),
-               affinity=sorted(os.sched_getaffinity(0)), python=sys.version, scipy=scipy.__version__,
+               affinity=cpus, cpu_socket_core=topology, binaries=builds,
+               python=sys.version, scipy=scipy.__version__,
                numpy=np.__version__, mkl_smoke=test.stdout, mtype=13, iparm=IPARM,
-               native_lu="1.3.0", baseline="fe87b8a", source_sha256=Path("source.sha").read_text().strip(),
+               native_lu="1.3.0-alpha.1", baseline="a0e182e", mtype_real=11, repeats=REPEATS,
+               baseline_fp32="a0e182e without MXCSR guard",
+               source_sha256=Path("source.sha").read_text().split()[0], pardiso_noir_iparm={**IPARM, 7: 0},
                rustc=sp.check_output(["rustc", "-V"], text=True).strip(),
                variables={k: os.getenv(k) for k in ("RUSTFLAGS", "MKL_NUM_THREADS", "OMP_NUM_THREADS",
                           "OPENBLAS_NUM_THREADS", "MKL_DYNAMIC", "MKL_VERBOSE", "OMP_WAIT_POLICY")},
                image="dl-labs-bench-v1", machine=os.environ["MACHINE"], zone=os.environ["ZONE"],
-               start_utc=time.strftime("%FT%TZ", time.gmtime()), timeout_s=TIMEOUT, gold=GOLD)
+               start_utc=time.strftime("%FT%TZ", time.gmtime()), timeout_s=TIMEOUT,
+               version_timeout_s=VERSION_TIMEOUT, gold=GOLD)
+    return env
+
+
+def run(arch, uri):
+    cases = selected()
+    assert len(os.sched_getaffinity(0)) == 8
+    suite = "probe" if PROBE else "alpha"
+    out = Path(f"results_{suite}_{arch}.csv")
+    meta = Path(f"bench_env_{suite}_{arch}.json")
+    env = environment()
     meta.write_text(json.dumps(env, indent=2) + "\n")
     save(meta, uri)
     with out.open("w", newline="") as file:
@@ -224,15 +443,9 @@ def run(arch, uri):
             base = dict(id=f"{group}/{name}")
             print(base["id"], flush=True)
             try:
-                path = Path(name + ".mtx")
-                with path.open("rb") as f:
-                    base["mtx_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
-                a = mmread(path).tocsc()
-                a.sum_duplicates()
-                a.sort_indices()
-                assert np.iscomplexobj(a) == (kind == "complex") and a.shape[0] == a.shape[1]
-                base.update(n=a.shape[0], nnz=a.nnz)
-                solvers = ["current", "pardiso", "superlu"] if kind == "complex" else ["current", "baseline"]
+                a, info = input_matrix(group, name, kind)
+                base.update(info)
+                solvers = cold_solvers(kind == "complex")
                 for result in measure(a, solvers):
                     print(result, flush=True)
                     writer.writerow(dict(base, **result))
@@ -253,24 +466,30 @@ def download():
     def fetch(case):
         _, group, name = case
         dest = Path(name + ".mtx")
+        if dest.exists():
+            verify_input(dest, group, name)
+            return
         tmp = Path(name + ".tmp")
+        archive = Path(name + ".tgz")
         for host in ("sparse.tamu.edu/MM", "sparse-files.engr.tamu.edu/MM",
                      "sparse.tamu.edu/MM"):
             try:
                 sp.run(["curl", "-fsSL", "--max-time", "180", "--retry", "1",
-                        f"https://{host}/{group}/{name}.tar.gz", "-o", name + ".tgz"], check=True)
+                        f"https://{host}/{group}/{name}.tar.gz", "-o", archive], check=True)
                 with tmp.open("wb") as stream:
-                    sp.run(["tar", "-xzOf", name + ".tgz", f"{name}/{name}.mtx"],
-                           stdout=stream, check=True)
+                    sp.run(["tar", "-xzOf", archive, f"{name}/{name}.mtx"], stdout=stream, check=True)
+                verify_input(tmp, group, name)
                 tmp.rename(dest)
-                Path(name + ".tgz").unlink()
                 return
             except Exception as exc:
                 print(str(exc), flush=True)
-        Path(name + ".failed").touch()
+            finally:
+                tmp.unlink(missing_ok=True)
+                archive.unlink(missing_ok=True)
+        raise RuntimeError(f"unable to retrieve a verified input for {group}/{name}")
 
     with ThreadPoolExecutor(4) as executor:
-        list(executor.map(fetch, json.loads((ROOT / "manifest.json").read_text())))
+        list(executor.map(fetch, selected()))
 
 
 if __name__ == "__main__":
@@ -278,5 +497,7 @@ if __name__ == "__main__":
         download()
     elif sys.argv[1] == "smoke":
         smoke()
+    elif sys.argv[1] == "binaries":
+        binary_info()
     else:
         run(*sys.argv[1:])

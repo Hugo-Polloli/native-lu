@@ -280,7 +280,8 @@ def build_wheel(
 ) -> Path:
     py_ver = parse_pyproject_version(repo_root / "pyproject.toml")
     cargo_ver = parse_cargo_version(repo_root / "Cargo.toml")
-    if py_ver != cargo_ver:
+    # Cargo uses SemVer and wheel filenames use PEP 440.
+    if py_ver != cargo_ver.replace("-alpha.", "a"):
         raise ValueError(f"Version mismatch: pyproject.toml={py_ver} != Cargo.toml={cargo_ver}")
 
     pkg_dir = repo_root / "python" / "native_lu"

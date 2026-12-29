@@ -1,7 +1,7 @@
 use native_lu::ffi::*;
 use native_lu::{
-    BtfMode, C64 as Z, ComplexCscMatrix as A, ComplexLuSolver as Solver, ComplexOp as Op,
-    LuOptions, OrderingStrategy, ScalingMode,
+    ActualPrecision, BtfMode, C64 as Z, ComplexCscMatrix as A, ComplexLuSolver as Solver,
+    ComplexOp as Op, LuOptions, OrderingStrategy, PrecisionMode, ScalingMode,
 };
 use std::ptr::null;
 fn check(a: &A, s: &mut Solver) {
@@ -192,6 +192,20 @@ fn unscaled_triangular_and_singleton_guard() {
     assert_eq!(solver.stats().tiny_pivots, 1);
 }
 #[test]
+fn failed_complex_solve_clears_the_last_success() {
+    let a = A::new(1, 1, vec![0, 1], vec![0], vec![Z::new(0.25, 0.)]).unwrap();
+    let mut solver = Solver::analyze_and_factor(&a, opts()).unwrap();
+    assert_eq!(solver.solve(&[Z::ONE]).unwrap()[0], Z::new(4., 0.));
+    assert!(solver.solve(&[Z::new(f64::MAX, 0.)]).is_err());
+    let stats = solver.stats();
+    assert_eq!(stats.solve_ms, 0.);
+    assert_eq!(stats.backward_err, f64::INFINITY);
+    assert_eq!((stats.ir_iters, stats.gmres_inner_iters), (0, 0));
+    assert_eq!(solver.solve(&[Z::ONE]).unwrap()[0], Z::new(4., 0.));
+    assert_eq!(solver.stats().backward_err, 0.);
+}
+
+#[test]
 fn extreme_division_and_scaling() {
     // A naive d/c rounds to zero here, losing a representable real quotient.
     let z = Z::new(0., 2f64.powi(1000)) / Z::new(2f64.powi(600), 2f64.powi(-600));
@@ -237,6 +251,7 @@ fn concurrent_abi_alias_and_duplicates() {
                 let p = [0i64, 2];
                 let r = [0i64, 0];
                 let opts = NativeLuOptions {
+                    precision: NATIVE_LU_PRECISION_FP32_IR,
                     num_threads: 1,
                     ..Default::default()
                 };
@@ -244,11 +259,50 @@ fn concurrent_abi_alias_and_duplicates() {
                     native_lu_z_analyze_i64(1, 2, p.as_ptr(), r.as_ptr(), null(), &opts, &mut h),
                     0
                 );
+                let mut precision = -99;
+                assert_eq!(native_lu_z_factor_precision(h, &mut precision), 0);
+                assert_eq!(precision, NATIVE_LU_PRECISION_NOT_FACTORED);
                 assert_eq!(native_lu_z_factor(h, v.as_ptr()), 0);
+                assert_eq!(native_lu_z_factor_precision(h, &mut precision), 0);
+                assert!(matches!(
+                    precision,
+                    NATIVE_LU_PRECISION_FP64_FALLBACK | NATIVE_LU_PRECISION_FP32_IR
+                ));
+                assert_eq!(
+                    native_lu_z_factor_precision(h, std::ptr::null_mut()),
+                    NATIVE_LU_ERR_INVALID_ARGS
+                );
                 let mut b = Z::new(1., -1.);
                 assert_eq!(native_lu_z_solve_adjoint(h, &b, &mut b), 0);
                 assert_eq!(b, Z::ONE);
                 assert_eq!(native_lu_z_solve_multi(h, 1, 9, &b, &mut b), -1);
+                for (width, expected) in [(0, 0), (-1, NATIVE_LU_ERR_INVALID_ARGS)] {
+                    assert_eq!(
+                        native_lu_z_solve_multi(h, width, 2, null(), std::ptr::null_mut()),
+                        expected
+                    );
+                }
+                // Reject a bad U buffer before touching L.
+                let mut lp = [-1i64; 2];
+                let mut lr = [-1i64; 1];
+                let mut lv = [Z::ZERO; 1];
+                let mut up = [-1i64; 2];
+                let mut ur = [-1i64; 1];
+                assert_eq!(
+                    native_lu_z_extract_lu_csc(
+                        h,
+                        lp.as_mut_ptr(),
+                        lr.as_mut_ptr(),
+                        lv.as_mut_ptr(),
+                        up.as_mut_ptr(),
+                        ur.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ),
+                    NATIVE_LU_ERR_INVALID_ARGS
+                );
+                assert_eq!(lp, [-1, -1]);
+                assert_eq!(lr, [-1]);
+                assert_eq!(lv, [Z::ZERO]);
                 assert_eq!(
                     native_lu_z_refactor(h, [Z::new(3., f64::NAN); 2].as_ptr()),
                     -1
@@ -325,6 +379,233 @@ fn numerical_delays_cross_supernode_boundaries() {
     .unwrap();
     assert!(s.stats().delayed_pivots > 0);
     check(&a, &mut s);
+}
+
+#[test]
+fn many_rhs_across_symmetric_and_general_refactors() {
+    // One dense separator and many smaller supernodes. Column 33 starts a
+    // partial batch. All unknowns are independent across right-hand sides.
+    let n = 269usize;
+    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..n {
+        for i in j..n {
+            if i > j + 2 && j < 62 && i != j + 109 {
+                continue;
+            }
+            let z = if i == j {
+                Z::new(4., 0.7)
+            } else {
+                Z::new(
+                    0.01 * ((i * 23 + j) as f64).cos(),
+                    0.003 * ((i + 17 * j) as f64).sin(),
+                )
+            };
+            r.push(i);
+            c.push(j);
+            v.push(z);
+            if i != j {
+                r.push(j);
+                c.push(i);
+                v.push(z);
+            }
+        }
+    }
+    let mut a = A::from_triplets(n, n, &r, &c, &v).unwrap();
+    let mut s = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            scaling: ScalingMode::None,
+            ordering: OrderingStrategy::Natural,
+            btf: BtfMode::Off,
+            ir_max_iters: 0,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let original_flops = s.stats().flops_factor;
+    let original = a.values[1];
+    for (delta, nrhs) in [(Z::ZERO, 37), (Z::new(0.4, -0.5), 9), (Z::ZERO, 4)] {
+        a.values[1] = original + delta;
+        s.refactor_values(&a.values).unwrap();
+        if delta != Z::ZERO {
+            assert!(s.stats().flops_factor > original_flops * 1.8);
+        } else {
+            assert_eq!(s.stats().flops_factor, original_flops);
+        }
+        let expected: Vec<_> = (0..n * nrhs)
+            .map(|p| Z::new(((p * p + 1) as f64).sin(), ((p * 3 + 13) as f64).cos()))
+            .collect();
+        for op in [Op::N, Op::T, Op::H] {
+            let mut b = vec![Z::ZERO; n * nrhs];
+            for (x, rhs) in expected.chunks(n).zip(b.chunks_mut(n)) {
+                for j in 0..n {
+                    for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                        let (i, z) = (a.row_idx[p], a.values[p]);
+                        match op {
+                            Op::N => rhs[i] += z * x[j],
+                            Op::T => rhs[j] += z * x[i],
+                            Op::H => rhs[j] += z.conj() * x[i],
+                        }
+                    }
+                }
+            }
+            let actual = s.solve_multi_rhs_op(&b, nrhs, op).unwrap();
+            assert!(s.stats().backward_err < 1e-13);
+            for (p, (&x, &y)) in expected.iter().zip(&actual).enumerate() {
+                assert!((x - y).norm() < 1e-12, "{op:?} {p}: {x:?} vs {y:?}");
+            }
+        }
+    }
+}
+
+fn coupled_dense(n: usize) -> A {
+    let (mut row, mut col, mut val) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..n {
+        for i in 0..n {
+            row.push(i);
+            col.push(j);
+            val.push(if i == j {
+                Z::new(4.0, -0.5)
+            } else {
+                Z::new(0.01 * ((i * j + 2) as f64).cos(), -0.001)
+            });
+        }
+    }
+    A::from_triplets(n, n, &row, &col, &val).unwrap()
+}
+
+#[test]
+fn roundoff_symmetric_rechecks_full_values_after_refactor() {
+    let mut a = coupled_dense(129);
+    let mut solver = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            btf: BtfMode::Off,
+            ordering: OrderingStrategy::Natural,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let symmetric_cost = solver.stats().flops_factor;
+    let pos = a.col_ptr[1];
+    let orig = a.values[pos];
+    for change in [f64::EPSILON, 0.125, -f64::EPSILON, 0.] {
+        a.values[pos] = orig + Z::new(0., change);
+        solver.refactor_values(&a.values).unwrap();
+        if change.abs() <= f64::EPSILON {
+            assert_eq!(solver.stats().flops_factor, symmetric_cost);
+        } else {
+            assert!(solver.stats().flops_factor > 1.8 * symmetric_cost);
+        }
+        check(&a, &mut solver);
+    }
+}
+
+#[test]
+fn complex_mixed_refinement_and_rank_guard() {
+    let opts = LuOptions {
+        precision: PrecisionMode::Fp32Ir,
+        btf: BtfMode::Off,
+        scaling: ScalingMode::None,
+        ordering: OrderingStrategy::Natural,
+        ..opts()
+    };
+    let mut a = coupled_dense(253);
+    a.values[1] += Z::new(0.1, 0.125);
+    let mut s = Solver::analyze_and_factor(&a, opts.clone()).unwrap();
+    assert_eq!(s.stats().precision_used, ActualPrecision::Fp32);
+    check(&a, &mut s);
+    assert_eq!(s.stats().precision_used, ActualPrecision::Fp32);
+    assert!(s.stats().ir_iters > 0);
+    // Columns that differ below the FP32 rounding threshold must use
+    // double precision to decide rank. Then restore the original values.
+    let mut v = a.values.clone();
+    let n = a.n();
+    v.copy_within(..n, n);
+    v[n + 1] += Z::from(2e-10);
+    s.refactor_values(&v).unwrap();
+    assert_eq!(s.stats().precision_used, ActualPrecision::Fp64Fallback);
+    let b = vec![Z::ONE; n];
+    s.solve(&b).unwrap();
+    assert!(s.stats().backward_err < 1e-12);
+    v.copy_within(..n, n);
+    assert!(s.refactor_values(&v).is_err());
+    assert!(!s.is_factored());
+    assert_eq!(s.stats().nnz_l + s.stats().nnz_u, 0);
+    assert_eq!(s.stats().factor_ms, 0.);
+    assert_eq!(s.stats().solve_ms, 0.);
+    assert_eq!(s.stats().n, n);
+    s.refactor_values(&a.values).unwrap();
+    assert_eq!(s.stats().precision_used, ActualPrecision::Fp32);
+    check(&a, &mut s);
+    // A tolerance that cannot be met forces one fresh full precision
+    // factorization, even after several successful FP32 solves.
+    let mut tight = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            ir_tol: 0.,
+            ir_max_iters: 1,
+            use_gmres_ir: false,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(tight.stats().precision_used, ActualPrecision::Fp32);
+    tight.solve(&b).unwrap();
+    assert_eq!(tight.stats().precision_used, ActualPrecision::Fp64Fallback);
+    check(&a, &mut tight);
+    tight.refactor_values(&a.values).unwrap();
+    assert_eq!(tight.stats().precision_used, ActualPrecision::Fp64Fallback);
+    tight.analyze(&a).unwrap();
+    tight.factor(&a).unwrap();
+    assert_eq!(tight.stats().precision_used, ActualPrecision::Fp32);
+    let mut loose = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            ir_tol: 1e-3,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    loose.solve(&b).unwrap();
+    assert!(loose.stats().ir_iters > 0);
+    assert!(loose.stats().backward_err <= 1e-12);
+    assert_eq!(loose.stats().precision_used, ActualPrecision::Fp32);
+    let mut no_ir = Solver::analyze_and_factor(
+        &a,
+        LuOptions {
+            ir_max_iters: 0,
+            ..opts
+        },
+    )
+    .unwrap();
+    assert_eq!(no_ir.stats().precision_used, ActualPrecision::Fp64Fallback);
+    check(&a, &mut no_ir);
+}
+
+#[test]
+fn mixed_precision_extreme_entries_retry_without_losing_rank() {
+    let a = coupled_dense(83);
+    for scale in [1e-150, 1e150] {
+        let mut scaled = a.clone();
+        scaled.values.iter_mut().for_each(|z| *z = *z * scale);
+        let mut solver = Solver::analyze_and_factor(
+            &scaled,
+            LuOptions {
+                btf: BtfMode::Off,
+                precision: PrecisionMode::Fp32Ir,
+                ordering: OrderingStrategy::Natural,
+                scaling: ScalingMode::None,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+        check(&scaled, &mut solver);
+        solver.refactor_values(&a.values).unwrap();
+        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+        check(&a, &mut solver);
+    }
 }
 
 #[test]

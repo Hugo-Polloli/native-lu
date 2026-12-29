@@ -284,8 +284,34 @@ fn analyze_symbolic_impl(
     let ord_parent = build_sym_etree_permuted_par(mat, row_to_col, &ord_inv_perm, threads);
     laps.lap("etree");
 
+    let (post_parent, postorder_perm, inv_postorder_perm) = compose_postorder(ord_p, &ord_parent);
+    laps.lap("postorder");
+
+    // 3. Build postordered lower-triangular pattern of P_m A + (P_m A)^T in compact u32
+    //    (zero per-column sorting) and exact pattern symmetry.
+    let (lower_col_ptr, lower_row_u32, marker, pattern_symmetry) =
+        build_postordered_lower_aat_u32_and_symmetry(mat, row_to_col, &inv_postorder_perm, threads);
+    laps.lap("lower_pattern");
+
+    let envelope = SymbolicEnvelope::new(
+        post_parent,
+        postorder_perm,
+        inv_postorder_perm,
+        lower_col_ptr,
+        lower_row_u32,
+        pattern_symmetry,
+    );
+    laps.lap("col_counts");
+    envelope.finish(mat, supernode_relax, Some(marker), laps)
+}
+
+fn compose_postorder(
+    ord_p: &[usize],
+    ord_parent: &[usize],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let n = ord_p.len();
     // 2. Postorder the elimination tree and compose combined permutation in O(n).
-    let (post, inv_post) = postorder_etree(&ord_parent);
+    let (post, inv_post) = postorder_etree(ord_parent);
     let mut postorder_perm = vec![0usize; n];
     let mut inv_postorder_perm = vec![0usize; n];
     let mut post_parent = vec![NO_PARENT; n];
@@ -299,84 +325,328 @@ fn analyze_symbolic_impl(
             post_parent[k] = inv_post[p];
         }
     }
-    laps.lap("postorder");
+    (post_parent, postorder_perm, inv_postorder_perm)
+}
 
-    // 3. Build postordered lower-triangular pattern of P_m A + (P_m A)^T in compact u32
-    //    (zero per-column sorting) and exact pattern symmetry.
-    let (lower_col_ptr, lower_row_u32, marker, pattern_symmetry) =
-        build_postordered_lower_aat_u32_and_symmetry(
-            mat,
-            row_to_col,
-            &inv_postorder_perm,
-            threads,
-        );
-    laps.lap("lower_pattern");
+/// Exact pattern retained when the ordering policy has already evaluated
+/// the fill of a candidate. The same counts drive supernode amalgamation.
+pub(crate) struct SymbolicEnvelope {
+    post_parent: Vec<usize>,
+    postorder_perm: Vec<usize>,
+    inv_postorder_perm: Vec<usize>,
+    lower_col_ptr: Vec<usize>,
+    lower_row_u32: Vec<u32>,
+    pattern_symmetry: f64,
+    col_counts: Vec<usize>,
+}
 
-    // 4. Exact Gilbert-Ng-Peyton symmetric-envelope column counts over compact u32 rows.
-    let id_post: Vec<usize> = (0..n).collect();
-    let col_counts =
-        col_counts_sym_u32(n, &lower_col_ptr, &lower_row_u32, &post_parent, &id_post);
-    laps.lap("col_counts");
-
-    // Guard against catastrophic OOM on huge matrices whose symmetric envelope exceeds ~300M
-    // entries (~2.4 GB FP64) before materializing `snode_row_idx`.
-    let raw_nnz_l: usize = col_counts.iter().fold(0usize, |acc, &c| acc.saturating_add(c));
-    let nnz_a = mat.nnz();
-    if pattern_symmetry < 0.35 && raw_nnz_l > OOM_GUARD_RAW_NNZ {
-        let est_flops = estimate_lu_flops(&col_counts);
-        let max_front_dim = col_counts.iter().copied().max().unwrap_or(0);
-        let col_etree = build_col_etree_permuted(mat, &postorder_perm);
-        return Ok(SymbolicLu {
-            n,
-            num_supernodes: 0,
-            snode_col_ptr: vec![0],
-            col_to_snode: Vec::new(),
-            snode_parent: Vec::new(),
-            snode_children_ptr: vec![0],
-            snode_children: Vec::new(),
-            snode_row_ptr: vec![0],
-            snode_row_idx: Vec::new(),
+impl SymbolicEnvelope {
+    fn new(
+        post_parent: Vec<usize>,
+        postorder_perm: Vec<usize>,
+        inv_postorder_perm: Vec<usize>,
+        lower_col_ptr: Vec<usize>,
+        lower_row_u32: Vec<u32>,
+        pattern_symmetry: f64,
+    ) -> Self {
+        let n = post_parent.len();
+        let id_post: Vec<_> = (0..n).collect();
+        let col_counts =
+            col_counts_sym_u32(n, &lower_col_ptr, &lower_row_u32, &post_parent, &id_post);
+        Self {
+            post_parent,
             postorder_perm,
             inv_postorder_perm,
-            est_nnz_l: raw_nnz_l,
-            est_nnz_u: raw_nnz_l,
-            est_flops,
-            max_front_dim,
+            lower_col_ptr,
+            lower_row_u32,
             pattern_symmetry,
-            assembly_map: AssemblyMap {
-                child_rel_ptr: vec![0],
-                child_rel_idx: Vec::new(),
-            },
-            subtree_flops: Vec::new(),
-            cp_weight: Vec::new(),
-            use_unsym_gp_fallback: true,
-            col_etree_parent: Some(col_etree),
-        });
+            col_counts,
+        }
     }
 
-    // 5. Supernode detection, relaxed amalgamation, front update lists, and AssemblyMap.
-    let tree = build_supernodes(n, &post_parent, &col_counts, supernode_relax);
-    laps.lap("supernodes");
-    let mut sym = build_symbolic_lu_u32(
-        n,
-        nnz_a,
-        pattern_symmetry,
-        postorder_perm,
-        inv_postorder_perm,
-        tree,
-        &lower_col_ptr,
-        &lower_row_u32,
-        Some(marker),
-    );
-
-    laps.lap("fronts_assembly_map");
-    if sym.use_unsym_gp_fallback {
-        sym.col_etree_parent = Some(build_col_etree_permuted(mat, &sym.postorder_perm));
-        laps.lap("col_etree");
+    /// The matched graph is already symmetric and deduplicated. Read each
+    /// upper column directly in pivot order, then its lower half in postorder.
+    /// No transpose, edge bucketing or timestamp-deduplication pass is needed.
+    pub(crate) fn from_graph(ptr: &[usize], row: &[usize], perm: &[usize], symmetry: f64) -> Self {
+        let parent = Self::graph_parent(ptr, row, perm);
+        let (post_parent, postorder_perm, inv_postorder_perm) = compose_postorder(perm, &parent);
+        drop(parent);
+        let (lower_col_ptr, lower_row_u32) =
+            Self::lower(ptr, row, &postorder_perm, &inv_postorder_perm);
+        Self::new(
+            post_parent,
+            postorder_perm,
+            inv_postorder_perm,
+            lower_col_ptr,
+            lower_row_u32,
+            symmetry,
+        )
     }
-    laps.emit("symbolic");
 
-    Ok(sym)
+    fn graph_parent(ptr: &[usize], row: &[usize], perm: &[usize]) -> Vec<usize> {
+        let n = perm.len();
+        let inv = crate::ordering::invert_and_validate_perm(n, perm);
+        let mut parent = vec![NO_PARENT; n];
+        let mut ancestor = vec![NO_PARENT; n];
+        for (k, &old) in perm.iter().enumerate() {
+            for &v in &row[ptr[old]..ptr[old + 1]] {
+                let mut i = inv[v];
+                while i < k {
+                    let next = ancestor[i];
+                    ancestor[i] = k;
+                    if next == NO_PARENT {
+                        parent[i] = k;
+                        break;
+                    }
+                    i = next;
+                }
+            }
+        }
+        parent
+    }
+
+    // Consecutive exact twins form a chain in the elimination tree. The
+    // last member points to the first member of its quotient parent.
+    // Postorder the expanded tree so sibling order uses original sizes.
+    //
+    // Only the first member needs edges to later twins and later groups.
+    // Eliminating it completes a clique on those neighbours, recovering
+    // every omitted edge before its column is reached. The reduced lower
+    // pattern therefore has the same filled columns and assembly maps.
+    pub(crate) fn from_twins(
+        cg: &crate::ordering::CompressedGraph,
+        order: &[usize],
+        expanded: &[usize],
+        symmetry: f64,
+    ) -> Self {
+        let n = cg.n_orig;
+        let quotient = Self::graph_parent(&cg.col_ptr, &cg.row_idx, order);
+        let mut start = Vec::with_capacity(cg.n_comp + 1);
+        start.push(0usize);
+        for &c in order {
+            start.push(start.last().unwrap() + cg.members(c).len());
+        }
+        assert_eq!(start.last(), Some(&n));
+        let mut parent: Vec<_> = (1..=n).collect();
+        for (i, &p) in quotient.iter().enumerate() {
+            parent[start[i + 1] - 1] = if p == NO_PARENT { p } else { start[p] };
+        }
+        let (post_parent, postorder_perm, inv_postorder_perm) =
+            compose_postorder(expanded, &parent);
+        drop(parent);
+        let mut lower_col_ptr = vec![0usize; n + 1];
+        let mut lower_row_u32 = Vec::with_capacity(cg.row_idx.len() + n);
+        let mut j = 0;
+        while j < n {
+            let c = cg.orig_to_comp[postorder_perm[j]];
+            let next = j + cg.members(c).len();
+            debug_assert_eq!(&postorder_perm[j..next], cg.members(c));
+            lower_row_u32.extend(j as u32 + 1..next as u32);
+            for &d in &cg.row_idx[cg.col_ptr[c]..cg.col_ptr[c + 1]] {
+                let first = inv_postorder_perm[cg.members(d)[0]];
+                if first >= next {
+                    lower_row_u32.extend(first as u32..(first + cg.members(d).len()) as u32);
+                }
+            }
+            lower_col_ptr[j + 1..=next].fill(lower_row_u32.len());
+            j = next;
+        }
+        Self::new(
+            post_parent,
+            postorder_perm,
+            inv_postorder_perm,
+            lower_col_ptr,
+            lower_row_u32,
+            symmetry,
+        )
+    }
+
+    fn lower(
+        ptr: &[usize],
+        row: &[usize],
+        postorder_perm: &[usize],
+        inv_postorder_perm: &[usize],
+    ) -> (Vec<usize>, Vec<u32>) {
+        let n = postorder_perm.len();
+        let mut lower_col_ptr = Vec::with_capacity(n + 1);
+        let mut lower_row_u32 = Vec::with_capacity(row.len() / 2);
+        lower_col_ptr.push(0);
+        for (j, &old) in postorder_perm.iter().enumerate() {
+            for &v in &row[ptr[old]..ptr[old + 1]] {
+                let i = inv_postorder_perm[v];
+                if i > j {
+                    lower_row_u32.push(i as u32);
+                }
+            }
+            lower_col_ptr.push(lower_row_u32.len());
+        }
+        (lower_col_ptr, lower_row_u32)
+    }
+
+    // The low-degree prefix already recorded the exact remaining
+    // neighbours of each pivot. Its parent is the earliest remaining
+    // neighbour and its column count is the boundary size plus one.
+    // Append the postordered core, then postorder the combined forest
+    // once to keep whole subtrees contiguous, including prefix children.
+    pub(crate) fn join_prefix(
+        self,
+        ptr: &[usize],
+        row: &[usize],
+        perm: &mut Vec<usize>,
+        active: &[usize],
+        mut boundaries: &[u32],
+    ) -> Self {
+        let start = perm.len();
+        let n = ptr.len() - 1;
+        assert_eq!(n, start + active.len());
+        perm.extend(self.postorder_perm.iter().map(|&i| active[i]));
+        let inv = crate::ordering::invert_and_validate_perm(n, perm);
+        let mut parent = Vec::with_capacity(n);
+        let mut counts = Vec::with_capacity(n);
+        for k in 0..start {
+            let len = boundaries[0] as usize;
+            let boundary = &boundaries[1..=len];
+            let p = boundary
+                .iter()
+                .map(|&u| inv[u as usize])
+                .min()
+                .unwrap_or(NO_PARENT);
+            debug_assert!(p == NO_PARENT || p > k);
+            parent.push(p);
+            counts.push(1 + len);
+            boundaries = &boundaries[1 + len..];
+        }
+        assert!(boundaries.is_empty());
+        parent.extend(
+            self.post_parent
+                .iter()
+                .map(|&p| if p == NO_PARENT { p } else { start + p }),
+        );
+        counts.extend_from_slice(&self.col_counts);
+        let (post_parent, postorder_perm, inv_postorder_perm) = compose_postorder(perm, &parent);
+        let col_counts = postorder_perm.iter().map(|&v| counts[inv[v]]).collect();
+        let (lower_col_ptr, lower_row_u32) =
+            Self::lower(ptr, row, &postorder_perm, &inv_postorder_perm);
+        Self {
+            post_parent,
+            postorder_perm,
+            inv_postorder_perm,
+            lower_col_ptr,
+            lower_row_u32,
+            pattern_symmetry: self.pattern_symmetry,
+            col_counts,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_against(&self, other: &Self) {
+        assert_eq!(self.post_parent, other.post_parent);
+        assert_eq!(self.postorder_perm, other.postorder_perm);
+        assert_eq!(self.inv_postorder_perm, other.inv_postorder_perm);
+        assert_eq!(self.lower_col_ptr, other.lower_col_ptr);
+        assert_eq!(self.lower_row_u32, other.lower_row_u32);
+        assert_eq!(self.col_counts, other.col_counts);
+    }
+
+    pub(crate) fn cost(&self) -> crate::ordering::SymCost {
+        let mut nnz_l = 0;
+        let mut work = 0;
+        let mut max_col = 0;
+        for &c in &self.col_counts {
+            nnz_l += c;
+            work += (c as u128) * (c as u128);
+            max_col = max_col.max(c);
+        }
+        crate::ordering::SymCost {
+            nnz_l,
+            work,
+            max_col,
+        }
+    }
+
+    pub(crate) fn assemble(self, mat: &CscMatrix, opts: &LuOptions) -> Result<SymbolicLu, LuError> {
+        self.finish(mat, opts.supernode_relax, None, Laps::new())
+    }
+
+    fn finish(
+        self,
+        mat: &CscMatrix,
+        supernode_relax: usize,
+        marker: Option<Vec<u32>>,
+        mut laps: Laps,
+    ) -> Result<SymbolicLu, LuError> {
+        let Self {
+            post_parent,
+            postorder_perm,
+            inv_postorder_perm,
+            lower_col_ptr,
+            lower_row_u32,
+            pattern_symmetry,
+            col_counts,
+        } = self;
+        let n = mat.n_cols;
+        // Guard against catastrophic OOM on huge matrices whose symmetric envelope exceeds ~300M
+        // entries (~2.4 GB FP64) before materializing `snode_row_idx`.
+        let raw_nnz_l: usize = col_counts
+            .iter()
+            .fold(0usize, |acc, &c| acc.saturating_add(c));
+        let nnz_a = mat.nnz();
+        if pattern_symmetry < 0.35 && raw_nnz_l > OOM_GUARD_RAW_NNZ {
+            let est_flops = estimate_lu_flops(&col_counts);
+            let max_front_dim = col_counts.iter().copied().max().unwrap_or(0);
+            let col_etree = build_col_etree_permuted(mat, &postorder_perm);
+            return Ok(SymbolicLu {
+                n,
+                num_supernodes: 0,
+                snode_col_ptr: vec![0],
+                col_to_snode: Vec::new(),
+                snode_parent: Vec::new(),
+                snode_children_ptr: vec![0],
+                snode_children: Vec::new(),
+                snode_row_ptr: vec![0],
+                snode_row_idx: Vec::new(),
+                postorder_perm,
+                inv_postorder_perm,
+                est_nnz_l: raw_nnz_l,
+                est_nnz_u: raw_nnz_l,
+                est_flops,
+                max_front_dim,
+                pattern_symmetry,
+                assembly_map: AssemblyMap {
+                    child_rel_ptr: vec![0],
+                    child_rel_idx: Vec::new(),
+                },
+                subtree_flops: Vec::new(),
+                cp_weight: Vec::new(),
+                use_unsym_gp_fallback: true,
+                col_etree_parent: Some(col_etree),
+            });
+        }
+
+        // 5. Supernode detection, relaxed amalgamation, front update lists, and AssemblyMap.
+        let tree = build_supernodes(n, &post_parent, &col_counts, supernode_relax);
+        laps.lap("supernodes");
+        let mut sym = build_symbolic_lu_u32(
+            n,
+            nnz_a,
+            pattern_symmetry,
+            postorder_perm,
+            inv_postorder_perm,
+            tree,
+            &lower_col_ptr,
+            &lower_row_u32,
+            marker,
+        );
+
+        laps.lap("fronts_assembly_map");
+        if sym.use_unsym_gp_fallback {
+            sym.col_etree_parent = Some(build_col_etree_permuted(mat, &sym.postorder_perm));
+            laps.lap("col_etree");
+        }
+        laps.emit("symbolic");
+
+        Ok(sym)
+    }
 }
 
 /// Run symbolic analysis directly from a pre-built symmetric adjacency pattern
@@ -481,6 +751,104 @@ pub fn analyze_from_sym_pattern(
 mod tests {
     use super::*;
     use crate::matrix::TripletMatrix;
+
+    #[test]
+    fn exact_twin_envelope_reproduces_scalar_elimination_and_assembly() {
+        use crate::ordering::compress_graph;
+        // Variable-width dense blocks, disconnected components, unequal
+        // subtree sizes, duplicate closed neighborhoods and a dense hub.
+        for seed in 0..24 {
+            let labels: Vec<usize> = (0..23)
+                .flat_map(|j| std::iter::repeat_n(j, 1 + (7 * j + seed) % 5))
+                .collect();
+            let n = labels.len();
+            let mut a = TripletMatrix::new(n, n);
+            let mut ptr = vec![0usize];
+            let mut row = Vec::new();
+            for (j, &v) in labels.iter().enumerate() {
+                a.push(j, j, 10.);
+                for (i, &u) in labels.iter().enumerate() {
+                    let (p, q) = (u.min(v), u.max(v));
+                    if i != j
+                        && (p == q
+                            || (p < 21 && q < 21 && (p == 0 || (p * 131 + q * 19 + seed) % 7 == 0)))
+                    {
+                        row.push(i);
+                        a.push(i, j, -0.01);
+                    }
+                }
+                ptr.push(row.len());
+            }
+            let a = a.to_csc().unwrap();
+            let cg = compress_graph(n, &ptr, &row);
+            let mut order: Vec<_> = (0..cg.n_comp).collect();
+            order.sort_by_key(|&u| (u * 143 + seed * 79) % 37);
+            let perm = cg.expand_perm(&order);
+            let compressed = SymbolicEnvelope::from_twins(&cg, &order, &perm, 1.);
+            let original = SymbolicEnvelope::from_graph(&ptr, &row, &perm, 1.);
+            assert_eq!(compressed.post_parent, original.post_parent);
+            assert_eq!(compressed.postorder_perm, original.postorder_perm);
+            assert_eq!(compressed.inv_postorder_perm, original.inv_postorder_perm);
+            assert_eq!(compressed.col_counts, original.col_counts);
+            assert!(compressed.lower_row_u32.len() < original.lower_row_u32.len());
+            let opts = LuOptions {
+                supernode_relax: if seed % 2 == 0 { 1 } else { 16 },
+                ..Default::default()
+            };
+            let x = compressed.assemble(&a, &opts).unwrap();
+            let y = original.assemble(&a, &opts).unwrap();
+            assert_eq!(x.snode_col_ptr, y.snode_col_ptr);
+            assert_eq!(x.snode_parent, y.snode_parent);
+            assert_eq!(x.snode_row_ptr, y.snode_row_ptr);
+            assert_eq!(x.snode_row_idx, y.snode_row_idx);
+            assert_eq!(x.assembly_map, y.assembly_map);
+        }
+    }
+
+    #[test]
+    fn retained_fill_probe_matches_fresh_symbolic_analysis() {
+        let n = 8201;
+        let mut trip = TripletMatrix::new(n, n);
+        let mut m = MatchingResult::identity(n);
+        for j in 0..n {
+            m.col_to_row[j] = (j + 1) % n;
+            m.row_to_col[(j + 1) % n] = j;
+            trip.push((j + 1) % n, j, 4.);
+            trip.push((j + 2) % n, j, -1.);
+            if j % 3 == 0 {
+                trip.push(j, j, -0.5);
+            }
+            if j > 1 {
+                trip.push(1, j, 0.125);
+            }
+        }
+        let a = trip.to_csc().unwrap();
+        let opts = LuOptions {
+            num_threads: 2,
+            ..LuOptions::default()
+        };
+        let mut probe = None;
+        let ord = crate::ordering::compute_ordering_for_analysis(
+            &a,
+            Some(&m.row_to_col),
+            opts.ordering,
+            2,
+            None,
+            None,
+            &mut probe,
+        );
+        let cached = probe.unwrap().assemble(&a, &opts).unwrap();
+        let fresh = analyze_symbolic(&a, Some(&m), &ord.perm_c, &opts).unwrap();
+        assert_eq!(cached.postorder_perm, fresh.postorder_perm);
+        assert_eq!(cached.inv_postorder_perm, fresh.inv_postorder_perm);
+        assert_eq!(cached.snode_col_ptr, fresh.snode_col_ptr);
+        assert_eq!(cached.snode_parent, fresh.snode_parent);
+        assert_eq!(cached.snode_row_ptr, fresh.snode_row_ptr);
+        assert_eq!(cached.snode_row_idx, fresh.snode_row_idx);
+        assert_eq!(cached.pattern_symmetry, fresh.pattern_symmetry);
+        assert_eq!(cached.assembly_map, fresh.assembly_map);
+        assert_eq!(cached.est_nnz_l, fresh.est_nnz_l);
+    }
 
     #[test]
     fn test_analyze_symbolic_matched_zero_diagonal_restores_symmetry() {

@@ -10,7 +10,7 @@ Build a self-contained wheel (bundling the portable `x86-64` or `aarch64`/`arm64
 
 ```bash
 python scripts/build_wheel.py --out-dir dist
-pip install dist/native_lu-1.3.0-py3-none-*.whl
+pip install dist/native_lu-1.3.0a1-py3-none-*.whl
 ```
 
 Or run directly from a source checkout after `cargo build --release --offline` (`cd python` and start Python).
@@ -39,7 +39,7 @@ For another right-hand side, call `lu.solve(b)` again inside the block. If the v
 
 On cold single-thread rebuilds (`native_lu_rebuild_1t`), SciPy SuperLU is faster on some medium sparse matrices (for example `bayer01` `705 ms` vs `1190 ms` on Ryzen), while reusing the symbolic analysis with `lu.refactor` beats SciPy on every matrix SciPy completed across both sets (SciPy timed out on 2/22 `chem_22` matrices; `386 ms` 1T / `356 ms` 8T on `bayer01`).
 
-## Eight threads against Intel oneMKL PARDISO
+## Earlier real measurements against Intel oneMKL PARDISO
 
 Cold time includes analysis, factorization and one solve in FP64 (`A + F + S`); reuse `T10` is 10 total solves (`A + F + S + 9 * (R + S)`). Each cell gives **geometric mean / summed time ratio (`G` / `W`)** on matrices both solvers passed (`mkl / native_lu`, above `1.00x` favors Native LU).
 
@@ -56,7 +56,7 @@ On all three CPUs Native LU reached GOLD (`<= 1e-12` normwise backward error) on
 
 [Benchmark protocol](BENCHMARK_REPORT.md) · [AMD EPYC Turin (`1.1.0`)](benches/amd_epyc_turin/EPYC_SUMMARY.md) · [Intel Xeon (`1.1.0`)](benches/intel_xeon_8581c/INTEL_SUMMARY.md) · [GCP Axion ARM64 (`1.2.0`)](benches/arm64_axion_c4a/AXION_SUMMARY.md) · [Verification](audit_v10/REDTEAM_REPORT.md) · [Paper (PDF)](paper/main.pdf) · [Provenance](THIRD_PARTY_NOTICES.md)
 
-## Complex systems in 1.3.0
+## Complex systems in 1.3.0-alpha.1
 
 Rust uses `Complex64 { re: f64, im: f64 }`, `ComplexCscMatrix` and `ComplexLuSolver`. Python promotes complex64 matrices to complex128. `lu.solve(b, trans="T")` solves with the transpose and `trans="H"` uses the adjoint. Real factors still solve a complex RHS in two real solves. See [Rust](examples/complex_refactor.rs) and [Python](examples/complex_refactor.py) frequency sweeps.
 
@@ -64,7 +64,13 @@ The C functions in [native_lu.h](include/native_lu.h) use `native_lu_z_*`, a dis
 
 The benchmark CLI detects complex coordinate headers, including symmetric, Hermitian and skew-symmetric storage. For these inputs `--rhs` and `--dump-x` use little-endian pairs of doubles in real, imaginary order. The default generated solution uses the real benchmark signal at i for the real part and at i + 0.5 for the imaginary part. The earlier release benchmarks cover real systems.
 
-### Complex SuiteSparse results
+Use `precision="fp32"` to request a mixed factorization in Python. Complex multifrontal fronts use complex64 arithmetic, then widen their updates and factors. The original complex128 matrix remains available for iterative refinement. A small or unsafe pivot, an unsupported plan or insufficient refinement can lead to full double precision. Check `lu.stats["precision_used"]` after the solve on a SciPy-compatible factor. The C functions `native_lu_factor_precision` and `native_lu_z_factor_precision` expose the same state.
+
+For multiple right-hand sides, pass an array of shape `(n, k)`. The solver groups columns for normal, transpose and adjoint solves and checks convergence separately for each column. It can reuse a real subtree, a transpose-symmetric factor or a Hermitian subtree after checking the current values. [Design and numerical guards](DESIGN.md#analysis-and-factorization-in-130-alpha1) describe those checks and the general LU retry.
+
+Real Auto analysis can skip explicitly stored zeros on large sparse inputs. The caller still passes the original CSC value array. Activating any omitted entry rebuilds the plan on the complete pattern before the solver accepts new factors.
+
+### Complex SuiteSparse baseline at a0e182e
 
 The [23-matrix suite](benches/complex_suitesparse/) measures fresh analysis, factorization and one solve. Native LU and oneMKL 2026.3 PARDISO (`mtype=13`) used eight threads. SciPy 1.18.1 used sequential SuperLU. Each solver had 60 seconds per matrix for one warmup and three interleaved measured runs. A passing series required normwise backward error at most `1e-10` in all four runs.
 
@@ -97,15 +103,13 @@ Authorship: the solver, tests, scripts and documentation were written by AI codi
 
 ## How It Works
 
-Native LU computes an equilibrated, pivoted sparse LU factorization:
+For a nonsingular real or complex sparse matrix $A$, the general factorization uses
 
 $$P \, (D_r A D_c) \, Q = L \, U$$
 
-where $A \in \mathbb{R}^{n \times n}$ is a general real nonsingular sparse matrix (arbitrary sparsity symmetry, including 100% zero-diagonal circuit and chemical Jacobians), $D_r$ and $D_c$ are positive diagonal row and column equilibration matrices, $P$ combines maximum-product matching with dynamic threshold partial pivoting, $Q$ is a fill-reducing column permutation, $L$ is unit lower triangular, and $U$ is upper triangular.
+The positive diagonal matrices $D_r$ and $D_c$ scale rows and columns. The permutations $P$ and $Q$ account for matching, ordering, pivot choices and delays. $L$ is unit lower triangular and $U$ is upper triangular. The [design notes](DESIGN.md#analysis-and-factorization-in-130-alpha1) describe when a structured or lower-precision factor serves as a preconditioner for refinement on the full input.
 
-`native-lu` combines two factorization engines behind a single automatic dispatcher:
-- Reducible and ultra-sparse graphs (SPICE circuits, chemical process Jacobians, power-grid switching networks) decompose via Dulmage-Mendelsohn Block Triangular Form (BTF) into singletons, small contiguous-arena dense blocks, and Gilbert-Peierls left-looking sparse LU blocks with zero-DFS same-pivot refactorization.
-- Large irreducible and mesh-like graphs (CFD, semiconductor TCAD, FEM, electromagnetics) factor via a parallel bottom-up supernodal rectangular multifrontal engine with inter-nodal delayed pivoting and runtime-dispatched AVX-512 (`24x8` FP64, `48x8` FP32), AVX2 (`8x6` FP64, `16x6` FP32), and ARM64 NEON (`8x8` FP64, `16x8` FP32) BLAS-3 microkernels.
+The dispatcher can split a reducible matrix into block triangular form (BTF). It solves singletons directly and chooses a factorization for each larger diagonal block. Sparse blocks use Gilbert-Peierls LU and can reuse pivot information for numerical updates. Small real blocks can use dense LU. Large irreducible systems can use a parallel multifrontal factorization that passes Schur complements and delayed pivots up an assembly tree.
 
 <details>
 <summary>Architecture diagram and module map</summary>
@@ -128,16 +132,17 @@ flowchart LR
 
 | Module | Role |
 |---|---|
-| `src/types.rs`, `src/matrix.rs` | Public options, stats, error types (`LuError`), 0-based CSC/CSR/Triplet matrices, Matrix Market reader, SpMV, exact `||A||_inf`, and normwise backward error evaluation. |
-| `src/preproc/` | Duff-Koster MC64 Job 5 maximum-product matching and dual scaling (`mc64.rs`: O(nnz) diagonal fast path, ratio-domain Phase 1, lazy per-column log costs, Hopcroft-Karp tight-edge matching, indexed-heap Dijkstra with fallback Ruiz warm-start, Hall dead-row pruning, reusable `Mc64Workspace`); iterative `L_inf` Ruiz equilibration (`equilibrate.rs`). |
-| `src/ordering/` | Iterative stack-safe Tarjan SCC BTF and scaled block extraction (`btf.rs`); pure-Rust COLAMD (`colamd.rs`); AMD on `G(P_m A + (P_m A)^T)` (`amd_aat.rs`); parallel multilevel Nested Dissection (`nd_aat.rs`); identical-adjacency graph compression and automatic selector (`mod.rs`). |
-| `src/symbolic/` | Elimination trees, parallel nnz-balanced edge bucketing (`nnz >= 1,500,000`), postordering, Gilbert-Ng-Peyton column counts (`etree.rs`), and relaxed supernode amalgamation (`supernode.rs`, default `supernode_relax = 16`). |
-| `src/kernel/` | Runtime-dispatched BLIS-packed rectangular GEMM (`gemm_avx512.rs`: AVX-512 `24x8` FP64 and `48x8` FP32 with 8x K-unroll and in-register `8x8` transpose packers; AVX2 `8x6` FP64 and `16x6` FP32; `gemm_neon.rs`: ARM64 NEON `8x8` FP64 and `16x8` FP32; scalar `4x4`); blocked threshold-pivoted panel LU, TRSM, parallel TRSV, and AVX-512 / AVX2 / NEON GEMV in `f64` and `f32` (`dense_lu.rs`). |
-| `src/parallel/` | Lock-free Chase-Lev work-stealing thread pool, bottom-up assembly-tree DAG scheduler, weighted LPT block dispatch, and idle-aware nested 2D intra-front parallelism (`dag_pool.rs`). |
-| `src/numeric/` | KLU-style BTF-first dispatcher (`klu_block.rs`); Gilbert-Peierls sparse LU with zero-DFS `refactor_same_pivots()` (`gp_lu.rs`); parallel bottom-up rectangular multifrontal engine with delayed pivoting, `DirectDense` single-child handoff, and adaptive temporal/non-temporal AVX-512 stores (`multifrontal.rs`, `workspace.rs`); two-level tree-parallel + depth-wavefront forward/backward single-RHS solves (`SolveSchedule`), sequential transpose (`A^T x = b`) and BLAS-3 multi-RHS solves, plus classical IR and DD-GMRES-IR (`solve.rs`); opt-in FP32 multifrontal factorization with scoped MXCSR FTZ/DAZ + FP64 GMRES-IR (`fp32.rs`). |
-| `src/ffi/` | Stable C-ABI v1.0 (`c_api.rs`, `include/native_lu.h`) with 16 exported symbols, `catch_unwind` panic boundaries, thread-local error messages, and 32-bit / 64-bit CSC entry points. |
-| `python/native_lu/` | Zero-copy `ctypes` bindings (`_ffi.py`) and solve-compatible `scipy.sparse.linalg` drop-in (`scipy_dropin.py`: `splu`, `spsolve`, `factorized`, `NativeSuperLU`; explicit `L`/`U` unavailable for BTF/FP32). |
-| `adapters/julia/NativeLU.jl` | Idiomatic Julia `LinearAlgebra` / `SparseArrays` wrapper (`native_lu`, `NativeLU.factorize`, `lu!`, `refactor!`, `ldiv!`, `\`, `transpose(F) \ b`; no `LinearAlgebra.lu` type piracy). |
+| `src/types.rs`, `src/matrix.rs` | Options, statistics, errors, sparse matrix formats and Matrix Market I/O |
+| `src/preproc/` | Maximum-product matching, scaling, dual checks and diagonal probes |
+| `src/ordering/` | Block triangular form, COLAMD, AMD, weighted nested dissection, exact graph twins, lattice checks and partial elimination |
+| `src/symbolic/` | Elimination trees, postorder, column counts, supernodes and assembly maps |
+| `src/kernel/` | Runtime SIMD dispatch for real and complex updates, dense pivoting, triangular solves and batches of right-hand sides |
+| `src/parallel/` | Worker pool, work stealing, dependency scheduling and nested parallel loops |
+| `src/numeric/` | Real block, sparse and multifrontal LU, value changes, triangular solves and iterative refinement |
+| `src/complex/` | Complex panels, symmetry and real-subtree checks, solves on the elimination tree and refinement against the input matrix |
+| `src/ffi/` | Real and complex C entry points, 32-bit and 64-bit indices, thread-local errors and factor precision queries |
+| `python/native_lu/` | NumPy bindings and SciPy-compatible solve interfaces |
+| `adapters/julia/NativeLU.jl` | Julia wrappers for real systems, including refactorization and transpose solves |
 
 </details>
 
@@ -152,6 +157,8 @@ cargo build --release --offline
 # Run unit, BTF/MC64, correctness, FFI, and kernel verification suites
 cargo test --release --offline
 ```
+
+To refresh `SHA256SUMS` after staging new files, run `python scripts/build_release_zip.py --checksums-only`. In a Git checkout this hashes the working copies of all tracked files except the manifest. The command verifies the LF-only output and creates no archive.
 
 Optional host ISA tuning for non-kernel loops (symbolic scatter, triangular solves, scaling):
 
@@ -258,7 +265,7 @@ cl /O2 /Iinclude example.c target\release\native_lu.dll.lib /Fe:example.exe
 
 ### Python / SciPy Drop-In
 
-From `python/` (after `cargo build --release --offline`), `native_lu` wraps `native_lu.dll` / `libnative_lu.so` via standard-library `ctypes` with zero-copy NumPy buffer passing and provides solve-compatible drop-in equivalents for `scipy.sparse.linalg.{splu, spsolve, factorized}` (explicit `.L`/`.U` factor extraction is unavailable for BTF and FP32-IR backends). Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
+After `cargo build --release --offline`, the `python/` package loads the native library with `ctypes`. It can pass aligned NumPy buffers with matching dtype and layout directly. It copies inputs when needed. The SciPy adapter provides `splu`, `spsolve` and `factorized`. Explicit `.L` and `.U` are available for the panel-based complex solver, including widened single-precision factors. Real mixed factors and block triangular plans do not expose them. Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
 
 ```python
 import numpy as np
@@ -434,8 +441,8 @@ AMD Ryzen 7 9800X3D rows below were compiled from the `2f5ce6b` solver source (s
 
 1. **Intel MKL AMD AVX2 dispatch, Intel Xeon verification, and session/determinism disclosures**: On AMD Ryzen 7 9800X3D (Zen 5), Intel MKL dispatches AVX2 (256-bit) kernels on this CPU (`525.2-544.6 GFLOP/s` 8T) whereas `native-lu` executes native Zen 5 AVX-512 (512-bit) kernels (`927.9-1,035.0 GFLOP/s` 8T FP64); in the same quiet-box session across 102 common PASS pairs on the 116-matrix AMD corpus, `native-lu 8T` achieves `1.29x` geomean Total (`1.14x` median, `1.05x` summed wall time at `18.69s vs 19.59s`, summed Solve `2.27x` at `0.54s vs 1.23s`), and `1.56x` geomean Total (`1.52x` median, `1.94x` Solve) across 42 common PASS pairs on the 48-matrix previously held-out file-disjoint validation corpus (`1.57x` vs MKL `iparm[23]=10`; `0` single-refactor exceptions on `native-lu` or MKL in either same-session run, while merged baseline rows have 1 refactor iteration on `15` `faer`, `14` UMFPACK, `11` KLU [`7` PASS], `1` cuDSS on core, and `6` KLU, `5` `faer`, `4` UMFPACK on validation). On Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8C/16T, commit `2f5ce6b`, AVX-512 DGEMM dispatch verified via `MKL_VERBOSE=1` at `614.2-619.6` median / `636.6 GFLOP/s` peak 8T DGEMM, same-session interleaved across all 5 solvers, equal 60 s timeout / strict 3v3 refactor protocol with `0` exceptions), `native-lu 8T` achieved `113/116` GOLD and led MKL `iparm[23]=0` in every phase on core 116 (Cold `G = 1.20x`, `W = 0.96x`, `min(G,W) = 0.96x`, `1.05x` median, `53/102` wins, `1.24x` Solve, summed Solve `1.39x`, Large/Hard `1.02x` Total / `1.31x` Solve; `T10` `G = 1.16x`, `W = 0.95x`, `64/102` wins) and beat MKL on BOTH `G` and `W` on validation 48 (`46/46` GOLD, Cold `G = 1.27x`, `W = 1.03x`, `min(G,W) = 1.03x`, `1.06x` median, `23/43` wins, Large/Hard `G = 1.11x`, `W = 1.03x`; `T10` `G = 1.11x`, `W = 1.03x`, `24/43` wins). Single-threaded (`num_threads = 1`) execution is bit-identical across runs; multi-threaded (`num_threads > 1`) execution exhibits normal floating-point rounding-level non-determinism in parallel reductions while maintaining GOLD normwise backward stability (`<= 1e-12`).
 2. **Timeouts, singular detection, IR floor, and subnormals**: Across the 116-matrix corpus, `cage12` exceeds the 60 s timeout for both `native-lu` and MKL PARDISO 8T on both AMD and Intel (KLU, UMFPACK, `faer`, and SuperLU use a 30 s timeout on the 116-matrix AMD corpus and an equal 60 s timeout on the 48-matrix unseen corpus). Structurally singular matrices (`bips07_3078`, `bauru5727`, `bips07_2476`, `rank < n`) are rejected via exact bipartite matching, while numerically singular matrices (`bips07_1998` and rank-deficient matrices) are rejected under default `small_pivot_tol = 0.0` using a `2.8e-15 * scale_ref` strict machine-noise floor (lowered from `4e-15` after `rim`'s legitimate pressure-mode pivot landed at `~3.9e-15` on Linux Intel Xeon, while still rejecting all 60/60 singular checks across Rust/CLI/C-ABI/Python and `--scaling none`). Subnormal entries (`< f64::MIN_POSITIVE`, e.g., a 1x1 subnormal scalar `[1e-310]`) fall below the normal-range matching/pivot floor and are rejected as singular under default settings. Iterative refinement targets `ir_tol = 1e-12` (normwise backward error) and returns `LuError::NumericalBreakdown` only if refinement fails to reach the `1e-4` failure floor. Note that `GOLD <= 1e-12` measures normwise backward stability, not forward error on severely ill-conditioned matrices (`shyy161`/`shyy41`, where `shyy161` attains `berr = 1.15e-20` with a huge condition number and large forward error).
-3. Complex factors use double precision. Mixed FP32 refinement is available for real matrices only. Explicit complex factor extraction supports multifrontal and sparse GP plans.
-4. **Opt-in FP32-IR precision tradeoffs**: `--precision fp32` (`PrecisionMode::Fp32Ir`, using scoped MXCSR FTZ/DAZ during `f32` factorization) is strictly opt-in and records actual precision (`fp32` vs `fp64_fallback`) in `LuStats::precision_used` and CLI JSON (`"precision_used"`). When FP32 factorization hits a numerical/memory guard or a solve requires `>= 40` inner GMRES iterations, the handle falls back cleanly to FP64 and sets a sticky flag so subsequent solves and `refactor_values` calls stay in FP64. It accelerates compute-bound multifrontal refactorization (**1.16x** overall / **1.56x** on true-`fp32` matrices on the 116-matrix corpus, and **1.11x** overall / **1.40x** on true-`fp32` matrices on the 48-matrix validation corpus over FP64), while summed Solve (`0.99s vs 0.61s` core, `0.34s vs 0.32s` validation) and summed Total (`29.44s vs 22.36s` core, `14.77s vs 11.16s` validation) are slower than default FP64 due to FP64 GMRES-IR solve overhead and first-factor fallback cost. Extremely ill-conditioned matrices (`cond(A) > 1e7`) may stall in FP32-IR and fall back to default FP64.
+3. Explicit complex factor extraction supports multifrontal and sparse GP plans. A guarded solve can change the factors. Extract them after the solve if you need the final version. Real BTF and mixed real factors do not expose explicit `L` and `U`.
+4. Mixed precision is opt-in. The CLI flag `--precision fp32` and Rust option `PrecisionMode::Fp32Ir` request a single-precision preconditioner. The reported mode is `fp32` or `fp64_fallback`. Real BTF may use single precision only for a dominant multifrontal block. A failed mixed solve switches subsequent numerical updates to double precision until a new analysis. A complex factor-time retry can try single precision again on a later value change. Refinement and retries can cost more than the factorization saves. The historical FP32 tables above describe the earlier releases.
 5. **Licensing**: `native-lu` is licensed under the PolyForm Noncommercial License 1.0.0 (source-available, noncommercial; not OSI open-source; commercial use requires a separate license).
 
 ## Licensing and Provenance

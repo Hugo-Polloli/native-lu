@@ -183,7 +183,7 @@ pub struct DenseBlockLu {
     pub dim: usize,
     pub lu: Vec<f64>,
     pub ipiv: Vec<u16>,
-    /// Local row equilibration reciprocals (`row_scale[i] = 1 / max_j |B[i, j]|`).
+    /// Local row multipliers, powers of two for strict blocks of order at least 3.
     pub row_scale: Vec<f64>,
     pub tiny_pivots: usize,
     pub flops: f64,
@@ -508,7 +508,7 @@ pub struct KluBlockFactors {
     pub dense_lu_arena: Vec<f64>,
     /// Flat contiguous arena storing `ipiv` swap indices for all `BlockFactor::Dense` blocks.
     pub dense_ipiv_arena: Vec<u16>,
-    /// Flat contiguous arena storing local row equilibration reciprocals (`1 / row_max[i]`) for
+    /// Flat contiguous arena storing local row equilibrations for
     /// all `BlockFactor::Dense` blocks, indexed with the same `dref.ipiv_offset..+dref.dim`
     /// range as `dense_ipiv_arena`.
     pub dense_row_scale_arena: Vec<f64>,
@@ -520,6 +520,8 @@ pub struct KluBlockFactors {
     non_singleton_ids: Vec<usize>,
     non_singleton_weights: Vec<f64>,
     total_non_singleton_work: f64,
+    // Any in-place update may fail after modifying only some blocks.
+    usable: bool,
     /// Cumulative factorization statistics.
     pub stats: LuStats,
 }
@@ -724,8 +726,28 @@ pub fn factor_dense_col_major(
         }
 
         // 3. Scale multipliers below diagonal in column k
-        for i in (k + 1)..dim {
-            lu[col_k_base + i] *= inv_piv;
+        let below = &mut lu[col_k_base + k + 1..col_k_base + dim];
+        if strict_rel_tol > 0.0 {
+            // Direct division preserves exact ratios such as v / (2*v).
+            // A rounded reciprocal can move that ratio by an ulp, enough
+            // to obscure an independent trace-scale pivot in a later column.
+            let pivot_ratio = (entry_mag[col_k_base + k] * inv_piv.abs()).max(1.0);
+            let mag = &mut entry_mag[col_k_base + k + 1..col_k_base + dim];
+            for (x, bound) in below.iter_mut().zip(mag) {
+                *x /= piv;
+                // Scale the two first-order terms of d(x/p) separately.
+                // Exact zeros never enter the update. A nonzero residual
+                // can be magnified by division through a trace pivot.
+                *bound = if *x == 0.0 {
+                    0.0
+                } else {
+                    (*bound * inv_piv.abs()).max(x.abs() * pivot_ratio)
+                };
+            }
+        } else {
+            for x in below {
+                *x *= inv_piv;
+            }
         }
 
         // 4. Rank-1 trailing update: split_at_mut gives LLVM provably disjoint slices
@@ -737,21 +759,25 @@ pub fn factor_dense_col_major(
             let rem_rows = dim - (k + 1);
             let rem_cols = dim - (k + 1);
             if strict_rel_tol > 0.0 {
-                let mag_right = &mut entry_mag[split_idx..];
+                let (mag_left, mag_right) = entry_mag.split_at_mut(split_idx);
+                let col_mag = &mag_left[col_k_base + k + 1..col_k_base + dim];
                 for j_rel in 0..rem_cols {
                     let col_j = &mut right[j_rel * dim..(j_rel + 1) * dim];
                     let u_kj = col_j[k];
-                    if u_kj != 0.0 {
-                        let dst = &mut col_j[k + 1..k + 1 + rem_rows];
-                        let mdst = &mut mag_right[j_rel * dim + k + 1..j_rel * dim + dim];
-                        for i in 0..rem_rows {
-                            let prod = col_k[i] * u_kj;
-                            dst[i] -= prod;
-                            let ap = prod.abs();
-                            if ap > mdst[i] {
-                                mdst[i] = ap;
-                            }
-                        }
+                    if u_kj == 0.0 {
+                        continue;
+                    }
+                    let u_mag = mag_right[j_rel * dim + k];
+                    let dst = &mut col_j[k + 1..k + 1 + rem_rows];
+                    let mdst = &mut mag_right[j_rel * dim + k + 1..j_rel * dim + dim];
+                    // Carry the largest scale through both first-order
+                    // terms of d(L*U). Keeping only |L*U| can reset the
+                    // scale after cancellation in either factor.
+                    let u_bound = u_kj.abs().max(u_mag);
+                    for i in 0..rem_rows {
+                        dst[i] -= col_k[i] * u_kj;
+                        let scale = (col_mag[i] * u_kj.abs()).max(col_k[i].abs() * u_bound);
+                        mdst[i] = mdst[i].max(scale);
                     }
                 }
 
@@ -800,7 +826,7 @@ pub fn factor_dense_col_major(
     Ok((tiny_pivots, flops))
 }
 
-/// Locally row-equilibrate a col-major `dim x dim` dense block (`row_scale[i] = 1 / max_j |B[i,j]|`)
+/// Locally row-equilibrate a col-major `dim x dim` dense block
 /// before calling [`factor_dense_col_major`]. Gives scaled partial pivoting accuracy and prevents
 /// global multi-decade row scale spread from distorting small BTF blocks (e.g. `lhr34`/`lhr71`).
 #[inline]
@@ -837,7 +863,7 @@ pub fn equilibrate_and_factor_dense_col_major(
         }
     }
 
-    // Pass 2: invert row norms -> row_scale[i] = 1.0 / row_max[i]
+    // Pass 2: compute inverse row scales.
     for i in 0..dim {
         let rm = row_scale[i];
         let inv = 1.0 / rm;
@@ -846,10 +872,17 @@ pub fn equilibrate_and_factor_dense_col_major(
                 "zero or non-invertible row {i} in dense block ({dim}x{dim}): row_max={rm:e}"
             )));
         }
-        row_scale[i] = inv;
+        row_scale[i] = if dim >= 3 && small_pivot_tol == 0.0 {
+            // Keep exact dependencies exact through row scaling, within
+            // the normal range. The exponent alone gives a row maximum
+            // between 1/2 and 1 except at the extreme exponent limits.
+            f64::from_bits(inv.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+        } else {
+            inv
+        };
     }
 
-    // Pass 3: scale every row so max_j |B_eq[i, j]| == 1.0
+    // Pass 3: apply the same row scales that will be used in the solve.
     for j in 0..dim {
         let base = j * dim;
         for i in 0..dim {
@@ -1450,6 +1483,7 @@ pub fn klu_factor_blocks(
     };
 
     Ok(KluBlockFactors {
+        usable: true,
         n,
         btf: Arc::new(btf),
         extracted: Arc::new(extracted),
@@ -1765,6 +1799,7 @@ pub fn klu_factor_with_plan(
     };
 
     Ok(KluBlockFactors {
+        usable: true,
         n,
         btf: Arc::clone(&plan.btf),
         extracted,
@@ -1782,6 +1817,16 @@ pub fn klu_factor_with_plan(
 }
 
 impl KluBlockFactors {
+    pub(super) fn check_factored(&self) -> Result<(), LuError> {
+        if self.usable {
+            Ok(())
+        } else {
+            Err(LuError::NumericalBreakdown(
+                "incomplete BTF update requires a successful refactor".into(),
+            ))
+        }
+    }
+
     /// Borrow `(lu, ipiv)` slices for a [`DenseBlockRef`] inside the flat arena.
     #[inline]
     pub fn dense_block_slices(&self, dref: DenseBlockRef) -> (&[f64], &[u16]) {
@@ -1790,7 +1835,7 @@ impl KluBlockFactors {
         (lu, ipiv)
     }
 
-    /// Borrow local row equilibration reciprocals (`row_scale[i] = 1 / row_max[i]`) for a
+    /// Borrow local row multipliers, including binary scaling in strict mode, for a
     /// [`DenseBlockRef`] inside `dense_row_scale_arena`.
     #[inline]
     pub fn dense_block_row_scale(&self, dref: DenseBlockRef) -> &[f64] {
@@ -1827,6 +1872,8 @@ impl KluBlockFactors {
     /// - Re-factors `SparseGp` blocks via no-DFS `refactor_same_pivots()` with automatic
     ///   fallback to full pivoting on pivot growth/breakdown.
     /// - Re-factors `Multifrontal` blocks via `LargeBlockFactor::refactor_values`.
+    ///
+    /// A numerical failure invalidates the block solves until a successful refactor.
     pub fn refactor_values(
         &mut self,
         a_values: &[f64],
@@ -1840,6 +1887,7 @@ impl KluBlockFactors {
         } else {
             extracted_mut.refresh_values(a_values)?;
         }
+        self.usable = false;
 
         let mut global_max_a = 0.0f64;
         for blk in &self.extracted.blocks {
@@ -2042,6 +2090,7 @@ impl KluBlockFactors {
         self.stats.tiny_pivots = tiny;
         self.stats.delayed_pivots = delayed;
 
+        self.usable = true;
         Ok(KluRefactorSummary {
             gp_blocks_reused: gp_reused.load(Ordering::Relaxed),
             gp_blocks_repivoted: gp_repivoted.load(Ordering::Relaxed),
@@ -2058,50 +2107,9 @@ impl KluBlockFactors {
         x: &mut [f64],
         ws: &mut KluSolveWorkspace,
     ) -> Result<(), LuError> {
-        let n = self.n;
-        if rhs.len() != n || x.len() != n {
-            return Err(LuError::DimensionMismatch(format!(
-                "KluBlockFactors::solve_into dimension mismatch: n={n}, rhs={}, x={}",
-                rhs.len(),
-                x.len()
-            )));
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        ws.ensure_size(n, self.btf.max_block_size);
-
-        // 1. Permute and row-scale RHS into BTF coordinates: rhs_btf[r] = d_r[perm_r[r]] * rhs[perm_r[r]]
-        if self.row_scale.is_empty() {
-            for r in 0..n {
-                ws.rhs_btf[r] = rhs[self.btf.perm_r[r]];
-            }
-        } else {
-            for r in 0..n {
-                let orig = self.btf.perm_r[r];
-                ws.rhs_btf[r] = self.row_scale[orig] * rhs[orig];
-            }
-        }
-
-        // 2. Block-upper-triangular backward substitution (reverse block order)
-        self.solve_btf_permuted(
-            &mut ws.rhs_btf[..n],
-            &mut ws.sol_btf[..n],
-            &mut ws.block_work,
-        )?;
-
-        // 3. Unpermute and column-scale solution: x[perm_c[c]] = d_c[perm_c[c]] * sol_btf[c]
-        if self.col_scale.is_empty() {
-            for c in 0..n {
-                x[self.btf.perm_c[c]] = ws.sol_btf[c];
-            }
-        } else {
-            for c in 0..n {
-                let orig = self.btf.perm_c[c];
-                x[orig] = self.col_scale[orig] * ws.sol_btf[c];
-            }
-        }
-        Ok(())
+        ws.with_solve_workspace(false, |inner| {
+            super::solve::solve_btf_once_ws(self, rhs, x, true, inner)
+        })
     }
 
     /// Solve `A_btf * sol_btf = rhs_btf` in BTF-permuted coordinates (mutates `rhs_btf` in place).
@@ -2111,6 +2119,13 @@ impl KluBlockFactors {
         sol_btf: &mut [f64],
         block_work: &mut [f64],
     ) -> Result<(), LuError> {
+        if rhs_btf.len() < self.n || sol_btf.len() < self.n {
+            return Err(LuError::DimensionMismatch("short BTF work vector".into()));
+        }
+        let rhs_btf = &mut rhs_btf[..self.n];
+        let sol_btf = &mut sol_btf[..self.n];
+        super::solve::check_rhs_finite(rhs_btf)?;
+        self.check_factored()?;
         let num_blocks = self.blocks.len();
         for blk in (0..num_blocks).rev() {
             let start = self.btf.block_offsets[blk];
@@ -2125,10 +2140,12 @@ impl KluBlockFactors {
                     self.solve_dense_block_in_place(*dref, x_blk);
                 }
                 BlockFactor::SparseGp(gp) => {
-                    gp.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)?;
+                    gp.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)
+                        .map_err(|e| super::solve::block_error(e, &rhs_btf[start..end]))?;
                 }
                 BlockFactor::Multifrontal(mf) => {
-                    mf.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)?;
+                    mf.solve_into(&rhs_btf[start..end], &mut sol_btf[start..end], block_work)
+                        .map_err(|e| super::solve::block_error(e, &rhs_btf[start..end]))?;
                 }
             }
             if start > 0 {
@@ -2146,50 +2163,9 @@ impl KluBlockFactors {
         x: &mut [f64],
         ws: &mut KluSolveWorkspace,
     ) -> Result<(), LuError> {
-        let n = self.n;
-        if rhs.len() != n || x.len() != n {
-            return Err(LuError::DimensionMismatch(format!(
-                "KluBlockFactors::solve_transpose_into dimension mismatch: n={n}, rhs={}, x={}",
-                rhs.len(),
-                x.len()
-            )));
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        ws.ensure_size(n, self.btf.max_block_size);
-
-        // 1. rhs_btf[c] = d_c[perm_c[c]] * rhs[perm_c[c]]
-        if self.col_scale.is_empty() {
-            for c in 0..n {
-                ws.rhs_btf[c] = rhs[self.btf.perm_c[c]];
-            }
-        } else {
-            for c in 0..n {
-                let orig = self.btf.perm_c[c];
-                ws.rhs_btf[c] = self.col_scale[orig] * rhs[orig];
-            }
-        }
-
-        // 2. Block-lower-triangular forward substitution (forward block order)
-        self.solve_btf_transpose_permuted(
-            &mut ws.rhs_btf[..n],
-            &mut ws.sol_btf[..n],
-            &mut ws.block_work,
-        )?;
-
-        // 3. x[perm_r[r]] = d_r[perm_r[r]] * sol_btf[r]
-        if self.row_scale.is_empty() {
-            for r in 0..n {
-                x[self.btf.perm_r[r]] = ws.sol_btf[r];
-            }
-        } else {
-            for r in 0..n {
-                let orig = self.btf.perm_r[r];
-                x[orig] = self.row_scale[orig] * ws.sol_btf[r];
-            }
-        }
-        Ok(())
+        ws.with_solve_workspace(false, |inner| {
+            super::solve::solve_btf_transpose_ws(self, rhs, x, true, inner)
+        })
     }
 
     /// Solve `A_btf^T * sol_btf = rhs_btf` in BTF-permuted coordinates.
@@ -2199,6 +2175,13 @@ impl KluBlockFactors {
         sol_btf: &mut [f64],
         block_work: &mut [f64],
     ) -> Result<(), LuError> {
+        if rhs_btf.len() < self.n || sol_btf.len() < self.n {
+            return Err(LuError::DimensionMismatch("short BTF work vector".into()));
+        }
+        let rhs_btf = &mut rhs_btf[..self.n];
+        let sol_btf = &mut sol_btf[..self.n];
+        super::solve::check_rhs_finite(rhs_btf)?;
+        self.check_factored()?;
         let num_blocks = self.blocks.len();
         for blk in 0..num_blocks {
             let start = self.btf.block_offsets[blk];
@@ -2221,14 +2204,16 @@ impl KluBlockFactors {
                         &rhs_btf[start..end],
                         &mut sol_btf[start..end],
                         block_work,
-                    )?;
+                    )
+                    .map_err(|e| super::solve::block_error(e, &rhs_btf[start..end]))?;
                 }
                 BlockFactor::Multifrontal(mf) => {
                     mf.solve_transpose_into(
                         &rhs_btf[start..end],
                         &mut sol_btf[start..end],
                         block_work,
-                    )?;
+                    )
+                    .map_err(|e| super::solve::block_error(e, &rhs_btf[start..end]))?;
                 }
             }
         }
@@ -2243,121 +2228,9 @@ impl KluBlockFactors {
         nrhs: usize,
         ws: &mut KluSolveWorkspace,
     ) -> Result<(), LuError> {
-        let n = self.n;
-        let expected = n.saturating_mul(nrhs);
-        if rhs.len() != expected || sol.len() != expected {
-            return Err(LuError::DimensionMismatch(format!(
-                "KluBlockFactors::solve_multi_rhs_into length mismatch: rhs={}, sol={}, expected {expected}",
-                rhs.len(),
-                sol.len()
-            )));
-        }
-        if n == 0 || nrhs == 0 {
-            return Ok(());
-        }
-        if nrhs == 1 {
-            return self.solve_into(rhs, sol, ws);
-        }
-
-        let total = n * nrhs;
-        let max_blk = self.btf.max_block_size;
-        ws.ensure_size(total, max_blk * nrhs.max(1));
-
-        // Permute & scale all RHS columns into col-major rhs_btf (n x nrhs)
-        for col in 0..nrhs {
-            let src = &rhs[col * n..(col + 1) * n];
-            let dst = &mut ws.rhs_btf[col * n..(col + 1) * n];
-            if self.row_scale.is_empty() {
-                for r in 0..n {
-                    dst[r] = src[self.btf.perm_r[r]];
-                }
-            } else {
-                for r in 0..n {
-                    let orig = self.btf.perm_r[r];
-                    dst[r] = self.row_scale[orig] * src[orig];
-                }
-            }
-        }
-
-        let num_blocks = self.blocks.len();
-        let mut mf_rhs_buf: Vec<f64> = Vec::new();
-        let mut mf_sol_buf: Vec<f64> = Vec::new();
-
-        for blk in (0..num_blocks).rev() {
-            let start = self.btf.block_offsets[blk];
-            let end = self.btf.block_offsets[blk + 1];
-            let dim = end - start;
-            match &self.blocks[blk] {
-                BlockFactor::Singleton { inv, .. } => {
-                    let inv_v = *inv;
-                    for col in 0..nrhs {
-                        ws.sol_btf[col * n + start] = ws.rhs_btf[col * n + start] * inv_v;
-                    }
-                }
-                BlockFactor::Dense(dref) => {
-                    for col in 0..nrhs {
-                        let base = col * n;
-                        let x_blk = &mut ws.sol_btf[base + start..base + end];
-                        x_blk.copy_from_slice(&ws.rhs_btf[base + start..base + end]);
-                        self.solve_dense_block_in_place(*dref, x_blk);
-                    }
-                }
-                BlockFactor::SparseGp(gp) => {
-                    for col in 0..nrhs {
-                        let base = col * n;
-                        gp.solve_into(
-                            &ws.rhs_btf[base + start..base + end],
-                            &mut ws.sol_btf[base + start..base + end],
-                            &mut ws.block_work,
-                        )?;
-                    }
-                }
-                BlockFactor::Multifrontal(mf) => {
-                    let blk_total = dim * nrhs;
-                    mf_rhs_buf.resize(blk_total, 0.0);
-                    mf_sol_buf.resize(blk_total, 0.0);
-                    for col in 0..nrhs {
-                        let base = col * n;
-                        mf_rhs_buf[col * dim..(col + 1) * dim]
-                            .copy_from_slice(&ws.rhs_btf[base + start..base + end]);
-                    }
-                    mf.solve_multi_rhs_into(&mf_rhs_buf, &mut mf_sol_buf, nrhs, &mut ws.block_work)?;
-                    for col in 0..nrhs {
-                        let base = col * n;
-                        ws.sol_btf[base + start..base + end]
-                            .copy_from_slice(&mf_sol_buf[col * dim..(col + 1) * dim]);
-                    }
-                }
-            }
-            if start > 0 {
-                for col in 0..nrhs {
-                    let base = col * n;
-                    self.extracted.back_sub_upper(
-                        blk,
-                        &ws.sol_btf[base + start..base + end],
-                        &mut ws.rhs_btf[base..base + n],
-                    );
-                }
-            }
-        }
-
-        // Unpermute & column-scale all solution columns
-        for col in 0..nrhs {
-            let src = &ws.sol_btf[col * n..(col + 1) * n];
-            let dst = &mut sol[col * n..(col + 1) * n];
-            if self.col_scale.is_empty() {
-                for c in 0..n {
-                    dst[self.btf.perm_c[c]] = src[c];
-                }
-            } else {
-                for c in 0..n {
-                    let orig = self.btf.perm_c[c];
-                    dst[orig] = self.col_scale[orig] * src[c];
-                }
-            }
-        }
-
-        Ok(())
+        ws.with_solve_workspace(nrhs > 1, |inner| {
+            super::solve::solve_btf_multi_rhs_ws(self, rhs, sol, nrhs, inner)
+        })
     }
 }
 
@@ -2613,6 +2486,100 @@ mod tests {
         factors.solve_into(&b, &mut x, &mut solve_ws).unwrap();
         let berr = a.backward_error(&x, &b);
         assert!(berr < 1e-13, "large block GP fallback berr={berr:e}");
+    }
+
+    #[test]
+    fn power_of_two_scaling_preserves_trace_pivots() {
+        // r1 starts with exactly half of r0. Non-binary normalization
+        // or a rounded reciprocal can produce a false dominant residual.
+        let mut a = [
+            0.9984586844315505,
+            -0.49922934221577525,
+            0.0,
+            0.9981771932629968,
+            -0.4990885966314984,
+            2e-17,
+            0.0,
+            -0.9988913284268107,
+            1.0,
+        ];
+        let mut piv = [0; 3];
+        let mut scale = [0.0; 3];
+        equilibrate_and_factor_dense_col_major(&mut a, &mut piv, &mut scale, 3, 0.0).unwrap();
+        assert_eq!(piv[1], 2);
+        assert_eq!(a[4], 2e-17 * scale[2]);
+        assert_eq!(a[5], 0.);
+    }
+
+    #[test]
+    fn cancellation_scales_follow_both_factors_and_a_partially_cancelled_pivot() {
+        // r1 = r0 / 49 + r2. The residual from the first elimination
+        // survives in U and feeds the last diagonal.
+        let mut a = [49., 1., 0., 0., 1., 1., 49., 1., 0.];
+        assert!(matches!(
+            factor_dense_col_major(&mut a, &mut [0; 3], 3, 0.0, 49.0),
+            Err(LuError::Singular(_))
+        ));
+        // e is dyadic so r1 = r0 / 49 + r2 + r3 holds exactly in the
+        // supplied data. Partial cancellation at the second pivot can
+        // hide rank loss two steps later.
+        for exponent in [8, 16, 24, 27, 38, 48, 52] {
+            let e = 2.0_f64.powi(-exponent);
+            let mut a = [
+                49.,
+                1.,
+                0.,
+                0.,
+                49.,
+                1. + e,
+                e,
+                0.,
+                0.,
+                1.,
+                0.,
+                1.,
+                0.,
+                0.,
+                1.,
+                -1.,
+            ];
+            assert!(
+                matches!(
+                    factor_dense_col_major(&mut a, &mut [0; 4], 4, 0.0, 49.0),
+                    Err(LuError::Singular(_))
+                ),
+                "e={e:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn trace_cannot_turn_cancellation_into_a_rank_pivot() {
+        // Column-major. The second row is the first divided by 49,
+        // plus the last row. A rounded 1/49 * 49 leaves a residual.
+        let mut piv = [0; 4];
+        // Exercise both orders of the trace entry and the residual.
+        for trace in [5e-17, 2e-16, 1e-14, 1e-9, 1.0] {
+            let mut a = [
+                49., 1., 0., 0., 49., 1., trace, 0., 0., 1., 0., 1., 0., 0., 1., 0.,
+            ];
+            assert!(
+                matches!(
+                    factor_dense_col_major(&mut a, &mut piv, 4, 0.0, 49.0),
+                    Err(LuError::Singular(_))
+                ),
+                "trace={trace:e}"
+            );
+        }
+        // The same issue can arise *during* row equilibration. These
+        // integer rows satisfy r1 = r0 + r3 before any scaling.
+        let mut a = [
+            7., 7., 0., 0., 49., 49., 5e-17, 0., 0., 64., 0., 64., 0., 0., 1., 0.,
+        ];
+        assert!(matches!(
+            equilibrate_and_factor_dense_col_major(&mut a, &mut piv, &mut [0.; 4], 4, 0.0),
+            Err(LuError::Singular(_))
+        ));
     }
 
     #[test]

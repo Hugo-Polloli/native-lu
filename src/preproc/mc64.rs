@@ -365,6 +365,376 @@ pub(crate) fn mc64_match_and_scale_with_workspace_and_pool(
     match_direction(csc, options, ws, false, None, pool)
 }
 
+/// Reuse Auto's completed Ruiz sweeps when the scaled diagonal was still
+/// weak. A positive row/column scaling changes the log cost of every full
+/// assignment by the same constant. MC64 still solves for the assignment
+/// and computes the dual scales of the original unsymmetric matrix.
+pub(super) fn match_after_ruiz(
+    csc: &CscMatrix,
+    ws: &mut Mc64Workspace,
+    pool: Option<&DagPool>,
+    row: &[f64],
+    col: &[f64],
+) -> Result<MatchingResult, LuError> {
+    match_direction(
+        csc,
+        Mc64Options::default(),
+        ws,
+        false,
+        Some(RuizSeed { row, col }),
+        pool,
+    )
+}
+
+// The fast certificates use positive scales in [1e-100,1e100].
+// Balance the centers of the two log intervals like the full matching
+// path. Opposite binary shifts preserve every normal scaled product.
+pub(super) fn center_scales(row: &mut [f64], col: &mut [f64]) {
+    if row.is_empty() || col.is_empty() {
+        return;
+    }
+    let extent = |x: &[f64]| {
+        let mut lo = u64::MAX;
+        let mut hi = 0;
+        for &v in x {
+            lo = lo.min(v.to_bits());
+            hi = hi.max(v.to_bits());
+        }
+        f64::from_bits(lo).log2() + f64::from_bits(hi).log2()
+    };
+    let shift = ((extent(col) - extent(row)) * 0.25).round() as i32;
+    if shift != 0 {
+        let f = 2f64.powi(shift);
+        let inv = f.recip();
+        for r in row {
+            *r *= f;
+        }
+        for c in col {
+            *c *= inv;
+        }
+    }
+}
+
+// Column maxima followed by row maxima give a feasible scaled system.
+// On circuits the matching of tight entries is often almost complete.
+// Repair the remainder with MC64's shortest-path kernel, computing log
+// costs only for visited columns. Check both primal and dual feasibility.
+pub(super) fn match_near_diagonal(
+    a: &CscMatrix,
+    col_max: &[f64],
+    ws: &mut Mc64Workspace,
+) -> Option<MatchingResult> {
+    let n = a.n_cols;
+    if n >= UNMATCHED as usize {
+        return None;
+    }
+    let mut col = Vec::with_capacity(n);
+    let mut row = vec![0f64; n];
+    for (j, &peak) in col_max.iter().enumerate() {
+        if !(1e-100..=1e100).contains(&peak) {
+            return None;
+        }
+        let cj = peak.recip();
+        col.push(cj);
+        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
+            let i = a.row_idx[k];
+            let av = a.values[k].abs() * cj;
+            if av > row[i] {
+                row[i] = av;
+            }
+        }
+    }
+    for m in &mut row {
+        if !(1e-100..=1e100).contains(&*m) {
+            return None;
+        }
+        *m = m.recip();
+    }
+    ws.row_match.clear();
+    ws.row_match.resize(n, UNMATCHED);
+    ws.col_match.clear();
+    ws.col_match.resize(n, UNMATCHED);
+    let mut unmatched = Vec::new();
+    for j in 0..n {
+        let mut target = UNMATCHED;
+        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
+            let i = a.row_idx[k];
+            let av = a.values[k].abs();
+            if ws.row_match[i] == UNMATCHED
+                && av >= f64::MIN_POSITIVE
+                && av * col[j] * row[i] >= 1. - TIGHT_EPS
+            {
+                if i == j {
+                    target = i as u32;
+                    break;
+                }
+                if target == UNMATCHED {
+                    target = i as u32;
+                }
+            }
+        }
+        if target != UNMATCHED {
+            ws.col_match[j] = target;
+            ws.row_match[target as usize] = j as u32;
+        } else {
+            unmatched.push(j as u32);
+            if unmatched.len() > (n / 8).max(16) {
+                return None;
+            }
+        }
+    }
+
+    if !unmatched.is_empty() {
+        ws.edge_cost.clear();
+        ws.edge_cost.resize(a.nnz(), 0.);
+        ws.col_cost_ready.clear();
+        ws.col_cost_ready.resize(n, false);
+        ws.u.clear();
+        ws.v.clear();
+        ws.u.resize(n, 0.);
+        ws.v.resize(n, 0.);
+        ws.prepare_dijkstra(n);
+        let mut dead = Vec::new();
+        let mut scans = 0u64;
+        let ensure = |ws: &mut Mc64Workspace, j: usize| {
+            fill_col_costs(
+                j,
+                &a.col_ptr,
+                &a.row_idx,
+                &a.values,
+                &mut ws.edge_cost,
+                &mut ws.col_cost_ready,
+                0.,
+                1.,
+                &row,
+                col[j],
+                true,
+                f64::MIN_POSITIVE,
+                0.,
+            )
+        };
+        for j in unmatched {
+            let (found, count) = augment(a, ws, j, &mut dead, &ensure);
+            scans += count;
+            if !found || scans > (a.nnz() as u64).max(1024) {
+                return None;
+            }
+        }
+        for i in 0..n {
+            if ws.u[i] != 0. {
+                row[i] *= ws.u[i].exp();
+            }
+            if ws.v[i] != 0. {
+                col[i] *= ws.v[i].exp();
+            }
+            if !(1e-100..=1e100).contains(&row[i]) || !(1e-100..=1e100).contains(&col[i]) {
+                return None;
+            }
+        }
+    }
+    center_scales(&mut row, &mut col);
+    for j in 0..n {
+        let matched = ws.col_match[j] as usize;
+        if matched >= n || ws.row_match[matched] as usize != j {
+            return None;
+        }
+        let mut chosen = 0.;
+        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
+            let i = a.row_idx[k];
+            let scaled = (a.values[k].abs() * row[i]) * col[j];
+            if !(scaled <= 1. + 1e-9) {
+                return None;
+            }
+            if matched == i {
+                chosen = scaled;
+            }
+        }
+        if chosen < 1. - 1e-9 {
+            return None;
+        }
+    }
+    Some(MatchingResult {
+        col_to_row: ws.col_match.iter().map(|&i| i as usize).collect(),
+        row_to_col: ws.row_match.iter().map(|&i| i as usize).collect(),
+        structural_rank: n,
+        row_scale: row,
+        col_scale: col,
+    })
+}
+
+// One shortest alternating path updates the matching and its log duals.
+// Callers choose how to materialize the reduced costs of a visited column.
+fn augment(
+    csc: &CscMatrix,
+    ws: &mut Mc64Workspace,
+    j0_u32: u32,
+    dead_components: &mut Vec<Vec<u32>>,
+    ensure: &impl Fn(&mut Mc64Workspace, usize),
+) -> (bool, u64) {
+    let j0 = j0_u32 as usize;
+    let col_ptr = &csc.col_ptr;
+    let row_idx = &csc.row_idx;
+    let mut edge_scans = 0;
+    let mut lsp = f64::INFINITY;
+    let mut best_row = UNMATCHED;
+    let mut q0_head = 0usize;
+
+    ensure(ws, j0);
+    let vj0 = ws.v[j0];
+    let s0 = col_ptr[j0];
+    let e0 = col_ptr[j0 + 1];
+    edge_scans += (e0 - s0) as u64;
+    for k in s0..e0 {
+        let cost = ws.edge_cost[k];
+        if !cost.is_finite() {
+            continue;
+        }
+        let i = row_idx[k];
+        if ws.dead_row[i] {
+            continue;
+        }
+        let rc = (cost - ws.u[i] - vj0).max(0.0);
+        if rc >= lsp {
+            continue;
+        }
+        let i_u32 = i as u32;
+        if ws.row_match[i] == UNMATCHED {
+            lsp = rc;
+            best_row = i_u32;
+            ws.pred_col[i] = j0_u32;
+            if lsp <= TIGHT_EPS {
+                break;
+            }
+        } else if rc < ws.dist[i] {
+            if ws.dist[i].is_infinite() {
+                ws.touched.push(i_u32);
+            }
+            ws.dist[i] = rc;
+            ws.pred_col[i] = j0_u32;
+            if rc <= TIGHT_EPS && ws.heap.pos[i] == UNMATCHED {
+                ws.q0.push(i_u32);
+            } else {
+                ws.heap.push_or_decrease(i_u32, &ws.dist);
+            }
+        }
+    }
+
+    if lsp > TIGHT_EPS {
+        'dijk: loop {
+            let next_i = loop {
+                if q0_head < ws.q0.len() {
+                    let i_u32 = ws.q0[q0_head];
+                    q0_head += 1;
+                    if !ws.visited[i_u32 as usize] {
+                        break Some(i_u32);
+                    }
+                } else if let Some(i_u32) = ws.heap.pop(&ws.dist) {
+                    if !ws.visited[i_u32 as usize] {
+                        break Some(i_u32);
+                    }
+                } else {
+                    break None;
+                }
+            };
+            let Some(i_u32) = next_i else { break };
+            let i = i_u32 as usize;
+            let di = ws.dist[i];
+            if di >= lsp {
+                break;
+            }
+            ws.visited[i] = true;
+            ws.settled.push(i_u32);
+
+            let j_u32 = ws.row_match[i];
+            let j = j_u32 as usize;
+            ensure(ws, j);
+            let vj = ws.v[j];
+            let di_minus_vj = di - vj;
+            let sp = col_ptr[j];
+            let ep = col_ptr[j + 1];
+            edge_scans += (ep - sp) as u64;
+            for k in sp..ep {
+                let cost = ws.edge_cost[k];
+                let i2 = row_idx[k];
+                let nd = (cost - ws.u[i2] + di_minus_vj).max(di);
+                if !(nd < lsp) {
+                    continue;
+                }
+                if ws.visited[i2] || ws.dead_row[i2] {
+                    continue;
+                }
+                let i2_u32 = i2 as u32;
+                let rc = nd - di;
+                if ws.row_match[i2] == UNMATCHED {
+                    lsp = nd;
+                    best_row = i2_u32;
+                    ws.pred_col[i2] = j_u32;
+                    if rc <= TIGHT_EPS {
+                        break 'dijk;
+                    }
+                } else if nd < ws.dist[i2] {
+                    if ws.dist[i2].is_infinite() {
+                        ws.touched.push(i2_u32);
+                    }
+                    ws.dist[i2] = nd;
+                    ws.pred_col[i2] = j_u32;
+                    if rc <= TIGHT_EPS && ws.heap.pos[i2] == UNMATCHED {
+                        ws.q0.push(i2_u32);
+                    } else {
+                        ws.heap.push_or_decrease(i2_u32, &ws.dist);
+                    }
+                }
+            }
+        }
+    }
+
+    if best_row != UNMATCHED {
+        // Dual update preserving `u[i] + v[j] <= c_ij` everywhere and equality on matched edges.
+        for &i_u32 in &ws.settled {
+            let i = i_u32 as usize;
+            let delta = lsp - ws.dist[i];
+            if delta > 0.0 {
+                ws.u[i] -= delta;
+                let jc = ws.row_match[i] as usize;
+                ws.v[jc] += delta;
+            }
+        }
+        ws.v[j0] += lsp;
+
+        // Augment matching along shortest path from `best_row` back to `j0`.
+        let mut cur_row = best_row;
+        loop {
+            let jc = ws.pred_col[cur_row as usize];
+            let prev_row = ws.col_match[jc as usize];
+            ws.row_match[cur_row as usize] = jc;
+            ws.col_match[jc as usize] = cur_row;
+            if jc == j0_u32 {
+                break;
+            }
+            cur_row = prev_row;
+        }
+    } else if !ws.settled.is_empty() {
+        // Exact Hall-set pruning: no future unmatched column can reach an unmatched row
+        // through `settled`. Save the component for O(nnz) dual repair after Phase 2.
+        for &i_u32 in &ws.settled {
+            ws.dead_row[i_u32 as usize] = true;
+        }
+        dead_components.push(ws.settled.clone());
+    }
+
+    // O(|touched|) buffer reset: zero O(n) clearing inside the loop.
+    ws.q0.clear();
+    ws.heap.clear_reset();
+    for &i_u32 in &ws.touched {
+        let i = i_u32 as usize;
+        ws.dist[i] = f64::INFINITY;
+        ws.visited[i] = false;
+    }
+    ws.touched.clear();
+    ws.settled.clear();
+    (best_row != UNMATCHED, edge_scans)
+}
+
 // A and A^T have the same maximum-product assignment objective. Their
 // shortest augmenting paths can have very different search costs.
 fn match_direction(
@@ -739,25 +1109,23 @@ fn match_direction(
         ws.prepare_full(n, nnz);
         // Lazily convert one column from ratio weights to `ln` reduced costs (only the columns
         // the Dijkstra phase actually touches pay for `ln`).
-        macro_rules! ensure_col {
-            ($jj:expr) => {
-                fill_col_costs(
-                    $jj,
-                    col_ptr,
-                    row_idx,
-                    values,
-                    &mut ws.edge_cost,
-                    &mut ws.col_cost_ready,
-                    ws.col_max_log[$jj],
-                    ws.col_max[$jj],
-                    &ws.pre_row_scale,
-                    ws.pre_col_scale[$jj],
-                    use_ruiz_warm,
-                    eff_zero_tol,
-                    options.zero_tol,
-                )
-            };
-        }
+        let ensure = |ws: &mut Mc64Workspace, j: usize| {
+            fill_col_costs(
+                j,
+                col_ptr,
+                row_idx,
+                values,
+                &mut ws.edge_cost,
+                &mut ws.col_cost_ready,
+                ws.col_max_log[j],
+                ws.col_max[j],
+                &ws.pre_row_scale,
+                ws.pre_col_scale[j],
+                use_ruiz_warm,
+                eff_zero_tol,
+                options.zero_tol,
+            )
+        };
         if use_ruiz_warm {
             if let Some(seed) = valid_seed {
                 // Copy validated Ruiz scales from the forward run AFTER `prepare_full()`,
@@ -1369,9 +1737,10 @@ fn match_direction(
                 if ws.col_match[j0] != UNMATCHED || ws.col_active_deg[j0] == 0 {
                     continue;
                 }
-                // Probe once only after the warm search has spent two full
-                // matrix scans with most augmentations still outstanding.
-                // Keep the forward state so the fallback resumes in place.
+                // A failed diagonal shortcut already supplies warm duals.
+                // Probe earlier if the first quarter of its augmentations
+                // consumes a disproportionate number of edge scans. Retain
+                // the forward state until a full reverse assignment exists.
                 let scan_unit = (nnz as u64).max(SCAN_BUDGET_FLOOR);
                 if reverse_probe && edge_scans > 4 * scan_unit {
                     return Err(LuError::NumericalBreakdown(
@@ -1382,7 +1751,8 @@ fn match_direction(
                     && !tried_reverse
                     && use_ruiz_warm
                     && searches * 2 < unmatched_total
-                    && edge_scans > 2 * scan_unit
+                    && (edge_scans > 2 * scan_unit || (valid_seed.is_some()
+                        && searches * 4 < unmatched_total && edge_scans > scan_unit / 3))
                     && dead_components.is_empty()
                     // Approximate temporary storage guard for transpose + scratch.
                     && nnz.saturating_mul(32).saturating_add(n.saturating_mul(320)) <= 256 << 20
@@ -1425,164 +1795,9 @@ fn match_direction(
                 }
                 searches += 1;
 
-                let mut lsp = f64::INFINITY;
-                let mut best_row = UNMATCHED;
-                let mut q0_head = 0usize;
-
-                ensure_col!(j0);
-                let vj0 = ws.v[j0];
-                let s0 = col_ptr[j0];
-                let e0 = col_ptr[j0 + 1];
-                edge_scans += (e0 - s0) as u64;
-                for k in s0..e0 {
-                    let cost = ws.edge_cost[k];
-                    if !cost.is_finite() {
-                        continue;
-                    }
-                    let i = row_idx[k];
-                    if ws.dead_row[i] {
-                        continue;
-                    }
-                    let rc = (cost - ws.u[i] - vj0).max(0.0);
-                    if rc >= lsp {
-                        continue;
-                    }
-                    let i_u32 = i as u32;
-                    if ws.row_match[i] == UNMATCHED {
-                        lsp = rc;
-                        best_row = i_u32;
-                        ws.pred_col[i] = j0_u32;
-                        if lsp <= TIGHT_EPS {
-                            break;
-                        }
-                    } else if rc < ws.dist[i] {
-                        if ws.dist[i].is_infinite() {
-                            ws.touched.push(i_u32);
-                        }
-                        ws.dist[i] = rc;
-                        ws.pred_col[i] = j0_u32;
-                        if rc <= TIGHT_EPS && ws.heap.pos[i] == UNMATCHED {
-                            ws.q0.push(i_u32);
-                        } else {
-                            ws.heap.push_or_decrease(i_u32, &ws.dist);
-                        }
-                    }
-                }
-
-                if lsp > TIGHT_EPS {
-                    'dijk: loop {
-                        let next_i = loop {
-                            if q0_head < ws.q0.len() {
-                                let i_u32 = ws.q0[q0_head];
-                                q0_head += 1;
-                                if !ws.visited[i_u32 as usize] {
-                                    break Some(i_u32);
-                                }
-                            } else if let Some(i_u32) = ws.heap.pop(&ws.dist) {
-                                if !ws.visited[i_u32 as usize] {
-                                    break Some(i_u32);
-                                }
-                            } else {
-                                break None;
-                            }
-                        };
-                        let Some(i_u32) = next_i else { break };
-                        let i = i_u32 as usize;
-                        let di = ws.dist[i];
-                        if di >= lsp {
-                            break;
-                        }
-                        ws.visited[i] = true;
-                        ws.settled.push(i_u32);
-
-                        let j_u32 = ws.row_match[i];
-                        let j = j_u32 as usize;
-                        ensure_col!(j);
-                        let vj = ws.v[j];
-                        let di_minus_vj = di - vj;
-                        let sp = col_ptr[j];
-                        let ep = col_ptr[j + 1];
-                        edge_scans += (ep - sp) as u64;
-                        for k in sp..ep {
-                            let cost = ws.edge_cost[k];
-                            let i2 = row_idx[k];
-                            let nd = (cost - ws.u[i2] + di_minus_vj).max(di);
-                            if !(nd < lsp) {
-                                continue;
-                            }
-                            if ws.visited[i2] || ws.dead_row[i2] {
-                                continue;
-                            }
-                            let i2_u32 = i2 as u32;
-                            let rc = nd - di;
-                            if ws.row_match[i2] == UNMATCHED {
-                                lsp = nd;
-                                best_row = i2_u32;
-                                ws.pred_col[i2] = j_u32;
-                                if rc <= TIGHT_EPS {
-                                    break 'dijk;
-                                }
-                            } else if nd < ws.dist[i2] {
-                                if ws.dist[i2].is_infinite() {
-                                    ws.touched.push(i2_u32);
-                                }
-                                ws.dist[i2] = nd;
-                                ws.pred_col[i2] = j_u32;
-                                if rc <= TIGHT_EPS && ws.heap.pos[i2] == UNMATCHED {
-                                    ws.q0.push(i2_u32);
-                                } else {
-                                    ws.heap.push_or_decrease(i2_u32, &ws.dist);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if best_row != UNMATCHED {
-                    // Dual update preserving `u[i] + v[j] <= c_ij` everywhere and equality on matched edges.
-                    for &i_u32 in &ws.settled {
-                        let i = i_u32 as usize;
-                        let delta = lsp - ws.dist[i];
-                        if delta > 0.0 {
-                            ws.u[i] -= delta;
-                            let jc = ws.row_match[i] as usize;
-                            ws.v[jc] += delta;
-                        }
-                    }
-                    ws.v[j0] += lsp;
-
-                    // Augment matching along shortest path from `best_row` back to `j0`.
-                    let mut cur_row = best_row;
-                    loop {
-                        let jc = ws.pred_col[cur_row as usize];
-                        let prev_row = ws.col_match[jc as usize];
-                        ws.row_match[cur_row as usize] = jc;
-                        ws.col_match[jc as usize] = cur_row;
-                        if jc == j0_u32 {
-                            break;
-                        }
-                        cur_row = prev_row;
-                    }
-                    matched += 1;
-                } else if !ws.settled.is_empty() {
-                    // Exact Hall-set pruning: no future unmatched column can reach an unmatched row
-                    // through `settled`. Save the component for O(nnz) dual repair after Phase 2.
-                    for &i_u32 in &ws.settled {
-                        ws.dead_row[i_u32 as usize] = true;
-                    }
-                    dead_components.push(ws.settled.clone());
-                }
-
-                // O(|touched|) buffer reset: zero O(n) clearing inside the loop.
-                ws.q0.clear();
-                ws.heap.clear_reset();
-                for &i_u32 in &ws.touched {
-                    let i = i_u32 as usize;
-                    ws.dist[i] = f64::INFINITY;
-                    ws.visited[i] = false;
-                }
-                ws.touched.clear();
-                ws.settled.clear();
+                let (found, scans) = augment(csc, ws, j0_u32, &mut dead_components, &ensure);
+                edge_scans += scans;
+                matched += usize::from(found);
             }
         }
 
@@ -1598,7 +1813,7 @@ fn match_direction(
         if !dead_components.is_empty() || matched < n {
             for j in 0..n {
                 if ws.col_active_deg[j] > 0 {
-                    ensure_col!(j);
+                    ensure(ws, j);
                 }
             }
         }
@@ -2147,11 +2362,32 @@ mod tests {
     }
 
     #[test]
+    fn fast_matching_balances_uniform_exponent_shifts() {
+        for scale in [1e-80, 1e80] {
+            let n = 8192;
+            let mut t = TripletMatrix::new(n, n);
+            for j in 0..n {
+                t.push(if j < 2 { 1 - j } else { j }, j, scale);
+            }
+            let a = t.to_csc().unwrap();
+            let m = match_near_diagonal(&a, &vec![scale; n], &mut Mc64Workspace::new()).unwrap();
+            for (j, &i) in m.col_to_row.iter().enumerate() {
+                let r = m.row_scale[i];
+                let c = m.col_scale[j];
+                assert!((r * c * scale - 1.).abs() < 1e-14);
+                assert!((0.49..=2.01).contains(&(r / c)));
+            }
+        }
+    }
+
+    #[test]
     fn mc64_exact_global_optimum_vs_bruteforce() {
         // Verify on 30 random 6x6 matrices with extreme weights and sparse zero patterns
         // that MC64 achieves the exact global maximum product matching (over all 6! = 720 perms).
         let n = 6usize;
         let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut fast_ws = Mc64Workspace::new();
+        let mut certified = 0;
         for trial in 0..30 {
             let mut dense = [[0.0_f64; 6]; 6];
             let mut t = TripletMatrix::new(n, n);
@@ -2211,6 +2447,17 @@ mod tests {
                 }
             }
             heap_perms(n, &mut perm, &dense, &mut best_rank, &mut best_log_prod);
+            let peaks: [f64; 6] =
+                std::array::from_fn(|j| dense.iter().map(|r| r[j].abs()).fold(0., f64::max));
+            if let Some(fast) = match_near_diagonal(&m, &peaks, &mut fast_ws) {
+                certified += 1;
+                assert_eq!(best_rank, n);
+                assert_mc64_duals(&m, &fast, 1e-10);
+                let actual: f64 = (0..n)
+                    .map(|j| dense[fast.col_to_row[j]][j].abs().ln())
+                    .sum();
+                assert!((actual - best_log_prod).abs() <= 1e-10 * (1. + best_log_prod.abs()));
+            }
 
             assert_eq!(
                 res.structural_rank, best_rank,
@@ -2232,6 +2479,7 @@ mod tests {
             }
         }
 
+        assert!(certified >= 10, "certified {certified} random matchings");
         // Also test 50 guaranteed full-rank random 6x6 matrices with extreme weights.
         for trial in 0..50 {
             let mut dense = [[0.0_f64; 6]; 6];

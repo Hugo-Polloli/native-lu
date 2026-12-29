@@ -366,6 +366,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.native_lu_stats.argtypes = [c_void_p, ctypes.POINTER(NativeLuStatsC)]
     lib.native_lu_stats.restype = c_int32
 
+    for name in ("native_lu_factor_precision", "native_lu_z_factor_precision"):
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes = [c_void_p, ctypes.POINTER(c_int32)]
+            fn.restype = c_int32
+
     lib.native_lu_free.argtypes = [c_void_p]
     lib.native_lu_free.restype = None
 
@@ -633,7 +639,7 @@ def stats_c_to_dict(s: NativeLuStatsC) -> NativeLuStats:
 def as_float64_ptr(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]:
     """Return `(keepalive_ref, double*, len)` with zero copy for contiguous float64 ndarrays."""
     if _np is not None:
-        arr = _np.ascontiguousarray(seq, dtype=_np.float64)
+        arr = _np.require(seq, dtype=_np.float64, requirements=["C", "A"])
         if arr.ndim != 1:
             arr = arr.ravel()
         ptr = (
@@ -671,8 +677,8 @@ def as_index_ptrs(
             or ri_arr.size > 2_147_483_647
         )
         if use_i64:
-            cp_c = _np.ascontiguousarray(cp_arr, dtype=_np.int64).ravel()
-            ri_c = _np.ascontiguousarray(ri_arr, dtype=_np.int64).ravel()
+            cp_c = _np.require(cp_arr, dtype=_np.int64, requirements=["C", "A"]).ravel()
+            ri_c = _np.require(ri_arr, dtype=_np.int64, requirements=["C", "A"]).ravel()
             cp_p = cp_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             ri_p = (
                 ri_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
@@ -681,8 +687,8 @@ def as_index_ptrs(
             )
             return True, cp_c, cp_p, ri_c, ri_p, int(cp_c.size), int(ri_c.size)
 
-        cp_c = _np.ascontiguousarray(cp_arr, dtype=_np.int32).ravel()
-        ri_c = _np.ascontiguousarray(ri_arr, dtype=_np.int32).ravel()
+        cp_c = _np.require(cp_arr, dtype=_np.int32, requirements=["C", "A"]).ravel()
+        ri_c = _np.require(ri_arr, dtype=_np.int32, requirements=["C", "A"]).ravel()
         cp_p = cp_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
         ri_p = (
             ri_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
@@ -1014,7 +1020,16 @@ class NativeLuSolver:
             "native_lu_stats",
             self._lib,
         )
-        return stats_c_to_dict(st)
+        stats = stats_c_to_dict(st)
+        name = "native_lu_z_factor_precision" if self.is_complex else "native_lu_factor_precision"
+        precision = getattr(self._lib, name, None)
+        if precision is not None:
+            code = ctypes.c_int32()
+            check_status(precision(h, ctypes.byref(code)), name, self._lib)
+            stats["precision_used"] = {
+                -1: None, 0: "fp64", 1: "fp32", 2: "fp64_fallback"
+            }[code.value]
+        return stats
 
 
 __all__ = [

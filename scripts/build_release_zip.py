@@ -2,11 +2,14 @@
 """Deterministic release packager and offline verifier for `native-lu`.
 
 Builds:
-- `<repo-root>/SHA256SUMS` (strictly LF line endings, reproducible manifest of repo release files)
+- `<repo-root>/SHA256SUMS` (LF only, all tracked files except the manifest in a Git checkout)
 - `<output-dir>/native-lu-<version>.zip` (top-level prefix `native-lu-<version>/`)
 - `<output-dir>/SHA256SUMS` (strictly LF line endings, covering the release zip)
 
-Uses only the Python 3 standard library.
+Use `--checksums-only` to refresh the root manifest without creating an archive.
+In a checkout the manifest covers working files named by the Git index. Stage new
+files first. Outside Git it covers the source package. Archive membership always
+uses the release allowlist separately.
 
 Packaged contents inside `native-lu-<version>.zip`:
 - Prebuilt release binaries (from `target/release/`):
@@ -47,6 +50,11 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+if __package__:
+    from .build_wheel import parse_cargo_version
+else:
+    from build_wheel import parse_cargo_version
 
 FIXED_ZIP_DATE_TIME = (2026, 12, 26, 0, 0, 0)
 
@@ -102,6 +110,11 @@ REQUIRED_EXACT_FILES = [
     "include/native_lu.h",
     "adapters/julia/NativeLU.jl",
     "scripts/build_release_zip.py",
+    "scripts/build_wheel.py",
+    "scripts/verify_wheel.py",
+    "pyproject.toml",
+    "benches/bench_python_refactor.py",
+    "benches/check_real_refactor.py",
     "paper/main.tex",
     "paper/references.bib",
     "paper/generate_figures.py",
@@ -137,6 +150,7 @@ REQUIRED_TREES = [
     "tests",
     "examples",
     "python/native_lu",
+    "benches/complex_suitesparse",
 ]
 
 
@@ -552,6 +566,24 @@ def verify_release_offline(
             tmp_obj.cleanup()
 
 
+def root_manifest(repo_root: Path, source: Dict[str, bytes]) -> bytes:
+    """Hash tracked working files without adding them to the release archive."""
+    if not (repo_root / ".git").exists():
+        return format_lf_checksums(source)
+    raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=repo_root)
+    entries = {}
+    for rel in raw.decode("utf-8").split("\0"):
+        if not rel or rel == "SHA256SUMS":
+            continue
+        path = repo_root / rel
+        if path.is_symlink() or not path.is_file() or "\n" in rel or "\r" in rel:
+            raise ValueError(f"Expected a regular file with a single-line name: {rel!r}")
+        entries[rel] = path.read_bytes()
+    if "Cargo.toml" not in entries:
+        raise ValueError("Cargo.toml is absent from the Git index")
+    return format_lf_checksums(entries)
+
+
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Package native-lu release zip, generate LF SHA256SUMS, and verify offline."
@@ -564,8 +596,12 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--version",
-        default="1.0.0",
-        help="Release version string (default: 1.0.0).",
+        help="Override the version read from Cargo.toml.",
+    )
+    parser.add_argument(
+        "--checksums-only",
+        action="store_true",
+        help="Refresh and verify the LF-only root manifest without creating an archive.",
     )
     parser.add_argument(
         "--output-dir",
@@ -602,20 +638,24 @@ def main(argv: List[str]) -> int:
     repo_root = args.repo_root.resolve() if args.repo_root else detect_repo_root(script_dir)
     out_dir = args.output_dir.resolve() if args.output_dir else (repo_root / "dist")
 
-    top_prefix = f"native-lu-{args.version}"
+    version = args.version or parse_cargo_version(repo_root / "Cargo.toml")
+    top_prefix = f"native-lu-{version}"
     zip_path = out_dir / f"{top_prefix}.zip"
     external_sums_path = out_dir / "SHA256SUMS"
     root_sums_path = repo_root / "SHA256SUMS"
 
     zip_entries, repo_entries = build_package_manifest(
         repo_root=repo_root,
-        include_binaries=not args.no_binaries,
+        include_binaries=not (args.no_binaries or args.checksums_only),
     )
 
     # Write strictly-LF repo-root SHA256SUMS covering reproducible repo files
-    root_sums_bytes = format_lf_checksums(repo_entries)
+    root_sums_bytes = root_manifest(repo_root, repo_entries)
     root_sums_path.write_bytes(root_sums_bytes)
-    verify_lf_and_checksums(repo_root, root_sums_path, allow_extra=True)
+    checked = verify_lf_and_checksums(repo_root, root_sums_path, allow_extra=True)
+    print(f"Repo SHA256SUMS: {root_sums_path} ({checked} entries, LF verified)")
+    if args.checksums_only:
+        return 0
 
     # Write deterministic release zip and dist/SHA256SUMS (strictly LF)
     write_deterministic_zip(zip_path, top_prefix, zip_entries)
@@ -624,7 +664,6 @@ def main(argv: List[str]) -> int:
     assert b"\r" not in ext_sums_bytes
     external_sums_path.write_bytes(ext_sums_bytes)
 
-    print(f"Repo SHA256SUMS: {root_sums_path} ({len(repo_entries)} entries, LF verified)")
     print(f"Packaged:        {zip_path} ({zip_path.stat().st_size} bytes, {len(zip_entries)} entries)")
     print(f"Dist SHA256SUMS: {external_sums_path}")
     print(f"  {zip_digest}  {zip_path.name}")

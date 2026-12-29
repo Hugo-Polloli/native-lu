@@ -329,13 +329,26 @@ class NativeSuperLU:
                 f"rhs has incompatible shape {b_arr.shape} for matrix of shape {self.shape}"
             )
 
-        result = self._solver.solve(
-            b_arr, transpose=use_transpose, adjoint=t_key == "H"
-        )
+        try:
+            return self._solver.solve(
+                b_arr, transpose=use_transpose, adjoint=t_key == "H"
+            )
+        finally:
+            if b_arr.ndim == 1 or b_arr.shape[1] > 0:
+                # A guarded complex solve may refactor in double precision
+                # or with general LU, even when the precision code is unchanged.
+                if self._solver.is_complex:
+                    self._cached_lu = None
+                self._stats = self._solver.stats()
 
-        if b_arr.ndim == 1 or b_arr.shape[1] > 0:
+    def _refactor_values(self, data: NDArray[Any]) -> None:
+        self._cached_lu = None
+        try:
+            self._stats = self._solver.refactor(data)
+        except Exception:
+            # Failed in-place numerical updates can invalidate the factors.
             self._stats = self._solver.stats()
-        return result
+            raise
 
     def refactor(
         self, A_or_data: Union[SparseInput, ArrayLike], *, reanalyze: bool = False
@@ -382,10 +395,9 @@ class NativeSuperLU:
                     self._stats = self._solver.analyze_and_factor(
                         self._n, self._pattern_indptr, self._pattern_indices, arr
                     )
-                else:
                     self._cached_lu = None
-                    self._stats = self._solver.refactor(arr)
-                self._cached_lu = None
+                else:
+                    self._refactor_values(arr)
                 return self
 
         n, indptr, indices, data, data_perm, dup_reduce_starts, allow_1d = _to_canonical_csc(
@@ -399,8 +411,7 @@ class NativeSuperLU:
             and np.array_equal(indices, self._pattern_indices)
         )
         if same_pattern:
-            self._cached_lu = None
-            self._stats = self._solver.refactor(data)
+            self._refactor_values(data)
             self._data_perm = (
                 np.array(data_perm, copy=True) if data_perm is not None else None
             )

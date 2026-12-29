@@ -126,8 +126,7 @@ pub fn compute_nd_aat(
     }
     let (sym_ptr, sym_row, _) = super::build_sym_pattern_fast(csc, row_to_col);
     if let Some(cg) = super::try_compress_graph(n, &sym_ptr, &sym_row, 1.05) {
-        let c_perm =
-            compute_nested_dissection_par(cg.n_comp, &cg.col_ptr, &cg.row_idx, num_threads);
+        let c_perm = weighted_nd(cg.n_comp, &cg.col_ptr, &cg.row_idx, &cg.vwgt, num_threads);
         cg.expand_perm(&c_perm)
     } else {
         compute_nested_dissection_par(n, &sym_ptr, &sym_row, num_threads)
@@ -153,6 +152,16 @@ pub fn compute_nested_dissection_par(
     row_idx: &[usize],
     num_threads: usize,
 ) -> Vec<usize> {
+    weighted_nd(n, col_ptr, row_idx, &[], num_threads)
+}
+
+pub(super) fn weighted_nd(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    weights: &[u32],
+    num_threads: usize,
+) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
     }
@@ -166,6 +175,7 @@ pub fn compute_nested_dissection_par(
         return super::amd_aat::compute_amd(n, col_ptr, row_idx);
     }
 
+    let num_threads = crate::parallel::scoped_thread_limit(num_threads);
     let threads = if num_threads == 0 {
         detect_default_threads()
     } else {
@@ -173,7 +183,13 @@ pub fn compute_nested_dissection_par(
     }
     .max(1);
 
-    let g = Graph::from_csc(n, col_ptr, row_idx);
+    let mut g = Graph::from_csc(n, col_ptr, row_idx);
+    if !weights.is_empty() {
+        assert_eq!(weights.len(), n);
+        g.vwgt = weights.to_vec();
+        g.tvwgt = weights.iter().map(|&v| v as u64).sum();
+        g.max_vwgt = *weights.iter().max().unwrap();
+    }
     if g.adjncy.is_empty() {
         return (0..n).collect();
     }
@@ -1090,6 +1106,26 @@ fn find_connected_components(g: &Graph) -> (usize, Vec<u32>) {
     (num_comps as usize, comp_id)
 }
 
+// A contracted vertex represents a whole set of unknowns, even after
+// disconnected components, hubs, and separators have been excised.
+fn subset_weights(g: &Graph, verts: &[u32]) -> (Vec<u32>, u64, u32) {
+    if g.vwgt.is_empty() {
+        return (Vec::new(), verts.len() as u64, 1);
+    }
+    let mut total = 0u64;
+    let mut max = 1;
+    let w = verts
+        .iter()
+        .map(|&v| {
+            let weight = g.vwgt[v as usize];
+            total += weight as u64;
+            max = max.max(weight);
+            weight
+        })
+        .collect();
+    (w, total, max)
+}
+
 fn extract_component_subgraph(
     g: &Graph,
     orig_ids: &[usize],
@@ -1131,15 +1167,16 @@ fn extract_component_subgraph(
         }
     }
 
+    let (vwgt, tvwgt, max_vwgt) = subset_weights(g, verts);
     (
         Graph {
             n: sub_n,
             xadj,
             adjncy,
             adjwgt: Vec::new(),
-            vwgt: Vec::new(),
-            tvwgt: sub_n as u64,
-            max_vwgt: 1,
+            vwgt,
+            tvwgt,
+            max_vwgt,
             halo_xadj,
             halo_nbrs,
         },
@@ -1202,15 +1239,16 @@ fn extract_induced_subgraph(
         local_id[u_u32 as usize] = u32::MAX;
     }
 
+    let (vwgt, tvwgt, max_vwgt) = subset_weights(g, verts);
     (
         Graph {
             n: sub_n,
             xadj,
             adjncy,
             adjwgt: Vec::new(),
-            vwgt: Vec::new(),
-            tvwgt: sub_n as u64,
-            max_vwgt: 1,
+            vwgt,
+            tvwgt,
+            max_vwgt,
             halo_xadj,
             halo_nbrs,
         },
@@ -1297,14 +1335,15 @@ fn extract_three_subgraphs(
                 halo_xadj.push(halo_nbrs.len());
             }
         }
+        let (vwgt, tvwgt, max_vwgt) = subset_weights(g, verts);
         Graph {
             n: sub_n,
             xadj,
             adjncy,
             adjwgt: Vec::new(),
-            vwgt: Vec::new(),
-            tvwgt: sub_n as u64,
-            max_vwgt: 1,
+            vwgt,
+            tvwgt,
+            max_vwgt,
             halo_xadj,
             halo_nbrs,
         }
@@ -1484,7 +1523,100 @@ fn compute_vertex_separator(g: &Graph, rng: &mut Rng, pool: Option<&SharedPool>)
         }
     }
 
+    refine_band(g, &mut part);
     part
+}
+
+// Refine a band around a large separator. Splitting each vertex into
+// an in/out pair turns a weighted vertex cut into an ordinary flow cut.
+// Bound the network and the path length before using FlatDinic's DFS.
+fn refine_band(g: &Graph, part: &mut [u8]) {
+    if g.n < 8192 || g.adjncy.len() < 8 * g.n || g.tvwgt * 2 < 3 * g.n as u64 {
+        return;
+    }
+    let mut verts: Vec<_> = part
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| **p == 2)
+        .map(|(i, _)| i)
+        .collect();
+    if verts.is_empty() || verts.len() > 8192 {
+        return;
+    }
+    let mut id = vec![u32::MAX; g.n];
+    for (i, &v) in verts.iter().enumerate() {
+        id[v] = i as u32;
+    }
+    for j in 0..verts.len() {
+        let v = verts[j];
+        for &u in &g.adjncy[g.xadj[v]..g.xadj[v + 1]] {
+            let u = u as usize;
+            if id[u] == u32::MAX {
+                id[u] = verts.len() as u32;
+                verts.push(u);
+            }
+        }
+    }
+    if verts.len() > 32768 || verts.iter().map(|&v| g.degree(v)).sum::<usize>() > 600_000 {
+        return;
+    }
+    let mut net = FlatDinic::new();
+    let src = 2 * verts.len();
+    let sink = src + 1;
+    net.reset(sink + 1);
+    let initial = partition_weights(g, part);
+    let inf = initial[2] as i64 + 1;
+    for (i, &v) in verts.iter().enumerate() {
+        net.add_edge(2 * i, 2 * i + 1, g.vwgt_of(v) as i64);
+        let mut pinned = false;
+        for &u in &g.adjncy[g.xadj[v]..g.xadj[v + 1]] {
+            let j = id[u as usize];
+            if j == u32::MAX {
+                pinned = true;
+            } else {
+                net.add_edge(2 * i + 1, 2 * j as usize, inf);
+            }
+        }
+        if pinned {
+            if part[v] == 0 {
+                net.add_edge(src, 2 * i, inf);
+            } else {
+                net.add_edge(2 * i + 1, sink, inf);
+            }
+        }
+    }
+    let mut flow = 0;
+    while net.bfs(src, sink) {
+        if net.level[sink] > 96 {
+            return;
+        }
+        net.iter.copy_from_slice(&net.head);
+        loop {
+            let f = net.dfs(src, sink, inf);
+            if f == 0 {
+                break;
+            }
+            flow += f;
+            if flow >= initial[2] as i64 {
+                return;
+            }
+        }
+    }
+    net.mark_reachable_from_source(src);
+    let mut trial = part.to_vec();
+    for (i, &v) in verts.iter().enumerate() {
+        trial[v] = if net.vis[2 * i + 1] {
+            0
+        } else if net.vis[2 * i] {
+            2
+        } else {
+            1
+        };
+    }
+    let w = partition_weights(g, &trial);
+    if w[2] < initial[2] && is_partition_balanced(w, g.tvwgt, g.max_vwgt) {
+        part.copy_from_slice(&trial);
+    }
 }
 
 /// Exact structural twin matching (2-hop identical adjacency) among currently unmatched vertices.
@@ -4000,6 +4132,41 @@ mod tests {
             }
         }
         (cnt[0], cnt[1], cnt[2])
+    }
+
+    #[test]
+    fn weighted_flow_reduces_the_separator_without_crossing_edges() {
+        // Each layer is a clique, joined to both neighboring layers.
+        // The middle separator has heavier vertices than either neighbor.
+        let (width, layers) = (8, 1025);
+        let mut edges = Vec::new();
+        for v in 0..width * layers {
+            for u in v + 1..((v / width + 2).min(layers) * width) {
+                edges.push((v, u));
+            }
+        }
+        let (cp, ri) = build_symmetric_csc(width * layers, &edges);
+        let mut g = Graph::from_csc(width * layers, &cp, &ri);
+        let mut part: Vec<u8> = (0..g.n)
+            .map(|v| match (v / width).cmp(&(layers / 2)) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Greater => 1,
+                _ => 2,
+            })
+            .collect();
+        g.vwgt = part.iter().map(|&p| if p == 2 { 7 } else { 2 }).collect();
+        g.tvwgt = g.vwgt.iter().map(|&x| u64::from(x)).sum();
+        g.max_vwgt = 7;
+        let old = partition_weights(&g, &part);
+        refine_band(&g, &mut part);
+        assert_valid_separator(&g, &part);
+        let new = partition_weights(&g, &part);
+        assert_eq!(new[2], 2 * width as u64);
+        assert!(new[2] < old[2]);
+        assert!(is_partition_balanced(new, g.tvwgt, g.max_vwgt));
+        let unchanged = part.clone();
+        refine_band(&g, &mut part);
+        assert_eq!(part, unchanged);
     }
 
     #[test]

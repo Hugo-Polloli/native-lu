@@ -2,15 +2,22 @@
 
 All notable changes to `native-lu` are documented in this file.
 
-## [1.3.0] - 2026-12-29
+## [1.3.0-alpha.1] - Unreleased
 
-- Added complex128 CSC factorization, numerical refactorization, normal, transpose and adjoint solves, and compensated complex iterative refinement.
-- Added complex Rust and C APIs, automatic Python dtype selection and complex coordinate Matrix Market benchmark input.
-- Added split-packed four-product complex GEMM on AVX-512, AVX2, NEON and scalar CPUs. Real kernels retain their existing dispatch.
-- Reused complex panel workspaces, shared packed left panels across parallel column chunks and padded front strides that would otherwise align to 4 KiB.
-- Corrected strict pivot rejection on unscaled triangular systems and applied configured small-pivot perturbations to BTF singletons. Nonfinite upper panel entries now fail immediately.
-- Reused the Matrix Market input buffer and added the complex refactor example to the four wheel verification jobs.
-- Added [complex SuiteSparse measurements](benches/complex_suitesparse/) on Xeon 8581C and EPYC 9B45. Native LU met the backward-error and time limits on 20/23 and 22/23 cases. It was faster on 5/18 and 5/20 passing pairs against PARDISO and on 13/14 against SciPy SuperLU on each CPU.
+- Added complex128 CSC factorization, numerical refactorization, normal, transpose and adjoint solves in Rust, C and Python. The CLI accepts complex coordinate Matrix Market files.
+- Added blocked complex panels, parallel triangular solves and an AVX-512 1m update. Complex solves process blocks of four or eight right-hand sides and refine each column against the original matrix.
+- Added guarded transpose-symmetric and Hermitian factorizations. Subtrees with exactly real entries can use real front storage and arithmetic. Numerical refactorization checks these conditions again.
+- Added optional complex64 multifrontal preconditioning, double-precision refinement and a full precision retry. Large real block triangular systems can use FP32 on the dominant diagonal block. C and Python now report the precision of the active factors.
+- Changed Auto ordering to exploit verified lattices, repeated equation groups, exact graph twins, weighted separators and low-degree elimination on irregular graphs. Reused the elimination tree, symbolic counts, assembly maps and eligible child updates.
+- Overlapped structural decomposition and diagonal matching for large sparse circuits. Nested block preprocessing respects the solver's thread limit. Block solves reuse scratch space and distinguish an invalid input from overflow during substitution.
+- Real Auto analysis can omit stored zeros on large sparse inputs. A value change that activates an omitted entry rebuilds the plan on the original pattern.
+- Fixed false singularity reports after rescaling small dense blocks with independent trace entries. Used binary row scaling and direct division in strict dense blocks of order three and above. Retained strict pivot rejection and propagated cancellation scales. Corrected strict pivot rejection on unscaled triangular systems and applied configured small-pivot perturbations to block triangular singletons.
+- Limited pivot threshold relaxation on fronts with moderate inherited delays. Low-level block and multifrontal solves now reject incomplete factors after a numerical refactor failure. A subsequent successful refactor restores them.
+- Matched the accumulation order of short AVX-512 FP64 updates across full and partial tiles so a triangular solve can split a column range without changing the last bits of that update.
+- Removed changes to MXCSR control bits from FP32 factorization. FP32 solves use direct division when a subnormal right-hand side would overflow the reciprocal used for normalization. Transposed batches reject nonfinite scaled columns. Tightened mixed-precision acceptance for caller tolerances below `1e-12` and protected the backward-error calculation against overflow in the denominator.
+- Corrected statistics after failed updates and precision retries. The SciPy wrapper discards cached complex factors after a solve that could have changed them. The real and complex C interfaces check buffer alignment and representable lengths before use. Python accepts misaligned NumPy inputs by copying them when needed. The complex C solve accepts an empty batch on a factored handle.
+- Read the archive version from `Cargo.toml` by default, included wheel tooling and the paired benchmark files in source packages, and added `--checksums-only` to refresh the root manifest without a ZIP.
+- Added independent numerical checks on both real corpora and paired [SuiteSparse benchmarks](benches/complex_suitesparse/) for cold solves, refactors and multiple right-hand sides. The previous complex baseline remains available at `a0e182e`.
 
 ## [1.2.0] - 2026-12-28
 

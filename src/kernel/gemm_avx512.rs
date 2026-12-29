@@ -27,6 +27,10 @@ use std::sync::Mutex;
 use super::{SimdLevel, active_simd_level};
 use crate::parallel::DagPool;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "z1m.rs"]
+pub(super) mod z1m;
+
 #[cfg(target_arch = "aarch64")]
 #[path = "gemm_neon.rs"]
 mod neon;
@@ -1252,9 +1256,7 @@ pub(crate) unsafe fn sgemm_sub_par_with_raw<P>(
         || (k <= 2 && m.saturating_mul(n) < 65_536)
     {
         unsafe {
-            sgemm_sub_raw(
-                level, layout, m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc,
-            );
+            sgemm_sub_raw(level, layout, m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
         }
         return;
     }
@@ -1262,7 +1264,7 @@ pub(crate) unsafe fn sgemm_sub_par_with_raw<P>(
     match level {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 => unsafe {
-            avx512_f32::gemm_sub_par_avx512_f32(
+            avx512_f32::gemm_sub_par_avx512_f32::<false, _>(
                 layout,
                 m,
                 n,
@@ -1273,6 +1275,7 @@ pub(crate) unsafe fn sgemm_sub_par_with_raw<P>(
                 ldb,
                 c_ptr,
                 ldc,
+                false,
                 num_threads,
                 &par_for,
             );
@@ -1346,7 +1349,9 @@ pub(crate) unsafe fn sgemm_sub_raw(
     match level {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 => unsafe {
-            avx512_f32::gemm_sub_avx512_f32(layout, m, n, k, a, lda, b, ldb, c, ldc);
+            avx512_f32::gemm_sub_avx512_f32::<false>(
+                layout, m, n, k, a, lda, b, ldb, c, ldc, false,
+            );
         },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe {
@@ -1624,7 +1629,7 @@ mod avx512_f64 {
     /// Pack `B` (`kc x n`, col-major, stride `ldb`) into strips of `kc x 8`
     /// (`dst[(s * kc + p) * 8 + jj] = B[p, s * 8 + jj]`) using in-register 8x8 AVX-512 transposes.
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn pack_b_nn_8(
+    pub(super) unsafe fn pack_b_nn_8(
         n: usize,
         s0: usize,
         s1: usize,
@@ -1773,7 +1778,7 @@ mod avx512_f64 {
     /// Zen 5 `24x8` full AVX-512 microkernel: `C[0..24, 0..8] -= ap * bp^T`.
     #[target_feature(enable = "avx512f,fma")]
     #[inline(never)]
-    unsafe fn uk_24x8_full(
+    pub(super) unsafe fn uk_24x8_full(
         kc: usize,
         mut ap: *const f64,
         mut bp: *const f64,
@@ -2731,13 +2736,19 @@ mod avx512_f64 {
                     }
                     while j < n {
                         let cp = c_row.add(j * ldc);
-                        let mut acc = _mm512_maskz_loadu_pd(mask, cp);
+                        // Keep the same reduction order as the full tiles. A
+                        // column can move into a tail when a DAG task splits TRSM.
+                        let mut acc = _mm512_setzero_pd();
                         let bp = b.add(j * ldb);
                         for p in 0..k {
                             let av = _mm512_maskz_loadu_pd(mask, a_row.add(p * lda));
                             acc = _mm512_fnmadd_pd(av, _mm512_set1_pd(*bp.add(p)), acc);
                         }
-                        _mm512_mask_storeu_pd(cp, mask, acc);
+                        _mm512_mask_storeu_pd(
+                            cp,
+                            mask,
+                            _mm512_add_pd(_mm512_maskz_loadu_pd(mask, cp), acc),
+                        );
                         j += 1;
                     }
                 } else if mr <= 16 {
@@ -2786,8 +2797,8 @@ mod avx512_f64 {
                     }
                     while j < n {
                         let cp = c_row.add(j * ldc);
-                        let mut c00 = _mm512_loadu_pd(cp);
-                        let mut c10 = _mm512_maskz_loadu_pd(mask, cp.add(8));
+                        let mut c00 = _mm512_setzero_pd();
+                        let mut c10 = _mm512_setzero_pd();
                         let bp = b.add(j * ldb);
                         for p in 0..k {
                             let ap = a_row.add(p * lda);
@@ -2795,8 +2806,12 @@ mod avx512_f64 {
                             c00 = _mm512_fnmadd_pd(_mm512_loadu_pd(ap), vb, c00);
                             c10 = _mm512_fnmadd_pd(_mm512_maskz_loadu_pd(mask, ap.add(8)), vb, c10);
                         }
-                        _mm512_storeu_pd(cp, c00);
-                        _mm512_mask_storeu_pd(cp.add(8), mask, c10);
+                        _mm512_storeu_pd(cp, _mm512_add_pd(_mm512_loadu_pd(cp), c00));
+                        _mm512_mask_storeu_pd(
+                            cp.add(8),
+                            mask,
+                            _mm512_add_pd(_mm512_maskz_loadu_pd(mask, cp.add(8)), c10),
+                        );
                         j += 1;
                     }
                 } else {
@@ -2858,20 +2873,25 @@ mod avx512_f64 {
                     }
                     while j < n {
                         let cp = c_row.add(j * ldc);
-                        let mut c00 = _mm512_loadu_pd(cp);
-                        let mut c10 = _mm512_loadu_pd(cp.add(8));
-                        let mut c20 = _mm512_maskz_loadu_pd(mask, cp.add(16));
+                        let mut c00 = _mm512_setzero_pd();
+                        let mut c10 = _mm512_setzero_pd();
+                        let mut c20 = _mm512_setzero_pd();
                         let bp = b.add(j * ldb);
                         for p in 0..k {
                             let ap = a_row.add(p * lda);
                             let vb = _mm512_set1_pd(*bp.add(p));
                             c00 = _mm512_fnmadd_pd(_mm512_loadu_pd(ap), vb, c00);
                             c10 = _mm512_fnmadd_pd(_mm512_loadu_pd(ap.add(8)), vb, c10);
-                            c20 = _mm512_fnmadd_pd(_mm512_maskz_loadu_pd(mask, ap.add(16)), vb, c20);
+                            c20 =
+                                _mm512_fnmadd_pd(_mm512_maskz_loadu_pd(mask, ap.add(16)), vb, c20);
                         }
-                        _mm512_storeu_pd(cp, c00);
-                        _mm512_storeu_pd(cp.add(8), c10);
-                        _mm512_mask_storeu_pd(cp.add(16), mask, c20);
+                        _mm512_storeu_pd(cp, _mm512_add_pd(_mm512_loadu_pd(cp), c00));
+                        _mm512_storeu_pd(cp.add(8), _mm512_add_pd(_mm512_loadu_pd(cp.add(8)), c10));
+                        _mm512_mask_storeu_pd(
+                            cp.add(16),
+                            mask,
+                            _mm512_add_pd(_mm512_maskz_loadu_pd(mask, cp.add(16)), c20),
+                        );
                         j += 1;
                     }
                 }
@@ -2883,7 +2903,7 @@ mod avx512_f64 {
     // ---- Macro-Tile Execution & Zen 5 Cache Blocking ----
 
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn run_rect_macro_tile(
+    pub(super) unsafe fn run_rect_macro_tile(
         kc: usize,
         m: usize,
         n: usize,
@@ -2940,7 +2960,7 @@ mod avx512_f64 {
     }
 
     #[inline]
-    fn choose_tiles_avx512(m: usize, n: usize, kc: usize, nt: usize) -> (usize, usize) {
+    pub(super) fn choose_tiles_avx512(m: usize, n: usize, kc: usize, nt: usize) -> (usize, usize) {
         if nt <= 1 {
             let mc_l2 = ((73_728 / kc.max(1)) / MR_AVX512_F64).clamp(2, 24) * MR_AVX512_F64;
             let nc_l3 = (512usize / NR_AVX512_F64) * NR_AVX512_F64;
@@ -4030,7 +4050,7 @@ mod avx512_f32 {
     }
 
     #[inline]
-    fn choose_kc_f32(m: usize, n: usize, k: usize) -> usize {
+    fn choose_kc_f32<const COMPLEX: bool>(m: usize, n: usize, k: usize) -> usize {
         const KC_MAX: usize = 512;
         const L3_PACK_BUDGET_FLOATS: usize = 16 * 1024 * 1024;
         let mn = m.saturating_add(n).max(1);
@@ -4040,7 +4060,13 @@ mod avx512_f32 {
             k
         } else {
             let chunks = k.div_ceil(kc_cap);
-            k.div_ceil(chunks)
+            let step = k.div_ceil(chunks);
+            // Each column of a complex operand produces two real columns.
+            if COMPLEX {
+                step.next_multiple_of(2)
+            } else {
+                step
+            }
         }
     }
 
@@ -4076,7 +4102,7 @@ mod avx512_f32 {
 
     #[target_feature(enable = "avx512f,fma")]
     #[inline]
-    unsafe fn pack_a_dispatch_f32(
+    unsafe fn pack_a_dispatch_f32<const COMPLEX: bool>(
         layout: GemmLayout,
         m: usize,
         s0: usize,
@@ -4087,6 +4113,11 @@ mod avx512_f32 {
         lda: usize,
         pa: *mut f32,
     ) {
+        if COMPLEX {
+            debug_assert!(matches!(layout, GemmLayout::Nn));
+            // SAFETY: an induced column pair is never split by a KC boundary.
+            return unsafe { super::z1m::pack_a32(m, s0, s1, kc, pc, a, lda, pa) };
+        }
         match layout {
             GemmLayout::Nn | GemmLayout::Nt => unsafe {
                 pack_a_nn_48_f32(m, s0, s1, kc, a.add(pc * lda), lda, pa);
@@ -4120,8 +4151,15 @@ mod avx512_f32 {
         }
     }
 
+    // Two real lanes per complex row. The first tile touching the
+    // diagonal also updates a small, unused part above the diagonal.
+    #[inline]
+    fn first_lower_row(strip: usize) -> usize {
+        (2 * strip * NR_AVX512_F32 / MR_AVX512_F32) * MR_AVX512_F32
+    }
+
     #[target_feature(enable = "avx512f,fma")]
-    pub unsafe fn gemm_sub_avx512_f32(
+    pub unsafe fn gemm_sub_avx512_f32<const COMPLEX: bool>(
         layout: GemmLayout,
         m: usize,
         n: usize,
@@ -4132,14 +4170,18 @@ mod avx512_f32 {
         ldb: usize,
         c: *mut f32,
         ldc: usize,
+        lower: bool,
     ) {
         TL_WS_F32.with(|cell| {
             let mut ws = cell.borrow_mut();
-            let kc_step = choose_kc_f32(m, n, k);
+            let kc_step = choose_kc_f32::<COMPLEX>(m, n, k);
             let (mc, nc_slab) = choose_tiles_f32(m, n, kc_step, 1);
             let n_a = m.div_ceil(MR_AVX512_F32);
             let n_b = n.div_ceil(NR_AVX512_F32);
-            let slab_strips = (nc_slab / NR_AVX512_F32).max(1);
+            let mut slab_strips = (nc_slab / NR_AVX512_F32).max(1);
+            if COMPLEX && lower {
+                slab_strips = slab_strips.min(6);
+            }
 
             let mut pc = 0usize;
             while pc < k {
@@ -4147,13 +4189,17 @@ mod avx512_f32 {
                 let pa = ws.ensure_a(n_a * MR_AVX512_F32 * kc);
                 let pb = ws.ensure_b(n_b * NR_AVX512_F32 * kc);
                 unsafe {
-                    pack_a_dispatch_f32(layout, m, 0, n_a, kc, pc, a, lda, pa);
+                    pack_a_dispatch_f32::<COMPLEX>(layout, m, 0, n_a, kc, pc, a, lda, pa);
                     pack_b_dispatch_f32(layout, n, 0, n_b, kc, pc, b, ldb, pb);
 
                     let mut js0 = 0usize;
                     while js0 < n_b {
                         let js1 = (js0 + slab_strips).min(n_b);
-                        let mut ic = 0usize;
+                        let mut ic = if COMPLEX && lower {
+                            first_lower_row(js0)
+                        } else {
+                            0
+                        };
                         while ic < m {
                             let ic1 = (ic + mc).min(m);
                             run_rect_macro_tile_f32(kc, m, n, ic, ic1, js0, js1, pa, pb, c, ldc);
@@ -4168,7 +4214,7 @@ mod avx512_f32 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
-    pub unsafe fn gemm_sub_par_avx512_f32<P>(
+    pub unsafe fn gemm_sub_par_avx512_f32<const COMPLEX: bool, P>(
         layout: GemmLayout,
         m: usize,
         n: usize,
@@ -4179,6 +4225,7 @@ mod avx512_f32 {
         ldb: usize,
         c: *mut f32,
         ldc: usize,
+        lower: bool,
         nt: usize,
         par_for: &P,
     ) where
@@ -4190,18 +4237,25 @@ mod avx512_f32 {
 
         let mut lease = SharedLeaseF32::acquire();
         let ws = lease.get_mut();
-        let kc_step = choose_kc_f32(m, n, k);
+        let kc_step = choose_kc_f32::<COMPLEX>(m, n, k);
         let (mc, nc_slab) = choose_tiles_f32(m, n, kc_step, nt);
         let n_a = m.div_ceil(MR_AVX512_F32);
         let n_b = n.div_ceil(NR_AVX512_F32);
-        let slab_strips = (nc_slab / NR_AVX512_F32).max(1);
+        let mut slab_strips = (nc_slab / NR_AVX512_F32).max(1);
+        if COMPLEX && lower {
+            slab_strips = slab_strips.min(6);
+        }
         let num_jslabs = n_b.div_ceil(slab_strips);
 
         ws.tiles.clear();
         for jsb in 0..num_jslabs {
             let js0 = jsb * slab_strips;
             let js1 = (js0 + slab_strips).min(n_b);
-            let mut ic = 0usize;
+            let mut ic = if COMPLEX && lower {
+                first_lower_row(js0)
+            } else {
+                0
+            };
             while ic < m {
                 let ic1 = (ic + mc).min(m);
                 ws.tiles.push((ic, ic1, js0, js1));
@@ -4222,7 +4276,17 @@ mod avx512_f32 {
                 let a_s0 = tid * n_a / pack_tasks;
                 let a_s1 = (tid + 1) * n_a / pack_tasks;
                 if a_s0 < a_s1 {
-                    pack_a_dispatch_f32(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
+                    pack_a_dispatch_f32::<COMPLEX>(
+                        layout,
+                        m,
+                        a_s0,
+                        a_s1,
+                        kc,
+                        pc,
+                        a_s.ptr(),
+                        lda,
+                        pa_s.ptr(),
+                    );
                 }
                 let b_s0 = tid * n_b / pack_tasks;
                 let b_s1 = (tid + 1) * n_b / pack_tasks;
@@ -5558,6 +5622,47 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f64, f64::max);
         assert!(max_err < 1e-12, "tiled dgemm max_err={max_err:.3e}");
+    }
+
+    #[test]
+    fn short_k_updates_preserve_bits_when_trsm_splits_columns() {
+        if active_simd_level() != SimdLevel::Avx512 {
+            return;
+        }
+        for m in [1, 8, 9, 16, 17, 24, 31, 45, 56, 85, 96] {
+            for k in [3, 7, 16, 31, 48] {
+                let n = 137;
+                let (lda, ldb, ldc) = (m + 1, k + 3, m + 5);
+                let a = rand_f64(lda * k, 0x417);
+                let b = rand_f64(ldb * n, 0x28b);
+                let initial = rand_f64(ldc * n, 0x562);
+                let mut whole = initial.clone();
+                dgemm_sub(m, n, k, &a, lda, &b, ldb, &mut whole, ldc);
+                for width in [23, 25, 32, 63] {
+                    let mut chunks = initial.clone();
+                    for j in (0..n).step_by(width) {
+                        dgemm_sub(
+                            m,
+                            (n - j).min(width),
+                            k,
+                            &a,
+                            lda,
+                            &b[j * ldb..],
+                            ldb,
+                            &mut chunks[j * ldc..],
+                            ldc,
+                        );
+                    }
+                    assert!(
+                        whole
+                            .iter()
+                            .zip(&chunks)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "m={m}, k={k}, width={width}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! sparse direct LU solver (`PAQ = LU`).
 
 pub mod complex;
-pub use complex::{Complex64, Complex128, C64, ComplexOp, ComplexCscMatrix, ComplexLuSolver};
+pub use complex::{C64, Complex64, Complex128, ComplexCscMatrix, ComplexLuSolver, ComplexOp};
 pub mod ffi;
 pub mod kernel;
 pub mod matrix;
@@ -22,16 +22,15 @@ pub use types::{
 use std::time::Instant;
 
 use crate::numeric::fp32::{
-    Fp32FactorWorkspace, Fp32LuFactors, factor_multifrontal_fp32_with_ws,
-    fp32_ir_converged, refactor_multifrontal_fp32, solve_fp32_transpose_with_gmres_ir_par,
-    solve_fp32_with_gmres_ir_par,
+    Fp32FactorWorkspace, Fp32LuFactors, factor_fp32_using_plan, fp32_ir_converged,
+    refactor_fp32_using_plan, solve_mixed_ir,
 };
 use crate::numeric::multifrontal::{
-    HybridAnalysis, HybridFactors, HybridPlan, hybrid_analyze, hybrid_factor,
-    hybrid_refactor_values,
+    HybridAnalysis, HybridFactors, HybridPlan, hybrid_analyze, hybrid_analyze_canonical,
+    hybrid_factor, hybrid_factor_with_mixed_block, hybrid_refactor_values,
 };
 use crate::numeric::solve::{
-    ScaledGpFactors, SolveWorkspace, solve_multi_rhs_with_ir_ws,
+    LinearFactor, SolveWorkspace, solve_multi_rhs_with_ir_ws,
     solve_transpose_with_ir_par_ws_report, solve_with_ir_par_ws_report,
 };
 use crate::parallel::DagPool;
@@ -39,14 +38,26 @@ use crate::parallel::DagPool;
 /// Crate version string exposed to CLI and C-ABI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// The maximum IEEE 754 exponent is all ones if any input is a NaN
+// or infinity. Keep the common case vectorizable and locate the first
+// invalid element only when the reduction reports a problem.
+#[inline]
+fn first_nonfinite(values: &[f64]) -> Option<usize> {
+    let mask = f64::INFINITY.to_bits();
+    if values.iter().map(|x| x.to_bits() & mask).max() == Some(mask) {
+        values.iter().position(|v| !v.is_finite())
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn validate_finite_slice(vals: &[f64], label: &str) -> Result<(), LuError> {
-    for (i, &v) in vals.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(LuError::InvalidMatrix(format!(
-                "non-finite {label} value {v} at index {i}"
-            )));
-        }
+    if let Some(i) = first_nonfinite(vals) {
+        return Err(LuError::InvalidMatrix(format!(
+            "non-finite {label} value {} at index {i}",
+            vals[i]
+        )));
     }
     Ok(())
 }
@@ -54,11 +65,175 @@ fn validate_finite_slice(vals: &[f64], label: &str) -> Result<(), LuError> {
 /// Internal storage for the active numerical factorization.
 #[derive(Debug)]
 enum SolverFactors {
-    Fp64(HybridFactors),
+    Hybrid(HybridFactors),
     Fp32 {
         factors: Fp32LuFactors,
         workspace: Fp32FactorWorkspace,
     },
+}
+
+impl SolverFactors {
+    fn linear(&self) -> &dyn LinearFactor {
+        match self {
+            Self::Hybrid(hf) => hf,
+            Self::Fp32 { factors, .. } => factors,
+        }
+    }
+
+    fn is_mixed(&self) -> bool {
+        match self {
+            Self::Hybrid(hf) => hf.stats().precision_used == ActualPrecision::Fp32,
+            Self::Fp32 { .. } => true,
+        }
+    }
+}
+
+// On a large, low-fill system a full GMRES cycle can cost
+// more than an FP64 factorization by repeatedly streaming the factors.
+// Limit the Krylov basis on this path and upgrade if it fails to meet
+// the same backward-error target. Standalone FP32 factors have no
+// full-precision retry and retain their normal refinement policy.
+fn short_mixed_cycle(stats: &LuStats) -> bool {
+    stats.n >= 65536 && stats.flops_factor <= 256. * stats.nnz_l.saturating_add(stats.nnz_u) as f64
+}
+
+fn precision_retry(error: &LuError) -> bool {
+    matches!(
+        error,
+        LuError::NumericalBreakdown(_) | LuError::Singular(_) | LuError::AllocationFailed(_)
+    )
+}
+
+/// Sparse input formats can contain large numbers of inactive entries.
+/// Keep the original CSC layout for the public fixed-pattern interface.
+/// A change to a removed position invalidates the compact symbolic plan.
+#[derive(Debug)]
+struct InactivePattern {
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    kept: Vec<u32>,
+    omitted: Vec<u32>,
+}
+
+impl InactivePattern {
+    fn analyze(
+        a: CscMatrix,
+        opts: &LuOptions,
+        pool: &DagPool,
+    ) -> Result<(CscMatrix, Option<Self>, HybridAnalysis), LuError> {
+        let nnz = a.values.len();
+        // Honor explicit analysis choices and keep small patterns intact.
+        // On meshes with repeated groups, an inexpensive quotient ordering
+        // also pays off on moderately sized matrices.
+        let eligible = opts.ordering == OrderingStrategy::Auto
+            && opts.btf == BtfMode::Auto
+            && opts.scaling == ScalingMode::Auto
+            && (1 << 18..=u32::MAX as usize).contains(&nnz)
+            && a.is_square();
+        if eligible {
+            let width = a.n_cols.div_ceil((2 * pool.num_threads()).max(1)).max(2048);
+            let mut zeros = vec![0usize; a.n_cols.div_ceil(width)];
+            crate::parallel::for_chunks_mut(pool, &mut zeros, 1, |i, dst| {
+                let j = i * width;
+                let cols = a.col_ptr[j]..a.col_ptr[(j + width).min(a.n_cols)];
+                dst[0] = a.values[cols].iter().filter(|&&v| v == 0.).count();
+            });
+            let count = zeros.iter().sum::<usize>();
+            if count >= nnz.div_ceil(8) {
+                let groups = crate::ordering::equations::groups(&a);
+                if nnz >= 1 << 20 || groups.is_some() {
+                    let (compact, kept, omitted) = Self::strip(&a, width, &zeros, count, pool);
+                    if let Ok(plan) =
+                        hybrid_analyze_canonical(&compact, opts, pool, groups.as_deref())
+                    {
+                        let original = Self {
+                            col_ptr: a.col_ptr,
+                            row_idx: a.row_idx,
+                            kept,
+                            omitted,
+                        };
+                        return Ok((compact, Some(original), plan));
+                    }
+                }
+            }
+        }
+        // Stored zeros can complete a structural transversal even when
+        // the initial numerical snapshot is singular. In that case run
+        // the ordinary full-pattern analysis and return its result.
+        let plan = hybrid_analyze_canonical(&a, opts, pool, None)?;
+        Ok((a, None, plan))
+    }
+
+    // Each column range has known lengths in the compact CSC and both
+    // value maps. Splitting the slices at those offsets preserves input
+    // order independently of the order in which the tasks run.
+    fn strip(
+        a: &CscMatrix,
+        width: usize,
+        zeros: &[usize],
+        count: usize,
+        pool: &DagPool,
+    ) -> (CscMatrix, Vec<u32>, Vec<u32>) {
+        fn take<'a, T>(slice: &mut &'a mut [T], n: usize) -> &'a mut [T] {
+            let (left, right) = std::mem::take(slice).split_at_mut(n);
+            *slice = right;
+            left
+        }
+        let nnz = a.nnz() - count;
+        let mut col_ptr = vec![0; a.n_cols + 1];
+        let mut row_idx = vec![0; nnz];
+        let mut values = vec![0.; nnz];
+        let mut kept = vec![0; nnz];
+        let mut omitted = vec![0; count];
+        let mut rows = &mut row_idx[..];
+        let mut vals = &mut values[..];
+        let mut keep = &mut kept[..];
+        let mut skip = &mut omitted[..];
+        let mut first = 0;
+        let mut parts = Vec::with_capacity(zeros.len());
+        for (i, cp) in col_ptr[1..].chunks_mut(width).enumerate() {
+            let col = i * width;
+            let len = a.col_ptr[col + cp.len()] - a.col_ptr[col] - zeros[i];
+            parts.push((
+                first,
+                cp,
+                take(&mut rows, len),
+                take(&mut vals, len),
+                take(&mut keep, len),
+                take(&mut skip, zeros[i]),
+            ));
+            first += len;
+        }
+        crate::parallel::for_chunks_mut(pool, &mut parts, 1, |i, part| {
+            let (first, cp, rows, vals, keep, skip) = &mut part[0];
+            let mut k = 0;
+            let mut z = 0;
+            for (j, pointer) in cp.iter_mut().enumerate() {
+                let col = i * width + j;
+                for p in a.col_ptr[col]..a.col_ptr[col + 1] {
+                    if a.values[p] == 0. {
+                        skip[z] = p as u32;
+                        z += 1;
+                    } else {
+                        rows[k] = a.row_idx[p];
+                        vals[k] = a.values[p];
+                        keep[k] = p as u32;
+                        k += 1;
+                    }
+                }
+                *pointer = *first + k;
+            }
+            debug_assert_eq!((k, z), (keep.len(), skip.len()));
+        });
+        let compact = CscMatrix {
+            n_rows: a.n_rows,
+            n_cols: a.n_cols,
+            col_ptr,
+            row_idx,
+            values,
+        };
+        (compact, kept, omitted)
+    }
 }
 
 /// High-level general unsymmetric sparse direct LU solver (`PAQ = LU`).
@@ -75,6 +250,7 @@ pub struct LuSolver {
     options: LuOptions,
     pool: Option<DagPool>,
     matrix: Option<CscMatrix>,
+    inactive: Option<InactivePattern>,
     analysis: Option<HybridAnalysis>,
     factors: Option<SolverFactors>,
     solve_ws: SolveWorkspace,
@@ -95,6 +271,7 @@ impl LuSolver {
             options,
             pool: None,
             matrix: None,
+            inactive: None,
             analysis: None,
             factors: None,
             solve_ws: SolveWorkspace::new(),
@@ -127,22 +304,43 @@ impl LuSolver {
     /// Run preprocessing (MC64 matching/equilibration), BTF decomposition, fill-reducing ordering,
     /// and symbolic analysis on `matrix`.
     pub fn analyze(&mut self, matrix: &CscMatrix) -> Result<(), LuError> {
-        self.options.validate()?;
         matrix.validate()?;
-        if !matrix.is_square() {
-            return Err(LuError::DimensionMismatch(format!(
-                "LuSolver requires a square matrix, got {}x{}",
-                matrix.n_rows, matrix.n_cols
-            )));
-        }
+        self.analyze_owned(matrix.clone())
+    }
 
+    // The Rust entry point validates before cloning. The C parser has
+    // already validated all columns, including entries we might omit.
+    pub(crate) fn analyze_owned(&mut self, matrix: CscMatrix) -> Result<(), LuError> {
+        self.options.validate()?;
         let _ = self.ensure_pool();
         let pool = self.pool.as_ref().expect("pool initialized");
-        let analysis = hybrid_analyze(matrix, &self.options, pool)?;
+        let start = Instant::now();
+        let (matrix, inactive, mut analysis) =
+            InactivePattern::analyze(matrix, &self.options, pool)?;
+        analysis.analyze_ms = start.elapsed().as_secs_f64() * 1000.;
+        let stats = Self::analysis_stats(
+            &analysis,
+            inactive
+                .as_ref()
+                .map_or(analysis.nnz_a, |full| full.row_idx.len()),
+        );
+        self.matrix = Some(matrix);
+        self.inactive = inactive;
+        self.analysis = Some(analysis);
+        self.factors = None;
+        self.cached_a_inf = None;
+        self.cached_a_one = None;
+        self.stats = stats;
+        self.analyzed = true;
+        self.factored = false;
+        self.fp32_failed = false;
+        Ok(())
+    }
 
+    fn analysis_stats(analysis: &HybridAnalysis, nnz_a: usize) -> LuStats {
         let mut stats = LuStats {
             n: analysis.n,
-            nnz_a: analysis.nnz_a,
+            nnz_a,
             analyze_ms: analysis.analyze_ms,
             ordering_used: analysis.ordering_used,
             ..LuStats::default()
@@ -167,16 +365,16 @@ impl LuSolver {
             }
         }
 
-        self.matrix = Some(matrix.clone());
-        self.analysis = Some(analysis);
-        self.factors = None;
-        self.cached_a_inf = None;
-        self.cached_a_one = None;
-        self.stats = stats;
-        self.analyzed = true;
+        stats
+    }
+
+    /// Keep analysis diagnostics available while dropping every numerical
+    /// statistic from a factorization that is no longer usable.
+    fn discard_factors(&mut self) {
         self.factored = false;
-        self.fp32_failed = false;
-        Ok(())
+        self.factors = None;
+        self.stats =
+            Self::analysis_stats(self.analysis.as_ref().expect("analyzed solver"), self.nnz());
     }
 
     /// Perform numerical factorization of `matrix` (must match the analyzed pattern).
@@ -194,7 +392,11 @@ impl LuSolver {
                 )));
             }
             if let Some(analyzed) = &self.matrix {
-                if matrix.col_ptr != analyzed.col_ptr || matrix.row_idx != analyzed.row_idx {
+                let (cp, ri) = match &self.inactive {
+                    Some(full) => (&full.col_ptr, &full.row_idx),
+                    None => (&analyzed.col_ptr, &analyzed.row_idx),
+                };
+                if &matrix.col_ptr != cp || &matrix.row_idx != ri {
                     return Err(LuError::InvalidMatrix(
                         "factor matrix sparsity pattern differs from analyzed pattern; call analyze() first".into(),
                     ));
@@ -211,25 +413,68 @@ impl LuSolver {
                 "factor_values called before analyze".into(),
             ));
         }
-        {
-            let mat = self.matrix.as_mut().ok_or_else(|| {
-                LuError::InvalidOption("factor_values called before analyze".into())
-            })?;
-            if values.len() != mat.values.len() {
-                return Err(LuError::DimensionMismatch(format!(
-                    "values.len() = {} != analyzed nnz = {}",
-                    values.len(),
-                    mat.values.len()
-                )));
-            }
-            validate_finite_slice(values, "matrix")?;
-            mat.values.copy_from_slice(values);
-        }
+        self.stage_values(values)?;
+        self.factor_loaded()
+    }
 
+    /// Copy the new values and report whether an omitted position was
+    /// activated. Once promoted, all future factors use the full pattern.
+    fn stage_values(&mut self, values: &[f64]) -> Result<bool, LuError> {
+        if values.len() != self.nnz() {
+            return Err(LuError::DimensionMismatch(format!(
+                "values.len() = {} != analyzed nnz = {}",
+                values.len(),
+                self.nnz()
+            )));
+        }
+        validate_finite_slice(values, "matrix")?;
+        self.cached_a_inf = None;
+        self.cached_a_one = None;
+        let pool = self.pool.as_ref().expect("analyzed solver has a pool");
+        let mat = self.matrix.as_mut().expect("matrix analyzed");
+        let size = (mat.nnz() / pool.num_threads().max(1)).max(131072);
+        if let Some(full) = &self.inactive {
+            if full.omitted.iter().any(|&p| values[p as usize] != 0.) {
+                // Invalidate before reanalysis. On failure retain the
+                // previous analyzed pattern, never stale numerical factors.
+                self.factors = None;
+                self.factored = false;
+                self.stats = Self::analysis_stats(
+                    self.analysis.as_ref().expect("matrix analyzed"),
+                    values.len(),
+                );
+                let original = CscMatrix {
+                    n_rows: mat.n_rows,
+                    n_cols: mat.n_cols,
+                    col_ptr: full.col_ptr.clone(),
+                    row_idx: full.row_idx.clone(),
+                    values: values.to_vec(),
+                };
+                let plan = hybrid_analyze(&original, &self.options, pool)?;
+                self.stats = Self::analysis_stats(&plan, values.len());
+                self.analysis = Some(plan);
+                self.fp32_failed = false;
+                self.matrix = Some(original);
+                self.inactive = None;
+                return Ok(true);
+            }
+            crate::parallel::for_chunks_mut(pool, &mut mat.values, size, |offset, dst| {
+                for (v, &p) in dst.iter_mut().zip(&full.kept[offset..]) {
+                    *v = values[p as usize];
+                }
+            });
+        } else {
+            crate::parallel::for_chunks_mut(pool, &mut mat.values, size, |offset, dst| {
+                dst.copy_from_slice(&values[offset..offset + dst.len()]);
+            });
+        }
+        Ok(false)
+    }
+
+    fn factor_loaded(&mut self) -> Result<(), LuError> {
         // Invalidate any prior factorization before attempting a fresh factor so an error
         // never leaves stale or half-built factors attached to updated matrix values.
-        self.factored = false;
-        self.factors = None;
+        self.discard_factors();
         self.cached_a_inf = None;
         self.cached_a_one = None;
 
@@ -249,13 +494,14 @@ impl LuSolver {
             } = &analysis.plan
             {
                 let mut ws = Fp32FactorWorkspace::with_threads(pool.num_threads());
-                match factor_multifrontal_fp32_with_ws(
+                match factor_fp32_using_plan(
                     mat,
                     symbolic,
                     &analysis.matching,
                     &self.options,
                     pool,
                     &mut ws,
+                    analysis.mf_perm_cache.as_ref().map(|(_, _, map)| map),
                 ) {
                     Ok(mut fp32_fac) => {
                         fp32_fac.stats.analyze_ms = analysis.analyze_ms;
@@ -265,6 +511,7 @@ impl LuSolver {
                         fp32_fac.stats.num_singletons = usize::from(analysis.n == 1);
                         fp32_fac.stats.precision_used = ActualPrecision::Fp32;
                         self.stats = fp32_fac.stats.clone();
+                        self.stats.nnz_a = self.nnz();
                         self.factors = Some(SolverFactors::Fp32 {
                             factors: fp32_fac,
                             workspace: ws,
@@ -287,16 +534,35 @@ impl LuSolver {
             }
         }
 
-        let hf = hybrid_factor(mat, analysis, &self.options, pool)?;
-        self.stats = hf.stats().clone();
-        self.stats.precision_used = if self.options.precision == PrecisionMode::Fp32Ir {
-            ActualPrecision::Fp64Fallback
-        } else {
-            ActualPrecision::Fp64
-        };
-        self.factors = Some(SolverFactors::Fp64(hf));
-        self.factored = true;
+        let mixed_block = self.options.precision == PrecisionMode::Fp32Ir
+            && !self.fp32_failed
+            && analysis.btf_pre_mf.iter().any(|b| b.dim > analysis.n / 2);
+        let hf =
+            match hybrid_factor_with_mixed_block(mat, analysis, &self.options, pool, mixed_block) {
+                Ok(factors) => factors,
+                Err(e) if mixed_block && precision_retry(&e) => {
+                    if crate::symbolic::profile_enabled() {
+                        eprintln!("[FP32-FALLBACK] diagonal block failed -> FP64: {e}");
+                    }
+                    self.fp32_failed = true;
+                    hybrid_factor(mat, analysis, &self.options, pool)?
+                }
+                Err(e) => return Err(e),
+            };
+        self.install_hybrid(hf);
         Ok(())
+    }
+
+    fn install_hybrid(&mut self, hf: HybridFactors) {
+        self.stats = hf.stats().clone();
+        self.stats.nnz_a = self.nnz();
+        if self.options.precision == PrecisionMode::Fp32Ir
+            && self.stats.precision_used != ActualPrecision::Fp32
+        {
+            self.stats.precision_used = ActualPrecision::Fp64Fallback;
+        }
+        self.factors = Some(SolverFactors::Hybrid(hf));
+        self.factored = true;
     }
 
     /// Fast zero-allocation numerical refactorization for updated matrix values with identical
@@ -305,122 +571,67 @@ impl LuSolver {
         if !self.factored || self.factors.is_none() {
             return self.factor_values(values);
         }
-        {
-            let mat = self.matrix.as_mut().ok_or_else(|| {
-                LuError::InvalidOption("refactor_values called before analyze".into())
-            })?;
-            if values.len() != mat.values.len() {
-                return Err(LuError::DimensionMismatch(format!(
-                    "values.len() = {} != analyzed nnz = {}",
-                    values.len(),
-                    mat.values.len()
-                )));
-            }
-            validate_finite_slice(values, "matrix")?;
-            mat.values.copy_from_slice(values);
+        if self.stage_values(values)? {
+            return self.factor_loaded();
         }
-        self.cached_a_inf = None;
-        self.cached_a_one = None;
-
+        let values = &self.matrix.as_ref().expect("matrix analyzed").values[..];
         let pool = self.pool.as_ref().expect("pool initialized");
         let analysis = self.analysis.as_ref().expect("analysis present");
 
-        match self.factors.as_mut().expect("factors present") {
-            SolverFactors::Fp64(hf) => {
-                if let Err(e) = hybrid_refactor_values(values, analysis, hf, &self.options, pool) {
-                    self.factored = false;
-                    self.factors = None;
-                    return Err(e);
-                }
-                self.stats = hf.stats().clone();
-                self.stats.precision_used = if self.options.precision == PrecisionMode::Fp32Ir {
-                    ActualPrecision::Fp64Fallback
-                } else {
-                    ActualPrecision::Fp64
-                };
-                return Ok(());
-            }
-            SolverFactors::Fp32 { factors, workspace } if !self.fp32_failed => {
-                if let HybridPlan::Multifrontal {
-                    symbolic,
-                    ordering_used,
-                } = &analysis.plan
-                {
-                    match refactor_multifrontal_fp32(
-                        values,
-                        symbolic,
-                        factors,
-                        &self.options,
-                        pool,
-                        workspace,
-                    ) {
-                        Ok(()) => {
-                            factors.stats.analyze_ms = analysis.analyze_ms;
-                            factors.stats.ordering_used = *ordering_used;
-                            factors.stats.num_btf_blocks = usize::from(analysis.n > 0);
-                            factors.stats.max_btf_block = analysis.n;
-                            factors.stats.num_singletons = usize::from(analysis.n == 1);
-                            factors.stats.precision_used = ActualPrecision::Fp32;
-                            self.stats = factors.stats.clone();
-                            return Ok(());
-                        }
-                        Err(LuError::NumericalBreakdown(_))
-                        | Err(LuError::Singular(_))
-                        | Err(LuError::AllocationFailed(_)) => {
-                            self.fp32_failed = true;
-                        }
-                        Err(e) => {
-                            self.factored = false;
-                            self.factors = None;
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            SolverFactors::Fp32 { .. } => {
-                // Sticky upgrade: `fp32_failed` was marked by a previous slow or failed FP32 solve;
-                // fall through to FP64 factorization below.
-            }
+        if self.fp32_failed && self.factors.as_ref().is_some_and(SolverFactors::is_mixed) {
+            return self.fallback_fp32_to_fp64();
         }
-
-        // Clean FP64 fallback if FP32 refactorization overflowed, OOM'd, or broke down.
-        let mat = self.matrix.as_ref().expect("matrix present");
-        match hybrid_factor(mat, analysis, &self.options, pool) {
-            Ok(hf) => {
-                self.stats = hf.stats().clone();
-                self.stats.precision_used = ActualPrecision::Fp64Fallback;
-                self.factors = Some(SolverFactors::Fp64(hf));
-                self.factored = true;
+        let current = self.factors.as_mut().expect("factors present");
+        let mixed = current.is_mixed();
+        let result = match current {
+            SolverFactors::Hybrid(hf) => {
+                hybrid_refactor_values(values, analysis, hf, &self.options, pool)
+                    .map(|()| hf.stats().clone())
+            }
+            SolverFactors::Fp32 { factors, workspace } => {
+                let HybridPlan::Multifrontal { symbolic, .. } = &analysis.plan else {
+                    unreachable!("standalone FP32 factors require a multifrontal plan")
+                };
+                refactor_fp32_using_plan(
+                    values,
+                    symbolic,
+                    factors,
+                    &self.options,
+                    pool,
+                    workspace,
+                    analysis.mf_perm_cache.as_ref().map(|(_, _, map)| map),
+                )
+                .map(|()| factors.stats.clone())
+            }
+        };
+        match result {
+            Ok(mut stats) => {
+                stats.analyze_ms = analysis.analyze_ms;
+                stats.ordering_used = analysis.ordering_used;
+                stats.nnz_a = self.nnz();
+                stats.precision_used = self.stats.precision_used;
+                self.stats = stats;
                 Ok(())
             }
+            Err(e) if mixed && precision_retry(&e) => self.fallback_fp32_to_fp64(),
             Err(e) => {
-                self.factored = false;
-                self.factors = None;
+                self.discard_factors();
                 Err(e)
             }
         }
     }
 
-    /// Upgrade an active `Fp32` factorization to full `Fp64` when FP32 GMRES-IR cannot reach
-    /// target backward error on an extremely ill-conditioned system.
+    /// The mixed factor has failed the residual or factorization guard.
+    /// Drop it before allocating a double-precision replacement.
     fn fallback_fp32_to_fp64(&mut self) -> Result<(), LuError> {
         self.fp32_failed = true;
+        self.discard_factors();
         let pool = self.pool.as_ref().expect("pool initialized");
         let mat = self.matrix.as_ref().expect("matrix present");
         let analysis = self.analysis.as_ref().expect("analysis present");
-        match hybrid_factor(mat, analysis, &self.options, pool) {
-            Ok(hf) => {
-                self.stats = hf.stats().clone();
-                self.stats.precision_used = ActualPrecision::Fp64Fallback;
-                self.factors = Some(SolverFactors::Fp64(hf));
-                Ok(())
-            }
-            Err(e) => {
-                self.factored = false;
-                self.factors = None;
-                Err(e)
-            }
-        }
+        let hf = hybrid_factor(mat, analysis, &self.options, pool)?;
+        self.install_hybrid(hf);
+        Ok(())
     }
 
     /// Solve `A x = rhs`, returning `x`.
@@ -432,13 +643,22 @@ impl LuSolver {
 
     /// Solve `A x = rhs` into a preallocated output slice `x`.
     pub fn solve_into(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), LuError> {
+        self.solve_vector(rhs, x, false)
+    }
+
+    fn solve_vector(&mut self, rhs: &[f64], x: &mut [f64], transpose: bool) -> Result<(), LuError> {
         let n = self.n();
+        let op = if transpose {
+            "solve_transpose"
+        } else {
+            "solve"
+        };
         if !self.factored || self.factors.is_none() {
-            return Err(LuError::InvalidOption("solve called before factor".into()));
+            return Err(LuError::InvalidOption(format!("{op} called before factor")));
         }
         if rhs.len() != n || x.len() != n {
             return Err(LuError::DimensionMismatch(format!(
-                "solve buffer length mismatch: rhs={}, x={}, expected {n}",
+                "{op} buffer length mismatch: rhs={}, x={}, expected {n}",
                 rhs.len(),
                 x.len()
             )));
@@ -447,171 +667,92 @@ impl LuSolver {
         if n == 0 {
             return Ok(());
         }
-
-        let t0 = Instant::now();
-        let mut fallback_needed = false;
-        let mut sticky_fp32_upgrade = false;
-        if self.options.ir_max_iters > 0 && self.cached_a_inf.is_none() {
-            let mat = self.matrix.as_ref().expect("matrix present");
-            self.cached_a_inf = Some(mat.inf_norm());
+        let start = Instant::now();
+        let mat = self.matrix.as_ref().expect("matrix present");
+        let norm = if transpose {
+            &mut self.cached_a_one
+        } else {
+            &mut self.cached_a_inf
+        };
+        if norm.is_none()
+            && (self.options.ir_max_iters > 0
+                || self.factors.as_ref().is_some_and(SolverFactors::is_mixed))
+        {
+            *norm = Some(if transpose {
+                mat.one_norm()
+            } else {
+                mat.inf_norm()
+            });
         }
-        let cached_a_inf = self.cached_a_inf;
-        let fp32_already_failed = self.fp32_failed;
-        let result = {
-            let mat = self.matrix.as_ref().expect("matrix present");
+        let cached = *norm;
+        let (iters, berr, report) = loop {
+            // A retry can install new factors and still fail to solve.
+            // Publish an invalid error estimate until this attempt succeeds.
+            self.stats.solve_ms = 0.;
+            self.stats.ir_iters = 0;
+            self.stats.gmres_inner_iters = 0;
+            self.stats.backward_err = f64::INFINITY;
             let factors = self.factors.as_ref().expect("factors present");
+            let mat = self.matrix.as_ref().expect("matrix present");
             let pool = self.pool.as_ref();
-            match factors {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_with_ir_par_ws_report(
+            if factors.is_mixed() {
+                if !self.fp32_failed {
+                    match solve_mixed_ir(
                         mat,
-                        factors,
+                        factors.linear(),
                         rhs,
                         x,
                         &self.options,
+                        transpose,
                         pool,
-                        cached_a_inf,
+                        cached,
                         &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    solve_with_ir_par_ws_report(
-                        mat,
-                        &scaled,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp32 { factors, .. } => {
-                    if fp32_already_failed {
-                        fallback_needed = true;
-                        Ok((0, f64::INFINITY, 0))
-                    } else {
-                        match solve_fp32_with_gmres_ir_par(
-                            mat,
-                            factors,
-                            rhs,
-                            x,
-                            &self.options,
-                            pool,
-                            cached_a_inf,
-                            &mut self.solve_ws,
-                        ) {
-                            Ok((iters, berr, rep)) => {
-                                if rep.gmres_total_inner_iters >= 40 {
-                                    sticky_fp32_upgrade = true;
-                                }
-                                Ok((iters, berr, rep.gmres_total_inner_iters))
+                        short_mixed_cycle(&self.stats),
+                    ) {
+                        Ok(result) => {
+                            if result.2.gmres_total_inner_iters >= 40 {
+                                self.fp32_failed = true;
                             }
-                            Err(LuError::NumericalBreakdown(msg)) => {
-                                if crate::symbolic::profile_enabled() {
-                                    eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
-                                }
-                                fallback_needed = true;
-                                Ok((0, f64::INFINITY, 0))
-                            }
-                            Err(e) => Err(e),
+                            break result;
                         }
+                        Err(e) if precision_retry(&e) => {
+                            if crate::symbolic::profile_enabled() {
+                                eprintln!("[FP32-FALLBACK] refinement failed -> FP64: {e}");
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
+                self.fallback_fp32_to_fp64()?;
+                continue;
             }
+            break if transpose {
+                solve_transpose_with_ir_par_ws_report(
+                    mat,
+                    factors.linear(),
+                    rhs,
+                    x,
+                    &self.options,
+                    pool,
+                    cached,
+                    &mut self.solve_ws,
+                )?
+            } else {
+                solve_with_ir_par_ws_report(
+                    mat,
+                    factors.linear(),
+                    rhs,
+                    x,
+                    &self.options,
+                    pool,
+                    cached,
+                    &mut self.solve_ws,
+                )?
+            };
         };
-
-        let (ir_iters, berr, gmres_inner_iters) = if fallback_needed {
-            self.fallback_fp32_to_fp64()?;
-            let mat = self.matrix.as_ref().expect("matrix present");
-            let pool = self.pool.as_ref();
-            match self.factors.as_ref().expect("fp64 factors") {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    let (it, be, rep) = solve_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    let (it, be, rep) = solve_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    let (it, be, rep) = solve_with_ir_par_ws_report(
-                        mat,
-                        &scaled,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_inf,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp32 { .. } => unreachable!(),
-            }
-        } else {
-            if sticky_fp32_upgrade {
-                self.fp32_failed = true;
-            }
-            result?
-        };
-
-        self.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        self.stats.ir_iters = ir_iters;
-        self.stats.gmres_inner_iters = gmres_inner_iters;
+        self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
+        self.stats.ir_iters = iters;
+        self.stats.gmres_inner_iters = report.gmres_total_inner_iters;
         self.stats.backward_err = berr;
         Ok(())
     }
@@ -631,190 +772,7 @@ impl LuSolver {
 
     /// Solve the transposed system `A^T x = rhs` into `x`.
     pub fn solve_transpose_into(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), LuError> {
-        let n = self.n();
-        if !self.factored || self.factors.is_none() {
-            return Err(LuError::InvalidOption(
-                "solve_transpose called before factor".into(),
-            ));
-        }
-        if rhs.len() != n || x.len() != n {
-            return Err(LuError::DimensionMismatch(format!(
-                "solve_transpose buffer length mismatch: rhs={}, x={}, expected {n}",
-                rhs.len(),
-                x.len()
-            )));
-        }
-        validate_finite_slice(rhs, "rhs")?;
-        if n == 0 {
-            return Ok(());
-        }
-
-        let t0 = Instant::now();
-        let mut fallback_needed = false;
-        let mut sticky_fp32_upgrade = false;
-        if self.options.ir_max_iters > 0 && self.cached_a_one.is_none() {
-            let mat = self.matrix.as_ref().expect("matrix present");
-            self.cached_a_one = Some(mat.one_norm());
-        }
-        let cached_a_one = self.cached_a_one;
-        let fp32_already_failed = self.fp32_failed;
-        let result = {
-            let mat = self.matrix.as_ref().expect("matrix present");
-            let factors = self.factors.as_ref().expect("factors present");
-            let pool = self.pool.as_ref();
-            match factors {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        &scaled,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )
-                    .map(|(it, be, rep)| (it, be, rep.gmres_total_inner_iters))
-                }
-                SolverFactors::Fp32 { factors, .. } => {
-                    if fp32_already_failed {
-                        fallback_needed = true;
-                        Ok((0, f64::INFINITY, 0))
-                    } else {
-                        match solve_fp32_transpose_with_gmres_ir_par(
-                            mat,
-                            factors,
-                            rhs,
-                            x,
-                            &self.options,
-                            pool,
-                            cached_a_one,
-                            &mut self.solve_ws,
-                        ) {
-                            Ok((iters, berr, rep)) => {
-                                if rep.gmres_total_inner_iters >= 40 {
-                                    sticky_fp32_upgrade = true;
-                                }
-                                Ok((iters, berr, rep.gmres_total_inner_iters))
-                            }
-                            Err(LuError::NumericalBreakdown(msg)) => {
-                                if crate::symbolic::profile_enabled() {
-                                    eprintln!("[FP32-FALLBACK] solve GMRES-IR failed -> FP64: {msg}");
-                                }
-                                fallback_needed = true;
-                                Ok((0, f64::INFINITY, 0))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-            }
-        };
-
-        let (ir_iters, berr, gmres_inner_iters) = if fallback_needed {
-            self.fallback_fp32_to_fp64()?;
-            let mat = self.matrix.as_ref().expect("matrix present");
-            let pool = self.pool.as_ref();
-            match self.factors.as_ref().expect("fp64 factors") {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        factors,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    let (it, be, rep) = solve_transpose_with_ir_par_ws_report(
-                        mat,
-                        &scaled,
-                        rhs,
-                        x,
-                        &self.options,
-                        pool,
-                        cached_a_one,
-                        &mut self.solve_ws,
-                    )?;
-                    (it, be, rep.gmres_total_inner_iters)
-                }
-                SolverFactors::Fp32 { .. } => unreachable!(),
-            }
-        } else {
-            if sticky_fp32_upgrade {
-                self.fp32_failed = true;
-            }
-            result?
-        };
-
-        self.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        self.stats.ir_iters = ir_iters;
-        self.stats.gmres_inner_iters = gmres_inner_iters;
-        self.stats.backward_err = berr;
-        Ok(())
+        self.solve_vector(rhs, x, true)
     }
 
     /// Solve `A X = B` for `nrhs` column-major right-hand sides (`rhs.len() == n * nrhs`),
@@ -851,136 +809,52 @@ impl LuSolver {
             return Ok(());
         }
 
-        let t0 = Instant::now();
-        let mut fallback_needed = false;
-        let result = {
-            let mat = self.matrix.as_ref().expect("matrix present");
+        let start = Instant::now();
+        let (iters, berr) = loop {
+            // A retry can install new factors and still fail to solve.
+            // Publish an invalid error estimate until this attempt succeeds.
+            self.stats.solve_ms = 0.;
+            self.stats.ir_iters = 0;
+            self.stats.gmres_inner_iters = 0;
+            self.stats.backward_err = f64::INFINITY;
             let factors = self.factors.as_ref().expect("factors present");
-            match factors {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        factors,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        factors,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        &scaled,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )
-                }
-                SolverFactors::Fp32 { factors, .. } => {
-                    let mut fp32_opts = self.options.clone();
-                    fp32_opts.use_gmres_ir = true;
-                    fp32_opts.ir_max_iters = fp32_opts.ir_max_iters.max(4);
-                    match solve_multi_rhs_with_ir_ws(
-                        mat,
-                        factors,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &fp32_opts,
-                        &mut self.solve_ws,
-                    ) {
-                        Ok((iters, berr)) if fp32_ir_converged(berr, self.options.ir_tol) => {
-                            Ok((iters, berr))
-                        }
-                        Ok(_) | Err(LuError::NumericalBreakdown(_)) => {
-                            fallback_needed = true;
-                            Ok((0, f64::INFINITY))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            }
-        };
-
-        let (ir_iters, berr) = if fallback_needed {
-            self.fallback_fp32_to_fp64()?;
             let mat = self.matrix.as_ref().expect("matrix present");
-            match self.factors.as_ref().expect("fp64 factors") {
-                SolverFactors::Fp64(HybridFactors::Multifrontal { factors, .. }) => {
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        factors,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )?
-                }
-                SolverFactors::Fp64(HybridFactors::BtfKlu { factors, .. }) => {
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        factors,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )?
-                }
-                SolverFactors::Fp64(HybridFactors::SparseGp {
-                    factors,
-                    row_scale,
-                    col_scale,
-                    ..
-                }) => {
-                    let scaled = ScaledGpFactors {
-                        factors,
-                        row_scale,
-                        col_scale,
-                    };
-                    solve_multi_rhs_with_ir_ws(
-                        mat,
-                        &scaled,
-                        rhs,
-                        sol,
-                        nrhs,
-                        &self.options,
-                        &mut self.solve_ws,
-                    )?
-                }
-                SolverFactors::Fp32 { .. } => unreachable!(),
+            if !factors.is_mixed() {
+                break solve_multi_rhs_with_ir_ws(
+                    mat,
+                    factors.linear(),
+                    rhs,
+                    sol,
+                    nrhs,
+                    &self.options,
+                    &mut self.solve_ws,
+                )?;
             }
-        } else {
-            result?
+            if !self.fp32_failed {
+                let mut opts = self.options.clone();
+                opts.use_gmres_ir = true;
+                opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
+                opts.ir_max_iters = opts.ir_max_iters.max(4);
+                match solve_multi_rhs_with_ir_ws(
+                    mat,
+                    factors.linear(),
+                    rhs,
+                    sol,
+                    nrhs,
+                    &opts,
+                    &mut self.solve_ws,
+                ) {
+                    Ok((i, be)) if fp32_ir_converged(be, self.options.ir_tol) => break (i, be),
+                    Ok(_) => {}
+                    Err(e) if precision_retry(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            self.fallback_fp32_to_fp64()?;
         };
-
-        self.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        self.stats.ir_iters = ir_iters;
+        self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
+        self.stats.ir_iters = iters;
+        self.stats.gmres_inner_iters = 0;
         self.stats.backward_err = berr;
         Ok(())
     }
@@ -988,7 +862,7 @@ impl LuSolver {
     /// Optionally materialize `(L, U)` as CSC matrices when supported by the active factor engine.
     pub fn extract_lu_csc(&self) -> Option<(CscMatrix, CscMatrix)> {
         match self.factors.as_ref()? {
-            SolverFactors::Fp64(hf) => hf.extract_lu_csc(),
+            SolverFactors::Hybrid(hf) => hf.extract_lu_csc(),
             SolverFactors::Fp32 { .. } => None,
         }
     }
@@ -1014,7 +888,10 @@ impl LuSolver {
     /// Matrix nonzero count (`0` before `analyze`).
     #[inline]
     pub fn nnz(&self) -> usize {
-        self.matrix.as_ref().map_or(0, CscMatrix::nnz)
+        self.inactive.as_ref().map_or_else(
+            || self.matrix.as_ref().map_or(0, CscMatrix::nnz),
+            |p| p.row_idx.len(),
+        )
     }
 
     /// Returns `true` if `analyze` has succeeded.
@@ -1033,6 +910,218 @@ impl LuSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_filter_ranges_include_empty_and_all_zero_columns() {
+        let n = 13;
+        let mut ptr = vec![0];
+        let mut rows = Vec::new();
+        let mut vals = Vec::new();
+        for j in 0..n {
+            if j % 4 != 0 {
+                for i in 0..n {
+                    rows.push(i);
+                    vals.push(if j < 4 || (i + j) % 3 == 0 {
+                        -0.
+                    } else {
+                        (i + j + 1) as f64
+                    });
+                }
+            }
+            ptr.push(rows.len());
+        }
+        let a = CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: ptr,
+            row_idx: rows,
+            values: vals,
+        };
+        let keep: Vec<_> = (0..a.nnz())
+            .filter(|&p| a.values[p] != 0.)
+            .map(|p| p as u32)
+            .collect();
+        let skip: Vec<_> = (0..a.nnz())
+            .filter(|&p| a.values[p] == 0.)
+            .map(|p| p as u32)
+            .collect();
+        let pool = DagPool::new(2);
+        for width in [1, 2, 4, 5, 13, 16] {
+            let zeros: Vec<_> = (0..n)
+                .step_by(width)
+                .map(|j| {
+                    a.values[a.col_ptr[j]..a.col_ptr[(j + width).min(n)]]
+                        .iter()
+                        .filter(|&&v| v == 0.)
+                        .count()
+                })
+                .collect();
+            let (b, k, z) = InactivePattern::strip(&a, width, &zeros, skip.len(), &pool);
+            assert_eq!(k, keep);
+            assert_eq!(z, skip);
+            b.validate().unwrap();
+            for j in 0..n {
+                let col = b.col_ptr[j]..b.col_ptr[j + 1];
+                let expected = (a.col_ptr[j]..a.col_ptr[j + 1]).filter(|&p| a.values[p] != 0.);
+                assert!(
+                    col.map(|p| (b.row_idx[p], b.values[p]))
+                        .eq(expected.map(|p| (a.row_idx[p], a.values[p])))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stored_zeros_in_mixed_blocks_reactivate_across_a_split_equation_group() {
+        let n = 24_000;
+        // The last group of four straddles the boundary between the
+        // irreducible main block and an upper triangular chain.
+        let large = 20_001;
+        let mut a = CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+            values: Vec::new(),
+        };
+        let mut activate = 0;
+        for j in 0..n {
+            let start = (j / 4 * 4usize).saturating_sub(4);
+            for i in start..(j / 4 * 4 + 8).min(n) {
+                let v = if i == j {
+                    3.
+                } else if i < large && j < large && i.abs_diff(j) <= 4 {
+                    -0.071
+                } else if i + 1 == j {
+                    -0.2
+                } else {
+                    0.
+                };
+                if i == large && j == large - 1 {
+                    activate = a.values.len();
+                }
+                a.row_idx.push(i);
+                a.values.push(v);
+            }
+            a.col_ptr.push(a.values.len());
+        }
+        let mut s = LuSolver::analyze_and_factor(
+            &a,
+            LuOptions {
+                num_threads: 2,
+                precision: PrecisionMode::Fp32Ir,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.stats().max_btf_block, large);
+        assert!(s.inactive.is_some());
+        let b: Vec<_> = (0..n).map(|i| (i as f64 * 1.2).sin()).collect();
+        for pass in 0..3 {
+            if pass == 1 {
+                a.values[0] = 4.;
+            }
+            if pass == 2 {
+                a.values[activate] = 0.32;
+            }
+            if pass != 0 {
+                s.refactor_values(&a.values).unwrap();
+            }
+            assert_eq!(s.inactive.is_some(), pass < 2);
+            assert_eq!(s.nnz(), a.nnz());
+            let x = s.solve(&b).unwrap();
+            assert!(a.backward_error(&x, &b) < 1e-12);
+            let x = s.solve_transpose(&b).unwrap();
+            assert!(a.transpose().backward_error(&x, &b) < 1e-12);
+            assert_eq!(s.stats().precision_used, ActualPrecision::Fp32);
+        }
+        assert_eq!(s.stats().max_btf_block, n);
+    }
+
+    #[test]
+    fn stored_zeros_activate_on_factor_and_on_refactor() {
+        let n = 32768;
+        let width = 32;
+        // A block diagonal pattern with only the diagonal initially active.
+        // Include both signs of zero and entries at both ends of the map.
+        let mut a = CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: (0..=n).map(|i| width * i).collect(),
+            row_idx: (0..n)
+                .flat_map(|j| (j / width * width)..(j / width * width + width))
+                .collect(),
+            values: vec![-0.; n * width],
+        };
+        for j in 0..n {
+            a.values[j * width + j % width] = 2.;
+        }
+        let mut solver = LuSolver::new(LuOptions {
+            num_threads: 2,
+            ..Default::default()
+        });
+        let mut v = a.values.clone();
+        let ones = vec![1.; n];
+        for first in [true, false] {
+            solver.analyze(&a).unwrap();
+            assert!(solver.inactive.is_some());
+            assert_eq!(solver.nnz(), a.nnz());
+            assert_eq!(solver.stats().nnz_a, a.nnz());
+            if !first {
+                solver.factor(&a).unwrap();
+                solver.refactor_values(&a.values).unwrap();
+                assert_eq!(solver.stats().nnz_a, a.nnz());
+                assert_eq!(solver.solve(&ones).unwrap()[1], 0.5);
+            }
+            v[1] = 0.5;
+            v[n * width - 2] = -0.5;
+            if first {
+                let mut changed = a.clone();
+                changed.values.clone_from(&v);
+                solver.factor(&changed).unwrap();
+            } else {
+                solver.refactor_values(&v).unwrap();
+            }
+            assert!(solver.inactive.is_none());
+            assert_eq!(solver.stats().nnz_a, a.nnz());
+            let x = solver.solve(&ones).unwrap();
+            assert_eq!((x[1], x[n - 2]), (0.375, 0.625));
+            let x = solver.solve_transpose(&ones).unwrap();
+            assert_eq!((x[0], x[n - 1]), (0.375, 0.625));
+            solver.refactor_values(&a.values).unwrap();
+            assert_eq!(solver.solve(&ones).unwrap()[1], 0.5);
+        }
+        // Reactivation that destroys rank must not leave the old solve live.
+        solver.analyze(&a).unwrap();
+        solver.factor(&a).unwrap();
+        v[0] = 0.;
+        assert!(solver.refactor_values(&v).is_err());
+        assert!(!solver.is_factored());
+        assert_eq!(solver.stats().nnz_a, a.nnz());
+        assert_eq!(solver.stats().nnz_l, 0);
+        assert_eq!(solver.stats().nnz_u, 0);
+        assert_eq!(solver.stats().factor_ms, 0.);
+        assert_eq!(
+            solver.stats().analyze_ms,
+            solver.analysis.as_ref().unwrap().analyze_ms
+        );
+        assert!(solver.solve(&ones).is_err());
+        solver.factor(&a).unwrap();
+        assert_eq!(solver.solve(&ones).unwrap()[0], 0.5);
+
+        a.values[0] = 0.;
+        let full = hybrid_analyze(&a, &solver.options, solver.pool.as_ref().unwrap());
+        match (solver.analyze(&a), full) {
+            (Ok(()), Ok(_)) => {
+                assert!(solver.inactive.is_none());
+                a.values[0] = 2.;
+                solver.factor(&a).unwrap();
+                assert_eq!(solver.solve(&ones).unwrap()[0], 0.5);
+            }
+            (Err(actual), Err(expected)) => assert_eq!(actual.to_string(), expected.to_string()),
+            _ => panic!("a failed compact analysis must use the full-pattern result"),
+        }
+    }
 
     fn make_unsym_test_matrix(n: usize) -> CscMatrix {
         let mut t = TripletMatrix::with_capacity(n, n, 4 * n);
@@ -1090,7 +1179,10 @@ mod tests {
         }
         let x_multi = solver.solve_multi_rhs(&b_multi, nrhs).unwrap();
         for c in 0..nrhs {
-            let berr_c = a.backward_error(&x_multi[c * 64..(c + 1) * 64], &b_multi[c * 64..(c + 1) * 64]);
+            let berr_c = a.backward_error(
+                &x_multi[c * 64..(c + 1) * 64],
+                &b_multi[c * 64..(c + 1) * 64],
+            );
             assert!(berr_c <= 1e-12, "multi-RHS col {c} berr={berr_c:e}");
         }
 

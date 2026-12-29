@@ -715,30 +715,23 @@ impl LargeFrontPool {
 // Child Contribution Block Handoff & Per-Thread FrontWorkspace
 // ============================================================================
 
-/// Representation of a child's unsymmetric rectangular Schur complement handed to its parent.
+/// A child may pass the trailing part of its dense slab to the parent.
+/// Delayed row and column identities are independent of that layout.
 #[derive(Debug)]
-pub(crate) enum ChildHandoff {
-    /// Dense column-major `m_cb x n_cb` contribution block (stride `m_cb`).
-    Packed {
-        /// Delayed global postorder row indices (length `num_delayed`; empty on fast path).
-        delayed_rows: Vec<usize>,
-        /// Delayed global postorder col indices (length `num_delayed`; empty on fast path).
-        delayed_cols: Vec<usize>,
-        /// Dense column-major values (`len == m_cb * n_cb`).
-        data: Vec<f64>,
-        m_cb: usize,
-        n_cb: usize,
-        num_delayed: usize,
-    },
-    /// Zero-pack / zero-copy direct handoff of child's `AlignedFrontBuffer` to its unique parent.
-    /// Emitted only when `num_delayed == 0` and parent has 1 child.
-    DirectDense {
+pub(crate) struct ChildHandoff {
+    pub delayed_rows: Vec<usize>,
+    pub delayed_cols: Vec<usize>,
+    pub dim: usize,
+    pub data: ContributionData,
+}
+
+#[derive(Debug)]
+pub(crate) enum ContributionData {
+    Packed(Vec<f64>),
+    Direct {
         buf: AlignedFrontBuffer,
         ld: usize,
-        /// Linear element offset `(r0 + c0 * ld)` of `(0, 0)` of the `m_cb x n_cb` block inside `buf`.
         offset: usize,
-        m_cb: usize,
-        n_cb: usize,
     },
 }
 
@@ -1059,90 +1052,156 @@ impl UnsymPermMap {
             )));
         }
 
-        // Invert permutations into compact u32 tables.
+        // The public constructors accept slices from outside the solver.
+        // Establish disjoint supernode intervals before sharing any output.
+        if n >= u32::MAX as usize
+            || mat.n_rows != n
+            || mat.col_ptr.len() != n + 1
+            || mat.col_ptr.first() != Some(&0)
+            || mat.col_ptr.last() != Some(&nnz)
+            || mat.col_ptr.windows(2).any(|p| p[0] > p[1])
+            || mat.row_idx.len() != nnz
+            || mat.row_idx.iter().any(|&r| r >= n)
+            || snode_col_ptr.first() != Some(&0)
+            || snode_col_ptr.last() != Some(&n)
+            || snode_col_ptr.windows(2).any(|p| p[0] >= p[1])
+            || snode_row_ptr.len() != num_sn + 1
+            || snode_row_ptr.first() != Some(&0)
+            || snode_row_ptr.last() != Some(&snode_row_idx.len())
+            || snode_row_ptr
+                .windows(2)
+                .any(|p| p[0] > p[1] || p[1] - p[0] > n)
+            || snode_row_idx.iter().any(|&i| i >= n)
+        {
+            return Err(LuError::InvalidMatrix(
+                "invalid matrix or supernode scatter pattern".into(),
+            ));
+        }
+        // For larger matrices strict column ordering bounds the number
+        // of entries per row and per column by n, even with 64-bit nnz.
+        if nnz > u32::MAX as usize {
+            mat.validate()?;
+        }
         let mut inv_perm_r = vec![u32::MAX; n];
-        let mut inv_perm_c = vec![u32::MAX; n];
-        for new_i in 0..n {
-            let or = perm_r[new_i];
-            let oc = perm_c[new_i];
-            if or >= n || oc >= n {
-                return Err(LuError::InvalidOption("permutation index out of bounds".into()));
+        let mut seen = vec![false; n];
+        for i in 0..n {
+            let r = perm_r[i];
+            let c = perm_c[i];
+            if r >= n || c >= n || inv_perm_r[r] != u32::MAX || seen[c] {
+                return Err(LuError::InvalidOption(
+                    "scatter permutation is not a bijection".into(),
+                ));
             }
-            inv_perm_r[or] = new_i as u32;
-            inv_perm_c[oc] = new_i as u32;
+            inv_perm_r[r] = i as u32;
+            seen[c] = true;
         }
-
-        // Map each postorder index -> col_start of its owning supernode (eliminates extra indirection).
+        drop(seen);
         let mut col_start_of = vec![0u32; n];
-        for s in 0..num_sn {
-            let cs = snode_col_ptr[s] as u32;
-            for c in snode_col_ptr[s]..snode_col_ptr[s + 1] {
-                col_start_of[c] = cs;
-            }
+        for p in snode_col_ptr.windows(2) {
+            col_start_of[p[0]..p[1]].fill(p[0] as u32);
         }
 
-        // Pass 1: count entries per lower column (`new_c`) and upper row (`new_r`).
-        let mut lower_counts = vec![0u32; n];
-        let mut upper_counts = vec![0u32; n];
-        let col_ptr = &mat.col_ptr;
-        let row_idx = &mat.row_idx;
-        for old_c in 0..n {
-            let new_c = inv_perm_c[old_c] as usize;
-            let col_start_c = col_start_of[new_c];
-            let mut lc = 0u32;
-            for k in col_ptr[old_c]..col_ptr[old_c + 1] {
-                let new_r = unsafe { *inv_perm_r.get_unchecked(*row_idx.get_unchecked(k)) };
-                if new_r >= col_start_c {
-                    lc += 1;
-                } else {
-                    unsafe {
-                        *upper_counts.get_unchecked_mut(new_r as usize) += 1;
+        // Partition by postordered columns. Each lane owns its lower
+        // columns outright and counts its contribution to each upper row.
+        // Cap temporary row counters at 32 MiB for parallel execution.
+        let lanes = pool
+            .map_or(1, |p| p.num_threads())
+            .min(8)
+            .min(nnz / 96_000)
+            .min(8_388_608 / n.max(1))
+            .max(1);
+        let chunk = n.div_ceil(lanes).max(1);
+        let parts: Vec<_> = (0..n)
+            .step_by(chunk)
+            .map(|start| Mutex::new((vec![0u32; chunk.min(n - start)], vec![0u32; n])))
+            .collect();
+        let run = |f: &(dyn Fn(usize) + Sync)| {
+            if let Some(p) = pool.filter(|_| parts.len() > 1) {
+                p.parallel_for(parts.len(), f);
+            } else if !parts.is_empty() {
+                f(0);
+            }
+        };
+        run(&|lane| {
+            let mut part = parts[lane].lock().unwrap();
+            let (low, up) = &mut *part;
+            for (j, lc) in low.iter_mut().enumerate() {
+                let c = lane * chunk + j;
+                let old = perm_c[c];
+                let start = col_start_of[c];
+                for &r in &mat.row_idx[mat.col_ptr[old]..mat.col_ptr[old + 1]] {
+                    let i = inv_perm_r[r];
+                    if i >= start {
+                        *lc += 1;
+                    } else {
+                        up[i as usize] += 1;
                     }
                 }
             }
-            lower_counts[new_c] = lc;
-        }
-
-        let mut lower_col_ptr = vec![0usize; n + 1];
+        });
+        let mut lower_col_ptr = Vec::with_capacity(n + 1);
+        lower_col_ptr.push(0usize);
         let mut upper_row_ptr = vec![0usize; n + 1];
+        for part in &parts {
+            let mut guard = part.lock().unwrap();
+            let (low, up) = &mut *guard;
+            for &d in low.iter() {
+                lower_col_ptr.push(lower_col_ptr.last().unwrap() + d as usize);
+            }
+            // Replace counts by exclusive prefixes within each upper row.
+            for (before, count) in upper_row_ptr[1..].iter_mut().zip(up) {
+                let next = *before + *count as usize;
+                *count = *before as u32;
+                *before = next;
+            }
+        }
         for i in 0..n {
-            lower_col_ptr[i + 1] = lower_col_ptr[i] + lower_counts[i] as usize;
-            upper_row_ptr[i + 1] = upper_row_ptr[i] + upper_counts[i] as usize;
+            upper_row_ptr[i + 1] += upper_row_ptr[i];
         }
         let nnz_low = lower_col_ptr[n];
         let nnz_up = upper_row_ptr[n];
         debug_assert_eq!(nnz_low + nnz_up, nnz);
-
-        let mut lower_new_row = vec![0u32; nnz_low];
-        let mut lower_val_map = vec![0usize; nnz_low];
-        let mut upper_new_col = vec![0u32; nnz_up];
-        let mut upper_val_map = vec![0usize; nnz_up];
-
-        // Pass 2: scatter `(new_r, k)` into lower columns and `(new_c, k)` into upper rows (zero binary search!).
-        let mut up_cur = upper_row_ptr[..n].to_vec();
-        for old_c in 0..n {
-            let new_c = inv_perm_c[old_c] as usize;
-            let col_start_c = col_start_of[new_c];
-            let mut ldst = lower_col_ptr[new_c];
-            for k in col_ptr[old_c]..col_ptr[old_c + 1] {
-                let new_r = unsafe { *inv_perm_r.get_unchecked(*row_idx.get_unchecked(k)) };
-                if new_r >= col_start_c {
-                    unsafe {
-                        *lower_new_row.get_unchecked_mut(ldst) = new_r;
-                        *lower_val_map.get_unchecked_mut(ldst) = k;
-                    }
-                    ldst += 1;
-                } else {
-                    let nr = new_r as usize;
-                    let udst = unsafe { *up_cur.get_unchecked(nr) };
-                    unsafe {
-                        *upper_new_col.get_unchecked_mut(udst) = new_c as u32;
-                        *upper_val_map.get_unchecked_mut(udst) = k;
-                        *up_cur.get_unchecked_mut(nr) = udst + 1;
+        let low_r = DisjointVec::from_vec(vec![0u32; nnz_low]);
+        let low_map = DisjointVec::from_vec(vec![0usize; nnz_low]);
+        let up_c = DisjointVec::from_vec(vec![0u32; nnz_up]);
+        let up_map = DisjointVec::from_vec(vec![0usize; nnz_up]);
+        run(&|lane| {
+            let mut guard = parts[lane].lock().unwrap();
+            let (low, up) = &mut *guard;
+            for c in lane * chunk..lane * chunk + low.len() {
+                let old = perm_c[c];
+                let start = col_start_of[c];
+                let mut dst = lower_col_ptr[c];
+                for k in mat.col_ptr[old]..mat.col_ptr[old + 1] {
+                    let i = inv_perm_r[mat.row_idx[k]];
+                    if i >= start {
+                        // SAFETY: the same predicate counted exactly this
+                        // column's interval. Only its owning lane writes it.
+                        unsafe {
+                            low_r.write(dst, i);
+                            low_map.write(dst, k);
+                        }
+                        dst += 1;
+                    } else {
+                        let nr = i as usize;
+                        let pos = upper_row_ptr[nr] + up[nr] as usize;
+                        up[nr] += 1;
+                        // SAFETY: the lane's row prefix reserves exactly
+                        // these slots. The count and write passes traverse
+                        // identical columns and use an immutable row map.
+                        unsafe {
+                            up_c.write(pos, c as u32);
+                            up_map.write(pos, k);
+                        }
                     }
                 }
             }
-        }
+        });
+        drop(parts);
+        let lower_new_row = low_r.into_vec();
+        let lower_val_map = low_map.into_vec();
+        let upper_new_col = up_c.into_vec();
+        let upper_val_map = up_map.into_vec();
 
         // Pass 3: resolve exact base local offsets per supernode in O(1) per entry using
         // thread-local marker arrays (parallel across supernode chunks when large).
@@ -1384,6 +1443,63 @@ mod tests {
     use crate::matrix::TripletMatrix;
     use crate::numeric::multifrontal::{hybrid_analyze, hybrid_factor, hybrid_refactor_values};
     use crate::types::{BtfMode, LuOptions};
+
+    #[test]
+    fn parallel_scatter_partitions_each_input_once() {
+        let n = 1024;
+        let width = 16;
+        let rows: Vec<usize> = (0..n)
+            .flat_map(|j| (0..n).filter(move |&i| (i + j) % 4 == 0))
+            .collect();
+        let a = CscMatrix {
+            n_rows: n,
+            n_cols: n,
+            col_ptr: (0..=n).map(|j| j * (n / 4)).collect(),
+            values: vec![1.; rows.len()],
+            row_idx: rows,
+        };
+        let pr: Vec<_> = (0..n).map(|i| (31 * i + 9) % n).collect();
+        let pc: Vec<_> = (0..n).map(|i| (17 * i + 5) % n).collect();
+        let sc: Vec<_> = (0..=n).step_by(width).collect();
+        let mut sr = vec![0];
+        let mut si = vec![];
+        for &end in &sc[1..] {
+            si.extend(end..n);
+            sr.push(si.len());
+        }
+        let pool = DagPool::new(2);
+        let seq = UnsymPermMap::build(&a, &pr, &pc, &sc, &sr, &si).unwrap();
+        let map = UnsymPermMap::build_par(&a, &pr, &pc, &sc, &sr, &si, &pool).unwrap();
+        assert_eq!(map.lower_val_map, seq.lower_val_map);
+        assert_eq!(map.upper_val_map, seq.upper_val_map);
+        let mut seen = vec![false; a.nnz()];
+        let mut verify = |r: usize, c: usize, k: usize| {
+            assert_eq!(a.row_idx[k], pr[r]);
+            assert!((a.col_ptr[pc[c]]..a.col_ptr[pc[c] + 1]).contains(&k));
+            assert!(!std::mem::replace(&mut seen[k], true));
+        };
+        for j in 0..n {
+            for p in map.lower_col_ptr[j]..map.lower_col_ptr[j + 1] {
+                let r = map.lower_new_row[p] as usize;
+                assert_eq!(r, j / width * width + map.lower_local_row[p] as usize);
+                verify(r, j, map.lower_val_map[p]);
+            }
+            for p in map.upper_row_ptr[j]..map.upper_row_ptr[j + 1] {
+                let c = map.upper_new_col[p] as usize;
+                assert_eq!(c, j / width * width + map.upper_local_col[p] as usize);
+                verify(j, c, map.upper_val_map[p]);
+            }
+        }
+        assert!(seen.iter().all(|&b| b));
+        let mut bad = pr.clone();
+        bad[1] = bad[0];
+        assert!(UnsymPermMap::build_par(&a, &bad, &pc, &sc, &sr, &si, &pool).is_err());
+        let mut bad = sc.clone();
+        bad[3] = 0;
+        assert!(UnsymPermMap::build_par(&a, &pr, &pc, &bad, &sr, &si, &pool).is_err());
+        si[0] = n;
+        assert!(UnsymPermMap::build_par(&a, &pr, &pc, &sc, &sr, &si, &pool).is_err());
+    }
 
     #[test]
     fn cb_reuse_at_boundary_sizes() {

@@ -25,15 +25,19 @@ use crate::numeric::klu_block::{
 };
 use crate::numeric::workspace::{
     AbortGuard, AlignedFrontBuffer, CALLER_ROOT_RETAIN_MAX_BYTES, CbBufferPool, ChildHandoff,
-    DisjointVec, FactorWorkspace, FrontWorkspace, LargeFrontPool, LocalFrontStats, SyncConstPtr,
-    SyncMutPtr, TLS_FRONT_WS, UnsymPermMap,
+    ContributionData, DisjointVec, FactorWorkspace, FrontWorkspace, LargeFrontPool,
+    LocalFrontStats, SyncConstPtr, SyncMutPtr, TLS_FRONT_WS, UnsymPermMap,
 };
 use crate::ordering::btf::{
     BtfBlock, btf_decompose, extract_btf_blocks_with_limit, should_use_btf_for_mode,
 };
+use crate::ordering::compute_ordering_for_analysis;
+#[cfg(test)]
 use crate::ordering::compute_ordering_with_matching;
 use crate::parallel::DagPool;
-use crate::preproc::equilibrate::preprocess_matrix_with_workspace_and_pool;
+use crate::preproc::equilibrate::{
+    diagonal_probe, finish_auto, preprocess_matrix_with_workspace_and_pool,
+};
 use crate::preproc::{Mc64Workspace, apply_scaling_in_place, apply_scaling_values};
 use crate::symbolic::etree::NO_PARENT;
 use crate::symbolic::{SymbolicLu, analyze_symbolic};
@@ -70,8 +74,8 @@ const CONTIG_RUN_MIN: usize = 8;
 /// - `> 80 MiB`: streaming non-temporal AVX-512 stores (`vmovntpd`) avoid DRAM RFO traffic.
 const DEFAULT_NT_THRESHOLD_BYTES: usize = 80 * 1024 * 1024;
 
-/// Minimum contribution-block dimension for single-child `DirectDense` zero-pack handoff.
-const DIRECT_REUSE_THRESHOLD: usize = 384;
+/// Below this dimension retaining an entire slab costs more than packing.
+const DIRECT_REUSE_THRESHOLD: usize = 160;
 
 /// Minimum `nnz` to parallelize fused scaling + permuted scatter.
 const PAR_SCATTER_NNZ_THRESHOLD: usize = 48_000;
@@ -87,7 +91,16 @@ fn profile_enabled() -> bool {
 /// 64-byte (8 `f64`) aligned leading dimension for AVX-512 column-major fronts.
 #[inline(always)]
 fn aligned_ld(m: usize) -> usize {
-    if m >= 8 { (m + 7) & !7 } else { m }
+    if m < 8 {
+        return m;
+    }
+    let aligned = (m + 7) & !7;
+    // Keep successive panel columns from hitting the same L1 cache set.
+    if aligned % 512 == 0 {
+        aligned + 8
+    } else {
+        aligned
+    }
 }
 
 // ============================================================================
@@ -417,6 +430,15 @@ pub struct LuFactors {
 }
 
 impl LuFactors {
+    pub(super) fn check_factored(&self) -> Result<(), LuError> {
+        if self.fronts.is_empty() || self.perm_r.len() != self.n || self.perm_c.len() != self.n {
+            return Err(LuError::NumericalBreakdown(
+                "LuFactors is uninitialized or invalidated after a failed factorization".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Forward + backward solve for `A x = rhs` into `x` using reusable scratch `work`
     /// (`work` will be grown lazily if smaller than `2 * n + max_front_m + max_front_n`).
     pub fn solve_into(&self, rhs: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<(), LuError> {
@@ -431,12 +453,8 @@ impl LuFactors {
         if n == 0 {
             return Ok(());
         }
-        if self.fronts.is_empty() || self.perm_r.len() != n || self.perm_c.len() != n {
-            return Err(LuError::NumericalBreakdown(
-                "LuFactors is uninitialized or invalidated after a failed factorization".into(),
-            ));
-        }
 
+        self.check_factored()?;
         let need = 2 * n + self.max_front_m + self.max_front_n;
         let mut owned_work: Vec<f64>;
         let buf: &mut [f64] = if work.len() >= need {
@@ -544,6 +562,7 @@ impl LuFactors {
             return Ok(());
         }
 
+        self.check_factored()?;
         let need = 2 * n + self.max_front_m + self.max_front_n;
         let mut owned_work: Vec<f64>;
         let buf: &mut [f64] = if work.len() >= need {
@@ -654,6 +673,7 @@ impl LuFactors {
             return self.solve_into(rhs, sol, work);
         }
 
+        self.check_factored()?;
         let block_nrhs = nrhs.min(64);
         let mut w_mat = vec![0.0f64; n * block_nrhs];
         let mut x_mat = vec![0.0f64; n * block_nrhs];
@@ -1940,11 +1960,11 @@ fn factor_multifrontal_core(
 // ============================================================================
 
 /// Dynamic delayed-pivot anti-bloat & memory-pressure pivot threshold:
-/// - Prevents runaway delayed-pivot snowballs (e.g., `pre2` where thousands of delayed pivots
-///   otherwise blow `4k` fronts up to `10k+` and 100x FLOPs) by relaxing the threshold down to
-///   a safe nonzero floor (`1e-6`, never `0.0` so tiny diagonal entries are never accepted
-///   unguarded over a healthy pivot in the same front) once `num_child_delayed` crosses the
-///   bloat guard and FP64 IR is active.
+/// - Moderate inherited delays permit at most a tenfold reduction in the
+///   threshold. Jumping straight from 1e-3 to 1e-6 permits multipliers
+///   near a million and amplifies small differences in update order.
+/// - At 64 or more inherited delays, limit further cubic growth by
+///   allowing the 1e-6 floor when iterative refinement is enabled.
 /// - Also applies graduated relaxation under front memory pressure (`>= 50%` of budget).
 #[inline]
 fn effective_pivot_tol(
@@ -1957,7 +1977,12 @@ fn effective_pivot_tol(
 ) -> f64 {
     let mut tol = base_tol;
     if ir_enabled && base_tol <= 0.15 && num_child_delayed >= 16 {
-        tol = tol.min(1e-6);
+        let target = if num_child_delayed < 64 {
+            (base_tol * 0.1).max(1e-6)
+        } else {
+            1e-6
+        };
+        tol = tol.min(target);
     }
     let front_bytes = ld.saturating_mul(n_f).saturating_mul(size_of::<f64>());
     let half = max_front_bytes / 2;
@@ -2007,20 +2032,22 @@ fn factor_supernode(
     let is_root = parent == NO_PARENT;
 
     // 1. Collect all child contribution blocks (lock-free via DAG happens-before edge).
-    fws.child_blocks.clear();
+    // Own the handoffs locally until assembly completes. An allocation
+    // failure must not retain child slabs in the worker workspace.
+    let mut child_blocks = std::mem::take(&mut fws.child_blocks);
+    debug_assert!(child_blocks.is_empty());
     let mut num_child_delayed = 0usize;
     let mut all_fast_path = true;
 
     for &c in children {
         // SAFETY: Child `c` finished before `s` started, and `s` is `c`'s unique parent.
         if let Some(cb) = unsafe { contribs.take(c) } {
-            if let ChildHandoff::Packed { num_delayed, .. } = &cb {
-                if *num_delayed > 0 {
-                    all_fast_path = false;
-                    num_child_delayed += *num_delayed;
-                }
+            debug_assert_eq!(cb.delayed_rows.len(), cb.delayed_cols.len());
+            if !cb.delayed_rows.is_empty() {
+                all_fast_path = false;
+                num_child_delayed += cb.delayed_rows.len();
             }
-            fws.child_blocks.push((c, cb));
+            child_blocks.push((c, cb));
         }
     }
 
@@ -2061,19 +2088,11 @@ fn factor_supernode(
     }
     if !all_fast_path {
         let mut cursor = base_k;
-        for &(_, ref cb) in &fws.child_blocks {
+        for &(_, ref cb) in &child_blocks {
             fws.child_delayed_offsets.push(cursor);
-            if let ChildHandoff::Packed {
-                delayed_rows,
-                delayed_cols,
-                num_delayed,
-                ..
-            } = cb
-            {
-                front_rows.extend_from_slice(&delayed_rows[..*num_delayed]);
-                front_cols.extend_from_slice(&delayed_cols[..*num_delayed]);
-                cursor += *num_delayed;
-            }
+            front_rows.extend_from_slice(&cb.delayed_rows);
+            front_cols.extend_from_slice(&cb.delayed_cols);
+            cursor += cb.delayed_rows.len();
         }
     }
     front_rows.extend_from_slice(base_upd);
@@ -2081,78 +2100,53 @@ fn factor_supernode(
     debug_assert_eq!(front_rows.len(), m_f);
     debug_assert_eq!(front_cols.len(), n_f);
 
-    // 3. Prepare 64-byte aligned dense frontal matrix and handle single-child DirectDense fast path.
+    // 3. Adopt the first child's slab when its update is exactly the
+    // parent's front. Subsequent siblings can add into that same slab.
+    // Taking the first child preserves the order of the floating-point sum.
     let mut front_ld = ld;
     let mut front_offset = 0usize;
-    let used_direct_dense = if fws.child_blocks.len() == 1
-        && matches!(fws.child_blocks[0].1, ChildHandoff::DirectDense { .. })
-    {
-        let (c, handoff) = fws.child_blocks.pop().unwrap();
-        let ChildHandoff::DirectDense {
-            buf: child_buf,
+    let adopt = all_fast_path
+        && child_blocks.first().is_some_and(|(child, cb)| {
+            cb.dim == m_f
+                && matches!(cb.data, ContributionData::Direct { .. })
+                && sym.rel_map_of(*child).iter().copied().eq(0..m_f)
+        });
+    if adopt {
+        let (_, cb) = child_blocks.remove(0);
+        let ContributionData::Direct {
+            buf,
             ld: child_ld,
-            offset: child_offset,
-            m_cb,
-            n_cb,
-        } = handoff
+            offset,
+        } = cb.data
         else {
             unreachable!()
         };
-        let rel_map = sym.rel_map_of(c);
-        debug_assert_eq!(rel_map.len(), m_cb);
-        debug_assert_eq!(m_cb, n_cb);
-
-        let exact_match =
-            m_cb == m_f && m_cb > 0 && rel_map[0] == 0 && rel_map[m_cb - 1] == m_cb - 1;
-
-        if exact_match && child_ld <= ld.saturating_mul(2) {
-            // True zero-copy ownership transfer across single-child chains (even when child_k > 0)!
-            let old = std::mem::replace(&mut fws.front, child_buf);
+        if child_ld <= ld.saturating_mul(2) {
+            let old = std::mem::replace(&mut fws.front, buf);
             large_front_pool.release(old);
             front_ld = child_ld;
-            front_offset = child_offset;
+            front_offset = offset;
             fws.last_front_bytes = fws.front.capacity_bytes();
-        } else if exact_match {
-            // Single-pass parallel compaction directly into `fws.front` when stride shrunk >2x.
-            let _ = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
-            direct_compact_rect_par(
-                child_buf.as_slice(),
-                child_ld,
-                child_offset,
-                fws.front.as_mut_slice(),
-                ld,
-                m_cb,
-                n_cb,
-                dispatch,
-            );
-            large_front_pool.release(child_buf);
         } else {
-            // Unpacked direct extend-add skipping `pack_cb`.
-            let fresh = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
-            if !fresh {
-                zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
-            }
-            extend_add_rect_unpacked_par(
+            fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
+            direct_compact_rect_par(
+                buf.as_slice(),
+                child_ld,
+                offset,
                 fws.front.as_mut_slice(),
                 ld,
-                child_buf.as_slice(),
-                child_ld,
-                child_offset,
-                m_cb,
-                n_cb,
-                rel_map,
+                m_f,
+                n_f,
                 dispatch,
             );
-            large_front_pool.release(child_buf);
+            large_front_pool.release(buf);
         }
-        true
     } else {
         let fresh = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
         if !fresh {
             zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
         }
-        false
-    };
+    }
 
     // 4. Assemble original matrix entries for supernode `s` (zero binary searches!).
     {
@@ -2210,91 +2204,49 @@ fn factor_supernode(
         }
     }
 
-    // 5. Extend-add all remaining child contribution blocks, recycling buffers immediately.
-    if !used_direct_dense {
-        let mut child_blocks = std::mem::take(&mut fws.child_blocks);
-        if all_fast_path {
-            for (c, handoff) in child_blocks.drain(..) {
-                let rel_map = sym.rel_map_of(c);
-                match handoff {
-                    ChildHandoff::Packed {
-                        data, m_cb, n_cb, ..
-                    } => {
-                        debug_assert_eq!(rel_map.len(), m_cb);
-                        debug_assert_eq!(m_cb, n_cb);
-                        extend_add_rect_par(
-                            fws.front.as_mut_slice(),
-                            ld,
-                            &data,
-                            m_cb,
-                            n_cb,
-                            rel_map,
-                            dispatch,
-                        );
-                        fws.recycle_cb_buf(data, cb_pool);
-                    }
-                    ChildHandoff::DirectDense {
-                        buf,
-                        ld: child_ld,
-                        offset: child_offset,
-                        m_cb,
-                        n_cb,
-                    } => {
-                        extend_add_rect_unpacked_par(
-                            fws.front.as_mut_slice(),
-                            ld,
-                            buf.as_slice(),
-                            child_ld,
-                            child_offset,
-                            m_cb,
-                            n_cb,
-                            rel_map,
-                            dispatch,
-                        );
-                        large_front_pool.release(buf);
-                    }
-                }
-            }
-        } else {
-            for (child_i, (c, handoff)) in child_blocks.drain(..).enumerate() {
-                let delayed_start = fws.child_delayed_offsets[child_i];
-                let ChildHandoff::Packed {
-                    data,
-                    m_cb,
-                    n_cb,
-                    num_delayed,
-                    ..
-                } = handoff
-                else {
-                    unreachable!("DirectDense only emitted on fast path")
-                };
-                debug_assert_eq!(m_cb, n_cb);
-
+    // 5. Delayed pivots affect the local map, never the source stride.
+    // Consume dense and packed children in their original symbolic order.
+    {
+        for (i, (child, cb)) in child_blocks.drain(..).enumerate() {
+            let rel = sym.rel_map_of(child);
+            let map = if all_fast_path {
+                rel
+            } else {
+                let first = fws.child_delayed_offsets[i];
                 fws.map_buf.clear();
-                fws.map_buf.reserve(m_cb);
-                for d in 0..num_delayed {
-                    fws.map_buf.push(delayed_start + d);
-                }
-                let rel_map = sym.rel_map_of(c);
-                debug_assert_eq!(rel_map.len(), m_cb - num_delayed);
-                for &p in rel_map {
-                    if p < base_k {
-                        fws.map_buf.push(p);
-                    } else {
-                        fws.map_buf.push(p + num_child_delayed);
-                    }
-                }
-
-                extend_add_rect_par(
-                    fws.front.as_mut_slice(),
-                    ld,
-                    &data,
-                    m_cb,
-                    n_cb,
-                    &fws.map_buf,
-                    dispatch,
+                fws.map_buf.reserve(cb.dim);
+                fws.map_buf.extend(first..first + cb.delayed_rows.len());
+                fws.map_buf.extend(
+                    rel.iter()
+                        .map(|&p| if p < base_k { p } else { p + num_child_delayed }),
                 );
-                fws.recycle_cb_buf(data, cb_pool);
+                &fws.map_buf
+            };
+            debug_assert_eq!(map.len(), cb.dim);
+            let dst = &mut fws.front.as_mut_slice()[front_offset..];
+            match cb.data {
+                ContributionData::Packed(data) => {
+                    extend_add_rect_par(dst, front_ld, &data, cb.dim, cb.dim, map, dispatch);
+                    fws.recycle_cb_buf(data, cb_pool);
+                }
+                ContributionData::Direct {
+                    buf,
+                    ld: child_ld,
+                    offset,
+                } => {
+                    extend_add_rect_unpacked_par(
+                        dst,
+                        front_ld,
+                        buf.as_slice(),
+                        child_ld,
+                        offset,
+                        cb.dim,
+                        cb.dim,
+                        map,
+                        dispatch,
+                    );
+                    large_front_pool.release(buf);
+                }
             }
         }
         fws.child_blocks = child_blocks;
@@ -2413,26 +2365,21 @@ fn factor_supernode(
     if !is_root && m_f > k_elim {
         let m_cb = m_f - k_elim;
         let n_cb = n_f - k_elim;
-        let parent_num_children = sym.snode_children_of(parent).len();
-
-        if m_cb >= DIRECT_REUSE_THRESHOLD && parent_num_children == 1 && num_delayed == 0 {
-            let child_buf = std::mem::replace(&mut fws.front, AlignedFrontBuffer::new());
-            // SAFETY: Task `s` is the sole writer to `contribs[s]` before parent runs.
-            unsafe {
-                contribs.write(
-                    s,
-                    Some(ChildHandoff::DirectDense {
-                        buf: child_buf,
-                        ld: front_ld,
-                        offset: front_offset + k_elim * front_ld + k_elim,
-                        m_cb,
-                        n_cb,
-                    }),
-                );
+        let packed_bytes = m_cb * n_cb * size_of::<f64>();
+        // Limit live memory at wide joins. Only a sole child can pass a
+        // wider slab without also retaining the other branches' buffers.
+        let sole_child = sym.snode_children_of(parent).len() == 1;
+        let direct = m_cb >= DIRECT_REUSE_THRESHOLD
+            && (fws.front.capacity_bytes() <= packed_bytes + packed_bytes / 2
+                || (sole_child && num_delayed == 0 && m_cb >= 384));
+        let data = if direct {
+            ContributionData::Direct {
+                buf: std::mem::replace(&mut fws.front, AlignedFrontBuffer::new()),
+                ld: front_ld,
+                offset: front_offset + k_elim * (front_ld + 1),
             }
         } else {
-            let cb_len = m_cb * n_cb;
-            let mut cb_data = fws.acquire_cb_buf(cb_len, cb_pool)?;
+            let mut cb_data = fws.acquire_cb_buf(m_cb * n_cb, cb_pool)?;
             pack_cb_rect_into_par(
                 &fws.front.as_slice()[front_offset..],
                 front_ld,
@@ -2442,30 +2389,17 @@ fn factor_supernode(
                 &mut cb_data,
                 dispatch,
             );
-
-            let (delayed_rows, delayed_cols) = if num_delayed == 0 {
-                (Vec::new(), Vec::new())
-            } else {
-                (
-                    front_rows[k_elim..k_f].to_vec(),
-                    front_cols[k_elim..k_f].to_vec(),
-                )
-            };
-
-            // SAFETY: Task `s` is the sole writer to `contribs[s]` before parent runs.
-            unsafe {
-                contribs.write(
-                    s,
-                    Some(ChildHandoff::Packed {
-                        delayed_rows,
-                        delayed_cols,
-                        data: cb_data,
-                        m_cb,
-                        n_cb,
-                        num_delayed,
-                    }),
-                );
-            }
+            ContributionData::Packed(cb_data)
+        };
+        let cb = ChildHandoff {
+            delayed_rows: front_rows[k_elim..k_f].to_vec(),
+            delayed_cols: front_cols[k_elim..k_f].to_vec(),
+            dim: m_cb,
+            data,
+        };
+        // SAFETY: this task is the sole writer until its parent is released.
+        unsafe {
+            contribs.write(s, Some(cb));
         }
     }
 
@@ -2746,7 +2680,7 @@ unsafe fn zero_contiguous_avx2(mut p: *mut f64, mut rem: usize, nt: bool) {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-enum MapSeg {
+pub(crate) enum MapSeg {
     Contiguous {
         src_start: usize,
         dst_start: usize,
@@ -2818,14 +2752,17 @@ impl MapSegList {
     }
 }
 
-struct RelMapPlan {
+pub(crate) struct RelMapPlan {
     segments: MapSegList,
-    all_contiguous: bool,
+    pub(crate) all_contiguous: bool,
     dst0: usize,
 }
 
 impl RelMapPlan {
-    fn build(rel_map: &[usize]) -> Self {
+    pub(crate) fn segments(&self) -> &[MapSeg] {
+        self.segments.as_slice()
+    }
+    pub(crate) fn build(rel_map: &[usize]) -> Self {
         let n = rel_map.len();
         if n == 0 {
             return Self {
@@ -3819,7 +3756,7 @@ pub struct PreAnalyzedMfBlock {
 /// Returns `Ok(None)` when the block should stay on Gilbert-Peierls sparse LU.
 /// Pass `pool = None` when calling from inside an outer parallel loop over multiple BTF blocks.
 fn preanalyze_mf_block(
-    block_mat: &CscMatrix,
+    (block_mat, equation_groups): (&CscMatrix, Option<&[usize]>),
     opts: &LuOptions,
     mc64_ws: &mut Mc64Workspace,
     pool: Option<&DagPool>,
@@ -3840,13 +3777,20 @@ fn preanalyze_mf_block(
     }
     let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
     let inner_threads = pool.map_or(1, |p| p.num_threads());
-    let ord = compute_ordering_with_matching(
+    let mut envelope = None;
+    let ord = compute_ordering_for_analysis(
         block_mat,
         Some(&local_matching.row_to_col),
         opts.ordering,
         inner_threads,
+        equation_groups,
+        pool,
+        &mut envelope,
     );
-    let sym = analyze_symbolic(block_mat, Some(&local_matching), &ord.perm_c, opts)?;
+    let sym = match envelope {
+        Some(plan) => plan.assemble(block_mat, opts)?,
+        None => analyze_symbolic(block_mat, Some(&local_matching), &ord.perm_c, opts)?,
+    };
     if sym.use_unsym_gp_fallback
         && (avg_deg < 8.0
             || sym.max_front_dim > 6144
@@ -4006,7 +3950,7 @@ pub fn klu_multifrontal_hook(
     pool: &DagPool,
 ) -> Result<Option<Box<dyn LargeBlockFactor>>, LuError> {
     let mut local_ws = Mc64Workspace::new();
-    let Some(pre) = preanalyze_mf_block(block_mat, opts, &mut local_ws, Some(pool))? else {
+    let Some(pre) = preanalyze_mf_block((block_mat, None), opts, &mut local_ws, Some(pool))? else {
         return Ok(None);
     };
     factor_preanalyzed_mf_block(&pre, &block_mat.values, opts, pool)
@@ -4247,9 +4191,21 @@ pub fn hybrid_analyze(
     opts: &LuOptions,
     pool: &DagPool,
 ) -> Result<HybridAnalysis, LuError> {
+    mat.validate()?;
+    hybrid_analyze_canonical(mat, opts, pool, None)
+}
+
+// The C parser and the Rust matrix validators have checked the entire
+// CSC. Filtering entries preserves the strictly ordered row sets.
+pub(crate) fn hybrid_analyze_canonical(
+    mat: &CscMatrix,
+    opts: &LuOptions,
+    pool: &DagPool,
+    equation_groups: Option<&[usize]>,
+) -> Result<HybridAnalysis, LuError> {
     TLS_MC64_WS.with(|cell| {
         let mut mc64_ws = cell.borrow_mut();
-        hybrid_analyze_with_mc64_ws(mat, opts, pool, &mut mc64_ws)
+        analyze_impl(mat, opts, pool, &mut mc64_ws, equation_groups)
     })
 }
 
@@ -4317,6 +4273,7 @@ fn btf_auto_fast_skip_symmetric_mesh_raw(mat: &CscMatrix) -> bool {
 /// Helper finishing a BTF-KLU analysis plan once `btf` has been accepted.
 fn finalize_btf_klu_analysis(
     mat: &CscMatrix,
+    equation_groups: Option<&[usize]>,
     opts: &LuOptions,
     pool: &DagPool,
     mc64_ws: &mut Mc64Workspace,
@@ -4329,13 +4286,26 @@ fn finalize_btf_klu_analysis(
     let nnz_a = mat.nnz();
     let extracted = extract_btf_blocks_with_limit(mat, &btf, opts.btf_small_block_limit)?;
     let t_pre0 = Instant::now();
-    let mut mf_candidates: Vec<&CscMatrix> = Vec::new();
+    // A group can cross BTF boundaries. Remap its original column IDs
+    // inside the dominant block, never join two different components.
+    let grouped = equation_groups.map(|labels| {
+        extracted
+            .perm_c
+            .iter()
+            .map(|&j| labels[j])
+            .collect::<Vec<_>>()
+    });
+    let mut mf_candidates = Vec::new();
     let mut mf_weights: Vec<f64> = Vec::new();
     for blk in &extracted.blocks {
         if let BtfBlock::Block { matrix, .. } = blk
             && should_dispatch_multifrontal(matrix)
         {
-            mf_candidates.push(matrix);
+            let local = grouped.as_ref().and_then(|labels| {
+                let i = blk.btf_offset();
+                (2 * matrix.n_cols >= n).then(|| &labels[i..i + matrix.n_cols])
+            });
+            mf_candidates.push((matrix, local));
             mf_weights.push(matrix.nnz() as f64 + matrix.n_cols as f64);
         }
     }
@@ -4460,9 +4430,26 @@ pub fn hybrid_analyze_with_mc64_ws(
     pool: &DagPool,
     mc64_ws: &mut Mc64Workspace,
 ) -> Result<HybridAnalysis, LuError> {
+    mat.validate()?;
+    analyze_impl(mat, opts, pool, mc64_ws, None)
+}
+
+fn profile_btf(stage: &str, ms: f64, blocks: usize) {
+    if crate::symbolic::profile_enabled() {
+        eprintln!("[native-lu profile] {stage}: decompose={ms:.2}ms blocks={blocks}");
+    }
+}
+
+fn analyze_impl(
+    mat: &CscMatrix,
+    opts: &LuOptions,
+    pool: &DagPool,
+    mc64_ws: &mut Mc64Workspace,
+    equation_groups: Option<&[usize]>,
+) -> Result<HybridAnalysis, LuError> {
     let t0 = Instant::now();
     opts.validate()?;
-    mat.validate()?;
+    debug_assert!(mat.validate().is_ok());
     if !mat.is_square() {
         return Err(LuError::DimensionMismatch(format!(
             "hybrid_analyze requires square matrix, got {}x{}",
@@ -4476,35 +4463,66 @@ pub fn hybrid_analyze_with_mc64_ws(
     // For `ScalingMode::Auto | None | Ruiz` with BTF enabled, check unweighted maximum transversal
     // + Tarjan SCC FIRST. Reducible circuit/chemical matrices peel off singletons and small blocks
     // in ~1-3 ms without ever paying global MC64 (and large MF blocks run local preprocessing ONCE).
-    let skip_btf_mesh =
-        opts.btf == BtfMode::Auto && btf_auto_fast_skip_symmetric_mesh_raw(mat);
+    let skip_btf_mesh = opts.btf == BtfMode::Auto && btf_auto_fast_skip_symmetric_mesh_raw(mat);
     let mut btf_already_checked_irreducible = false;
     let mut struct_rank_verified = false;
+    let mut early_diagonal = None;
 
     if opts.btf != BtfMode::Off
         && n > 1
         && !skip_btf_mesh
-        && matches!(opts.scaling, ScalingMode::Auto | ScalingMode::None | ScalingMode::Ruiz)
+        && matches!(
+            opts.scaling,
+            ScalingMode::Auto | ScalingMode::None | ScalingMode::Ruiz
+        )
     {
         let t_btf0 = Instant::now();
-        let struct_matching = crate::ordering::btf::max_cardinality_matching(mat)?;
-        if !struct_matching.is_full_rank() {
-            return Err(LuError::StructurallySingular {
-                rank: struct_matching.structural_rank,
-                n,
+        let find_blocks = || {
+            let matching = crate::ordering::btf::max_cardinality_matching(mat)?;
+            if !matching.is_full_rank() {
+                return Err(LuError::StructurallySingular {
+                    rank: matching.structural_rank,
+                    n,
+                });
+            }
+            let decomposition = btf_decompose(mat, Some(&matching))?;
+            Ok((matching, decomposition))
+        };
+        // BTF and the diagonal numerical certificate inspect the same
+        // immutable input. On a sparse circuit they often cost about the
+        // same. A reducible matrix keeps the structural plan and discards
+        // the probe. No general numerical matching runs speculatively.
+        let overlap = opts.btf == BtfMode::Auto
+            && opts.scaling == ScalingMode::Auto
+            && pool.num_threads() > 1
+            && n >= 65536
+            && (n.saturating_mul(3)..=n.saturating_mul(9).min(4_000_000)).contains(&nnz_a);
+        let (struct_matching, btf) = if overlap {
+            let structural = OnceLock::new();
+            let numerical = OnceLock::new();
+            let workspace = std::sync::Mutex::new(&mut *mc64_ws);
+            pool.parallel_for(2, |i| {
+                if i == 0 {
+                    let _ = structural.set(find_blocks());
+                } else {
+                    let probe = diagonal_probe(mat, &mut workspace.lock().unwrap(), 1);
+                    let _ = numerical.set(probe);
+                }
             });
-        }
+            early_diagonal = numerical.into_inner();
+            structural.into_inner().unwrap()?
+        } else {
+            find_blocks()?
+        };
         struct_rank_verified = true;
-        let btf = btf_decompose(mat, Some(&struct_matching))?;
         let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
-        crate::symbolic::profile_log(
-            "btf_first",
-            &[("decompose", btf_ms), ("blocks", btf.num_blocks as f64)],
-        );
+        profile_btf("btf_first", btf_ms, btf.num_blocks);
         if should_use_btf_for_mode(&btf, opts.btf) {
+            drop(early_diagonal);
             let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
             return finalize_btf_klu_analysis(
                 mat,
+                equation_groups,
                 opts,
                 pool,
                 mc64_ws,
@@ -4519,8 +4537,11 @@ pub fn hybrid_analyze_with_mc64_ws(
 
     // 2. Preprocessing: MC64 maximum-product matching + dual scaling / Ruiz equilibration.
     let t_pre_start = Instant::now();
-    let matching =
-        preprocess_matrix_with_workspace_and_pool(mat, opts.scaling, mc64_ws, Some(pool))?;
+    let matching = if let Some(probe) = early_diagonal {
+        finish_auto(mat, mc64_ws, Some(pool), pool.num_threads(), probe)?
+    } else {
+        preprocess_matrix_with_workspace_and_pool(mat, opts.scaling, mc64_ws, Some(pool))?
+    };
     let t_mc64 = t_pre_start.elapsed().as_secs_f64() * 1e3;
     crate::symbolic::profile_log("mc64", &[("match_scale", t_mc64)]);
     if !matching.is_full_rank() {
@@ -4545,21 +4566,17 @@ pub fn hybrid_analyze_with_mc64_ws(
     let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
 
     // 3. BTF decomposition for explicit `ScalingMode::Mc64 | Mc64ThenRuiz` when not yet checked.
-    let skip_btf = opts.btf == BtfMode::Off
-        || n <= 1
-        || btf_already_checked_irreducible
-        || skip_btf_mesh;
+    let skip_btf =
+        opts.btf == BtfMode::Off || n <= 1 || btf_already_checked_irreducible || skip_btf_mesh;
     if !skip_btf {
         let t_btf0 = Instant::now();
         let btf = btf_decompose(mat, Some(&matching))?;
         let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
-        crate::symbolic::profile_log(
-            "btf",
-            &[("decompose", btf_ms), ("blocks", btf.num_blocks as f64)],
-        );
+        profile_btf("btf", btf_ms, btf.num_blocks);
         if should_use_btf_for_mode(&btf, opts.btf) {
             return finalize_btf_klu_analysis(
                 mat,
+                equation_groups,
                 opts,
                 pool,
                 mc64_ws,
@@ -4574,15 +4591,22 @@ pub fn hybrid_analyze_with_mc64_ws(
     // 3. Single irreducible block: fill-reducing ordering on matched graph + symbolic analysis.
     let avg_deg = nnz_a as f64 / n.max(1) as f64;
     let t_ord0 = Instant::now();
-    let ord = compute_ordering_with_matching(
+    let mut envelope = None;
+    let ord = compute_ordering_for_analysis(
         mat,
         Some(&matching.row_to_col),
         opts.ordering,
         pool.num_threads(),
+        equation_groups,
+        Some(pool),
+        &mut envelope,
     );
     let ord_ms = t_ord0.elapsed().as_secs_f64() * 1e3;
     let t_sym0 = Instant::now();
-    let sym = analyze_symbolic(mat, Some(&matching), &ord.perm_c, opts)?;
+    let sym = match envelope {
+        Some(plan) => plan.assemble(mat, opts)?,
+        None => analyze_symbolic(mat, Some(&matching), &ord.perm_c, opts)?,
+    };
     let sym_ms = t_sym0.elapsed().as_secs_f64() * 1e3;
 
     let ordering_used = ord.strategy_used;
@@ -4651,16 +4675,39 @@ pub fn hybrid_factor(
     opts: &LuOptions,
     pool: &DagPool,
 ) -> Result<HybridFactors, LuError> {
+    hybrid_factor_with_mixed_block(mat, analysis, opts, pool, false)
+}
+
+// Only the stateful solver can certify a mixed diagonal block against
+// the full matrix and repeat the entire factorization in FP64 on failure.
+pub(crate) fn hybrid_factor_with_mixed_block(
+    mat: &CscMatrix,
+    analysis: &HybridAnalysis,
+    opts: &LuOptions,
+    pool: &DagPool,
+    mixed_block: bool,
+) -> Result<HybridFactors, LuError> {
     let t0 = Instant::now();
     match &analysis.plan {
         HybridPlan::BtfKlu { btf, plan } => {
             let mut klu_ws = KluWorkspace::with_threads(pool.num_threads());
             klu_ws.preallocate_for_plan(plan, pool.num_threads());
             let pre_mf_blocks = &analysis.btf_pre_mf;
+            let used_mixed = std::sync::atomic::AtomicBool::new(false);
+            let block_factor =
+                |pre: &PreAnalyzedMfBlock, block: &CscMatrix, o: &LuOptions, p: &DagPool| {
+                    if mixed_block && pre.dim > analysis.n / 2 {
+                        let result = super::fp32::factor_dominant_block(block, pre, o, p)?;
+                        used_mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(Some(result))
+                    } else {
+                        factor_preanalyzed_mf_block(pre, &block.values, o, p)
+                    }
+                };
             let pre_hook = |block_mat: &CscMatrix, o: &LuOptions, p: &DagPool| {
                 let addr = block_mat.col_ptr.as_ptr() as usize;
                 if let Some(pre) = pre_mf_blocks.iter().find(|b| b.col_ptr_addr == addr) {
-                    return factor_preanalyzed_mf_block(pre, &block_mat.values, o, p);
+                    return block_factor(pre, block_mat, o, p);
                 }
                 let fp = block_pattern_fingerprint(block_mat);
                 let vfp = block_values_fingerprint(&block_mat.values);
@@ -4670,7 +4717,7 @@ pub fn hybrid_factor(
                         && b.fingerprint == fp
                         && b.val_fingerprint == vfp
                 }) {
-                    return factor_preanalyzed_mf_block(pre, &block_mat.values, o, p);
+                    return block_factor(pre, block_mat, o, p);
                 }
                 // Different values passed on the same pattern (fresh cloned blocks): re-equilibrate cleanly.
                 if pre_mf_blocks.iter().any(|b| {
@@ -4690,6 +4737,9 @@ pub fn hybrid_factor(
                 Some(&pre_hook),
                 &mut klu_ws,
             )?;
+            if used_mixed.into_inner() {
+                factors.stats.precision_used = crate::ActualPrecision::Fp32;
+            }
             factors.stats.analyze_ms = analysis.analyze_ms;
             factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
             factors.stats.ordering_used = analysis.ordering_used;
@@ -5113,7 +5163,7 @@ mod tests {
 
     #[test]
     fn hybrid_btf_with_large_multifrontal_block() {
-        // Two blocks: a 300x300 convection-diffusion block + 20 singletons + upper coupling.
+        // One 306x306 multifrontal block, 24 singletons and upper coupling.
         let b0 = build_convection_diffusion_2d(18, 17, 6.0); // 306x306 irreducible
         let n0 = b0.n_cols;
         let n_sing = 24;
@@ -5123,6 +5173,9 @@ mod tests {
             for k in b0.col_ptr[j]..b0.col_ptr[j + 1] {
                 trip.push(b0.row_idx[k], j, b0.values[k]);
             }
+            // Five-point stencils of this size would route to sparse GP.
+            trip.push((j + 2) % n0, j, -0.02);
+            trip.push((j + n0 - 2) % n0, j, -0.02);
         }
         for s in 0..n_sing {
             let idx = n0 + s;
@@ -5158,6 +5211,34 @@ mod tests {
         fac.solve_once_into(&b2, &mut x).unwrap();
         let berr2 = a2.backward_error(&x, &b2);
         assert!(berr2 < 1e-13, "hybrid BTF+MF refactor berr={berr2:e}");
+        let HybridFactors::BtfKlu { factors, .. } = &fac else {
+            unreachable!()
+        };
+        assert!(
+            factors
+                .blocks
+                .iter()
+                .any(|b| matches!(b, crate::numeric::klu_block::BlockFactor::Multifrontal(_)))
+        );
+
+        let mut bad = a2.values.clone();
+        bad[..a2.col_ptr[n0]].fill(0.);
+        assert!(hybrid_refactor_values(&bad, &an, &mut fac, &opts, &pool).is_err());
+        assert!(matches!(
+            fac.solve_once_into(&b, &mut x),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        assert!(matches!(
+            fac.solve_transpose_once_into(&b, &mut x),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        assert!(matches!(
+            fac.solve_multi_rhs_once_into(&b.repeat(2), &mut vec![0.; 2 * n], 2),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        hybrid_refactor_values(&a.values, &an, &mut fac, &opts, &pool).unwrap();
+        fac.solve_once_into(&b, &mut x).unwrap();
+        assert!(a.backward_error(&x, &b) < 1e-13);
     }
 
     #[test]

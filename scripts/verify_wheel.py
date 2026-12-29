@@ -40,7 +40,7 @@ def normwise_berr(A: sp.spmatrix, x: np.ndarray, b: np.ndarray) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify an installed native-lu wheel.")
-    ap.add_argument("--expected-version", default="1.3.0")
+    ap.add_argument("--expected-version", default="1.3.0-alpha.1")
     ap.add_argument("--expected-simd", default="", help="Optional required simd_level() value (e.g. neon)")
     ap.add_argument("--repo-root", default="", help="Optional repo root that must NOT be loaded")
     args = ap.parse_args()
@@ -72,7 +72,8 @@ def main() -> int:
     print(f"native_ver   = {nat_ver}")
     print(f"simd_level   = {simd}")
 
-    assert pkg_ver == args.expected_version, f"pkg version {pkg_ver} != {args.expected_version}"
+    expected_pkg = args.expected_version.replace("-alpha.", "a")
+    assert pkg_ver == expected_pkg, f"pkg version {pkg_ver} != {expected_pkg}"
     assert nat_ver == args.expected_version, f"native version {nat_ver} != {args.expected_version}"
     if args.expected_simd:
         assert simd == args.expected_simd, f"simd_level {simd!r} != expected {args.expected_simd!r}"
@@ -130,7 +131,32 @@ def main() -> int:
         lu.refactor(dup.data.conj())
         assert lu.U is not before
         assert normwise_berr(dup.conj(), lu.solve(vec[:2]), vec[:2]) < 1e-12
-    print("Complex128 N/T/H, refactor and SciPy parity passed")
+    # A guarded solve can replace the factors, even with no matrix update.
+    # Cache U before deliberately requesting an unattainable IR tolerance.
+    j = np.arange(73)
+    dense = 0.01 * np.cos(np.outer(j, j) + 2.0) - 0.001j
+    np.fill_diagonal(dense, 4.0 - 0.5j)
+    dense[1, 0] += 0.1 + 0.125j
+    mixed = sp.csc_matrix(dense)
+    with splu(mixed, precision="fp32", btf="off", scaling="none",
+              ordering="natural", num_threads=2, ir_tol=0.0, ir_max_iters=1,
+              use_gmres_ir=False) as lu:
+        assert lu.stats["precision_used"] == "fp32"
+        before = lu.U
+        rhs = np.exp(0.31j * j)
+        assert normwise_berr(mixed, lu.solve(rhs), rhs) < 1e-12
+        assert lu.stats["precision_used"] == "fp64_fallback"
+        assert lu.U is not before
+        assert np.any(lu.U.data != before.data)
+        try:
+            lu.refactor(np.zeros_like(mixed.data))
+            raise AssertionError("zero values must invalidate these factors")
+        except NativeLuSingularError:
+            pass
+        assert lu.nnz == 0 and lu.stats["precision_used"] is None
+        lu.refactor(mixed.data)
+        assert normwise_berr(mixed, lu.solve(rhs), rhs) < 1e-12
+    print("Complex128 N/T/H, mixed fallback, refactor and SciPy parity passed")
 
     # 3. Basic solve (unsymmetric with zero diagonal entries)
     A = sp.csc_matrix(
@@ -144,6 +170,24 @@ def main() -> int:
     )
     x_true = np.array([1.25, -2.5, 0.75, 3.0], dtype=np.float64)
     b = A @ x_true
+
+    # The C API requires aligned buffers. NumPy permits contiguous arrays
+    # at byte offsets that do not meet that contract.
+    def misaligned(a: np.ndarray) -> np.ndarray:
+        raw = bytearray(a.nbytes + 1)
+        out = np.frombuffer(raw, dtype=a.dtype, offset=1)
+        out[:] = a
+        assert out.flags.c_contiguous and not out.flags.aligned
+        return out
+
+    for idx_type in (np.int32, np.int64):
+        for dtype in (np.float64, np.complex128):
+            with native_lu.NativeLuSolver(num_threads=1) as solver:
+                solver.analyze_and_factor(
+                    A.shape[0], misaligned(A.indptr.astype(idx_type)),
+                    misaligned(A.indices.astype(idx_type)), misaligned(A.data.astype(dtype)),
+                )
+                assert normwise_berr(A, solver.solve(misaligned(b.astype(dtype))), b) <= 1e-12
 
     x_direct = spsolve(A, b)
     assert normwise_berr(A, x_direct, b) <= 1e-12
@@ -236,7 +280,7 @@ def main() -> int:
     except NativeLuStructurallySingularError:
         pass
 
-    print("WHEEL_VERIFY_OK: all 11 checks passed.")
+    print("WHEEL_VERIFY_OK  All package, solver and ABI checks passed.")
     return 0
 
 

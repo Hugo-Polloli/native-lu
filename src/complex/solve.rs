@@ -1,17 +1,23 @@
-use super::numeric::{ComplexLuSolver, Factors, breakdown, shape};
+use super::numeric::{ComplexLuSolver, FactorPath, Factors, Symmetry, breakdown, shape};
+use crate::parallel::{DagPool, for_chunks_mut};
 use crate::{C64 as Z, ComplexCscMatrix as Matrix, ComplexOp, LuError};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 fn inf(v: &[Z]) -> f64 {
-    v.iter()
-        .map(|z| {
-            if z.is_finite() {
-                z.norm()
-            } else {
-                f64::INFINITY
-            }
-        })
-        .fold(0., f64::max)
+    let (mut sq, mut extreme) = (0f64, 0f64);
+    for &z in v {
+        if !z.is_finite() {
+            return f64::INFINITY;
+        }
+        let s = z.re * z.re + z.im * z.im;
+        if s.is_normal() {
+            sq = sq.max(s);
+        } else if z != Z::ZERO {
+            extreme = extreme.max(z.norm());
+        }
+    }
+    sq.sqrt().max(extreme)
 }
 fn l2(v: &[Z]) -> f64 {
     v.iter().fold(0f64, |a, z| a.hypot(z.norm()))
@@ -23,6 +29,139 @@ fn add_product(hi: &mut f64, lo: &mut f64, x: f64, y: f64) {
     *lo += (*hi - (sum - r)) + (p - r) + x.mul_add(y, -p);
     *hi = sum
 }
+#[inline]
+fn subtract(hi: &mut Z, lo: &mut Z, z: Z, w: Z) {
+    add_product(&mut hi.re, &mut lo.re, -z.re, w.re);
+    add_product(&mut hi.im, &mut lo.im, -z.re, w.im);
+    if z.im != 0. {
+        add_product(&mut hi.re, &mut lo.re, z.im, w.im);
+        add_product(&mut hi.im, &mut lo.im, -z.im, w.re);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    hi: Z,
+    lo: Z,
+    norm: f64,
+}
+
+// Work by contiguous CSC columns. The transpose can form each residual entry
+// independently. For a normal solve, accumulate compensated partial sums over
+// each column group's row interval, then merge in ascending column order.
+fn parallel_residual(
+    a: &Matrix,
+    x: &[Z],
+    b: &[Z],
+    t: bool,
+    norm: &mut Option<f64>,
+    pool: &DagPool,
+) -> (Vec<Z>, f64) {
+    let n = a.n();
+    let count = pool
+        .num_threads()
+        .min(128 * 1024 * 1024 / size_of::<Sum>() / n.max(1));
+    if count < 2 || a.nnz() < 160_000 {
+        return residual(
+            a,
+            x,
+            b,
+            t,
+            *norm.get_or_insert_with(|| if t { a.one_norm() } else { a.inf_norm() }),
+        );
+    }
+    let measure = norm.is_none();
+    let largest = AtomicU64::new(0);
+    let mut r = b.to_vec();
+    let block = n.div_ceil(4 * count).max(1024);
+    if t {
+        for_chunks_mut(pool, &mut r, block, |off, dst| {
+            let mut max = 0f64;
+            for (j, hi) in dst.iter_mut().enumerate() {
+                let j = off + j;
+                let mut lo = Z::ZERO;
+                let mut sum = 0.;
+                for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                    let z = a.values[p];
+                    subtract(hi, &mut lo, z, x[a.row_idx[p]]);
+                    if measure {
+                        sum += z.norm();
+                    }
+                }
+                *hi += lo;
+                max = max.max(sum);
+            }
+            if measure {
+                largest.fetch_max(max.to_bits(), Ordering::Relaxed);
+            }
+        });
+    } else {
+        let mut partials = vec![(0usize, Vec::<Sum>::new()); count];
+        for_chunks_mut(pool, &mut partials, 1, |job, part| {
+            let first = job * n / count;
+            let end = (job + 1) * n / count;
+            let (mut min, mut max) = (n, 0);
+            for j in first..end {
+                let (p, q) = (a.col_ptr[j], a.col_ptr[j + 1]);
+                if p != q {
+                    min = min.min(a.row_idx[p]);
+                    max = max.max(a.row_idx[q - 1] + 1);
+                }
+            }
+            let mut sums = vec![Sum::default(); max.saturating_sub(min)];
+            for j in first..end {
+                let v = x[j];
+                for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                    let z = a.values[p];
+                    let s = &mut sums[a.row_idx[p] - min];
+                    subtract(&mut s.hi, &mut s.lo, z, v);
+                    if measure {
+                        s.norm += z.norm();
+                    }
+                }
+            }
+            part[0] = (min, sums);
+        });
+        for_chunks_mut(pool, &mut r, block, |off, dst| {
+            let mut tails = vec![Z::ZERO; dst.len()];
+            let mut norms = if measure {
+                vec![0.; dst.len()]
+            } else {
+                Vec::new()
+            };
+            for (base, chunk) in &partials {
+                let lo = off.max(*base);
+                let end = (off + dst.len()).min(base + chunk.len());
+                if lo >= end {
+                    continue;
+                }
+                for (p, s) in chunk[lo - base..end - base].iter().enumerate() {
+                    let i = lo - off + p;
+                    let hi = &mut dst[i];
+                    let tail = &mut tails[i];
+                    add_product(&mut hi.re, &mut tail.re, s.hi.re, 1.);
+                    add_product(&mut hi.im, &mut tail.im, s.hi.im, 1.);
+                    *tail += s.lo;
+                    if measure {
+                        norms[i] += s.norm;
+                    }
+                }
+            }
+            for (v, w) in dst.iter_mut().zip(tails) {
+                *v += w;
+            }
+            if measure {
+                largest.fetch_max(
+                    norms.into_iter().fold(0., f64::max).to_bits(),
+                    Ordering::Relaxed,
+                );
+            }
+        });
+    }
+    let an = *norm.get_or_insert_with(|| f64::from_bits(largest.into_inner()));
+    finish_residual(r, x, b, an)
+}
+
 pub(super) fn residual(a: &Matrix, x: &[Z], b: &[Z], t: bool, an: f64) -> (Vec<Z>, f64) {
     let mut r = b.to_vec();
     let mut tail = vec![Z::ZERO; b.len()];
@@ -32,30 +171,17 @@ pub(super) fn residual(a: &Matrix, x: &[Z], b: &[Z], t: bool, an: f64) -> (Vec<Z
             let (i, j) = if t { (j, i) } else { (i, j) };
             let z = a.values[p];
             let w = x[j];
-            add_product(&mut r[i].re, &mut tail[i].re, -z.re, w.re);
-            add_product(&mut r[i].re, &mut tail[i].re, z.im, w.im);
-            add_product(&mut r[i].im, &mut tail[i].im, -z.re, w.im);
-            add_product(&mut r[i].im, &mut tail[i].im, -z.im, w.re);
+            subtract(&mut r[i], &mut tail[i], z, w);
         }
     }
     for (v, w) in r.iter_mut().zip(tail) {
         *v += w
     }
+    finish_residual(r, x, b, an)
+}
+fn finish_residual(r: Vec<Z>, x: &[Z], b: &[Z], an: f64) -> (Vec<Z>, f64) {
     let (rn, xn, bn) = (inf(&r), inf(x), inf(b));
-    let d = an * xn + bn;
-    let eta = if !rn.is_finite() || !an.is_finite() || !xn.is_finite() || !bn.is_finite() {
-        f64::INFINITY
-    } else if rn == 0. {
-        0.
-    } else if d.is_infinite() {
-        if xn >= 1. {
-            ((rn * 0.5) / xn) / (0.5 * an + 0.5 * bn / xn)
-        } else {
-            (rn * 0.5) / (an * (0.5 * xn) + 0.5 * bn)
-        }
-    } else {
-        rn / d
-    };
+    let eta = crate::matrix::backward_error_ratio(rn, an, xn, bn);
     (r, eta)
 }
 fn rotate(c: f64, s: Z, u: Z, v: Z) -> (Z, Z) {
@@ -63,7 +189,14 @@ fn rotate(c: f64, s: Z, u: Z, v: Z) -> (Z, Z) {
 }
 // One restart of right-preconditioned GMRES. Complex Arnoldi uses a
 // Hermitian inner product even for the ordinary transpose solve.
-fn cycle(a: &Matrix, f: &Factors, r: &[Z], t: bool, steps: &mut usize) -> Option<Vec<Z>> {
+fn cycle(
+    a: &Matrix,
+    f: &Factors,
+    r: &[Z],
+    t: bool,
+    pool: &DagPool,
+    steps: &mut usize,
+) -> Option<Vec<Z>> {
     let n = a.n();
     let m = n.min(15);
     let beta = l2(r);
@@ -78,7 +211,7 @@ fn cycle(a: &Matrix, f: &Factors, r: &[Z], t: bool, steps: &mut usize) -> Option
     g[0] = beta.into();
     for j in 0..m {
         *steps += 1;
-        z.push(f.once(&v[j], t));
+        z.push(f.once_with_pool(&v[j], t, Some(pool)));
         let mut w = vec![Z::ZERO; n];
         a.apply(&z[j], &mut w, t);
         let col = &mut h[j];
@@ -128,6 +261,108 @@ fn cycle(a: &Matrix, f: &Factors, r: &[Z], t: bool, steps: &mut usize) -> Option
     }
     Some(out)
 }
+// A correction for one column cannot improve the certificate of another.
+// Keep the original CSC product in compensated arithmetic. For a block, use
+// independent RHS columns as parallel tasks instead of allocating an array
+// of partial sums for every worker on every residual pass.
+struct Refinement<'a> {
+    a: &'a Matrix,
+    factors: &'a Factors,
+    pool: &'a DagPool,
+    b: &'a [Z],
+    t: bool,
+    by_column: bool,
+    norm: &'a mut Option<f64>,
+}
+
+impl Refinement<'_> {
+    fn evaluate(&mut self, x: &[Z], indices: &[usize]) -> Vec<(Vec<Z>, f64)> {
+        let n = self.a.n();
+        if let [j] = indices {
+            let b = &self.b[j * n..][..n];
+            return vec![parallel_residual(
+                self.a,
+                x,
+                b,
+                self.by_column,
+                self.norm,
+                self.pool,
+            )];
+        }
+        let norm = *self.norm.get_or_insert_with(|| {
+            if self.by_column {
+                self.a.one_norm()
+            } else {
+                self.a.inf_norm()
+            }
+        });
+        let mut results = vec![(Vec::new(), 0.); indices.len()];
+        for_chunks_mut(self.pool, &mut results, 1, |off, part| {
+            for (p, r) in part.iter_mut().enumerate() {
+                let i = off + p;
+                let b = &self.b[indices[i] * n..][..n];
+                *r = residual(self.a, &x[i * n..][..n], b, self.by_column, norm);
+            }
+        });
+        results
+    }
+
+    fn classical(
+        &mut self,
+        x: &mut [Z],
+        opts: &crate::LuOptions,
+        steps: &mut usize,
+    ) -> Vec<(Vec<Z>, f64)> {
+        let n = self.a.n();
+        let mut active: Vec<_> = (0..x.len() / n).collect();
+        let mut best = self.evaluate(x, &active);
+        active.retain(|&j| best[j].1 > opts.ir_tol);
+        let mut right = Vec::new();
+        let mut trial = Vec::new();
+        for step in 1..=opts.ir_max_iters {
+            if active.is_empty() {
+                break;
+            }
+            *steps = (*steps).max(step);
+            trial.resize(n * active.len(), Z::ZERO);
+            if let [j] = active.as_slice() {
+                self.factors
+                    .initial_solve(&best[*j].0, 1, self.t, &mut trial, self.pool);
+            } else {
+                right.clear();
+                right.reserve(n * active.len());
+                for &j in &active {
+                    right.extend_from_slice(&best[j].0);
+                }
+                self.factors
+                    .initial_solve(&right, active.len(), self.t, &mut trial, self.pool);
+            }
+            for (col, &j) in trial.chunks_mut(n).zip(&active) {
+                for (value, &old) in col.iter_mut().zip(&x[j * n..]) {
+                    *value += old;
+                }
+            }
+            let errors = self.evaluate(&trial, &active);
+            let mut next = 0;
+            for (i, (r, eta)) in errors.into_iter().enumerate() {
+                let j = active[i];
+                let prior = best[j].1;
+                if eta < prior {
+                    x[j * n..][..n].copy_from_slice(&trial[i * n..][..n]);
+                    best[j] = (r, eta);
+                    // A stalled column goes to GMRES independently.
+                    if eta > opts.ir_tol && eta <= prior * 0.5 {
+                        active[next] = j;
+                        next += 1;
+                    }
+                }
+            }
+            active.truncate(next);
+        }
+        best
+    }
+}
+
 impl ComplexLuSolver {
     pub fn solve(&mut self, b: &[Z]) -> Result<Vec<Z>, LuError> {
         self.solve_multi_rhs_op(b, 1, ComplexOp::N)
@@ -198,7 +433,6 @@ impl ComplexLuSolver {
         op: ComplexOp,
         out: &mut [Z],
     ) -> Result<(), LuError> {
-        let start = Instant::now();
         let n = self.n();
         if n.checked_mul(nrhs) != Some(b.len()) || out.len() != b.len() {
             return Err(shape());
@@ -206,6 +440,69 @@ impl ComplexLuSolver {
         if b.iter().any(|z| !z.is_finite()) {
             return Err(LuError::InvalidMatrix("nonfinite RHS".into()));
         }
+        if !self.is_factored() {
+            return Err(LuError::InvalidOption("not factored".into()));
+        }
+        let start = Instant::now();
+        let mixed = self.stats.precision_used == crate::ActualPrecision::Fp32;
+        let mut opts = self.opts.clone();
+        if mixed {
+            opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
+        }
+        let guarded = mixed
+            || matches!(
+                self.factors.as_ref(),
+                Some(Factors::Panels {
+                    symmetric_input: Symmetry::Roundoff | Symmetry::HermitianBlocks,
+                    ..
+                })
+            );
+        let mut result = self.solve_attempt(b, nrhs, op, out, &opts);
+        if guarded
+            && (matches!(result, Err(LuError::NumericalBreakdown(_)))
+                || result.is_ok() && self.stats.backward_err > opts.ir_tol)
+        {
+            self.mixed_solve_failed |= mixed;
+            // A single-precision exact LDL^T may still be stable in
+            // double. Approximate symmetry and partial Hermitian attempts
+            // already used their guard, so retry those with general LU.
+            let exact = matches!(
+                self.factors.as_ref(),
+                Some(Factors::Panels {
+                    symmetric_input: Symmetry::Exact,
+                    ..
+                })
+            );
+            let retry = if mixed && exact {
+                FactorPath::Double
+            } else {
+                FactorPath::General
+            };
+            // The stricter mixed acceptance target ends with that attempt.
+            opts.ir_tol = self.opts.ir_tol;
+            result = self
+                .factor_stored(Instant::now(), retry)
+                .and_then(|()| self.solve_attempt(b, nrhs, op, out, &opts));
+        }
+        if result.is_ok() {
+            self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
+        } else {
+            self.stats.solve_ms = 0.;
+            self.stats.ir_iters = 0;
+            self.stats.gmres_inner_iters = 0;
+            self.stats.backward_err = f64::INFINITY;
+        }
+        result
+    }
+    fn solve_attempt(
+        &mut self,
+        b: &[Z],
+        nrhs: usize,
+        op: ComplexOp,
+        out: &mut [Z],
+        opts: &crate::LuOptions,
+    ) -> Result<(), LuError> {
+        let n = self.n();
         let f = self
             .factors
             .as_ref()
@@ -213,12 +510,19 @@ impl ComplexLuSolver {
         let a = self.matrix.as_ref().unwrap();
         let t = op != ComplexOp::N;
         let adj = op == ComplexOp::H;
-        let norm = *self.norms[t as usize]
-            .get_or_insert_with(|| if t { a.one_norm() } else { a.inf_norm() });
+        let by_column = t || f.is_symmetric();
+        let norm = &mut self.norms[by_column as usize];
+        let pool = self.pool.as_ref().unwrap();
         self.stats.backward_err = 0.;
         self.stats.ir_iters = 0;
         self.stats.gmres_inner_iters = 0;
-        for (b, dst) in b.chunks(n.max(1)).zip(out.chunks_mut(n.max(1))) {
+        // Limit each dense panel to 64 MiB. Active corrections and
+        // their trial solutions use the same bound as the initial block.
+        let batch = (256 * 1024 * 1024 / size_of::<Z>() / 4 / n.max(1))
+            .clamp(1, 32)
+            .min(nrhs.max(1));
+        let span = n.saturating_mul(batch).max(1);
+        for (b, dst) in b.chunks(span).zip(out.chunks_mut(span)) {
             let conjugate: Vec<_>;
             let b = if adj {
                 conjugate = b.iter().map(|z| z.conj()).collect();
@@ -226,66 +530,57 @@ impl ComplexLuSolver {
             } else {
                 b
             };
-            let mut x = f.once(b, t);
-            let (mut r, mut eta) = residual(a, &x, b, t, norm);
-            let mut steps = 0;
-            for _ in 0..self.opts.ir_max_iters {
-                if eta <= self.opts.ir_tol {
-                    break;
-                }
-                let mut next = f.once(&r, t);
-                for i in 0..n {
-                    next[i] += x[i]
-                }
-                let (res, e) = residual(a, &next, b, t, norm);
-                steps += 1;
-                if !(e < eta) {
-                    break;
-                }
-                let stalled = e > eta * 0.5;
-                x = next;
-                r = res;
-                eta = e;
-                if stalled {
-                    break;
-                }
-            }
-            if self.opts.ir_max_iters > 0 && self.opts.use_gmres_ir {
-                for _ in 0..8 {
-                    if eta <= self.opts.ir_tol {
-                        break;
+            f.initial_solve(b, b.len() / n, t, dst, pool);
+            let mut refinement = Refinement {
+                a,
+                factors: f,
+                pool,
+                b,
+                t,
+                by_column,
+                norm,
+            };
+            let best = refinement.classical(dst, opts, &mut self.stats.ir_iters);
+            for ((b, x), (mut r, mut eta)) in b.chunks(n).zip(dst.chunks_mut(n)).zip(best) {
+                if opts.ir_max_iters > 0 && opts.use_gmres_ir {
+                    for _ in 0..8 {
+                        if eta <= opts.ir_tol {
+                            break;
+                        }
+                        let Some(mut next) =
+                            cycle(a, f, &r, t, pool, &mut self.stats.gmres_inner_iters)
+                        else {
+                            break;
+                        };
+                        for i in 0..n {
+                            next[i] += x[i]
+                        }
+                        let (res, e) = parallel_residual(a, &next, b, by_column, norm, pool);
+                        if !(e < eta) {
+                            break;
+                        }
+                        x.copy_from_slice(&next);
+                        r = res;
+                        eta = e;
                     }
-                    let Some(mut next) = cycle(a, f, &r, t, &mut self.stats.gmres_inner_iters)
-                    else {
-                        break;
-                    };
-                    for i in 0..n {
-                        next[i] += x[i]
-                    }
-                    let (res, e) = residual(a, &next, b, t, norm);
-                    if !(e < eta) {
-                        break;
-                    }
-                    x = next;
-                    r = res;
-                    eta = e;
                 }
-            }
-            if !eta.is_finite() || x.iter().any(|z| !z.is_finite()) {
-                return Err(breakdown());
-            }
-            if self.opts.ir_max_iters > 0 && eta > self.opts.ir_tol.max(1e-4) {
-                return Err(LuError::NumericalBreakdown(format!(
-                    "complex refinement stalled at {eta:e}"
-                )));
-            }
-            self.stats.ir_iters = self.stats.ir_iters.max(steps);
-            self.stats.backward_err = self.stats.backward_err.max(eta);
-            for (dst, z) in dst.iter_mut().zip(x) {
-                *dst = if adj { z.conj() } else { z }
+                if !eta.is_finite() || x.iter().any(|z| !z.is_finite()) {
+                    self.stats.backward_err = f64::INFINITY;
+                    return Err(breakdown());
+                }
+                self.stats.backward_err = self.stats.backward_err.max(eta);
+                if opts.ir_max_iters > 0 && eta > opts.ir_tol.max(1e-4) {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "complex refinement stalled at {eta:e}"
+                    )));
+                }
+                if adj {
+                    for z in x {
+                        *z = z.conj();
+                    }
+                }
             }
         }
-        self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
         Ok(())
     }
 }
@@ -294,6 +589,44 @@ impl ComplexLuSolver {
 mod tests {
     use super::*;
     use crate::{BtfMode, LuOptions};
+    #[test]
+    fn compensated_parallel_residual_keeps_cross_group_cancellation() {
+        let n = 420usize;
+        let mut v = vec![Z::ZERO; n * n];
+        for i in 1..n {
+            v[i * n + i] = Z::new(1.7, -0.2);
+            v[(n - 1 - i) * n + i] = Z::new(0.13, i as f64 / 104.);
+        }
+        v[0] = Z::from(1e20);
+        v[n] = Z::new(1., 2.);
+        v[(n - 1) * n] = Z::from(-1e20);
+        let a = Matrix::new(
+            n,
+            n,
+            (0..=n).map(|i| i * n).collect(),
+            (0..n).cycle().take(n * n).collect(),
+            v,
+        )
+        .unwrap();
+        let x = vec![Z::ONE; n];
+        let b = vec![Z::ZERO; n];
+        let pool = DagPool::new(2);
+        for t in [false, true] {
+            let norm = if t { a.one_norm() } else { a.inf_norm() };
+            let (r, eta) = residual(&a, &x, &b, t, norm);
+            let mut cached = None;
+            for _ in 0..2 {
+                let (actual, error) = parallel_residual(&a, &x, &b, t, &mut cached, &pool);
+                assert_eq!(cached, Some(norm));
+                assert_eq!(error, eta);
+                assert_eq!(actual, r);
+                if !t {
+                    assert_eq!(actual[0], Z::new(-1., -2.));
+                }
+            }
+        }
+    }
+
     #[test]
     fn isotropic_rhs_gmres_and_dd_cancellation() {
         let a = Matrix::new(
@@ -318,7 +651,15 @@ mod tests {
         .unwrap();
         for t in [false, true] {
             let mut steps = 0;
-            let x = cycle(&a, s.factors.as_ref().unwrap(), &b, t, &mut steps).unwrap();
+            let x = cycle(
+                &a,
+                s.factors.as_ref().unwrap(),
+                &b,
+                t,
+                s.pool.as_ref().unwrap(),
+                &mut steps,
+            )
+            .unwrap();
             assert_eq!(steps, 2);
             assert!(residual(&a, &x, &b, t, a.inf_norm()).1 < 1e-14)
         }

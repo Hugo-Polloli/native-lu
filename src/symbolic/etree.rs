@@ -186,7 +186,7 @@ fn bucket_sym_edges_with_min_nnz(
     let n = mat.n_cols;
     let nnz = mat.nnz();
     let t = if nnz >= par_min_nnz {
-        threads.clamp(1, 16)
+        crate::parallel::scoped_thread_limit(threads).clamp(1, 16)
     } else {
         1
     };
@@ -510,110 +510,84 @@ pub fn build_col_etree_permuted(mat: &CscMatrix, col_perm: &[usize]) -> Vec<usiz
 /// Returns `(post, inv_post)` where `post[new] = old` and `inv_post[old] = new`.
 pub fn postorder_etree(parent: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let n = parent.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let mut child_counts = vec![0usize; n];
-    let mut roots = Vec::new();
-    let mut is_topological = true;
-
-    for (j, &p) in parent.iter().enumerate() {
-        if p == NO_PARENT {
-            roots.push(j);
-        } else {
-            debug_assert!(p < n, "parent[{j}] = {p} out of bounds for n = {n}");
-            if p <= j {
-                is_topological = false;
-            }
-            child_counts[p] += 1;
-        }
-    }
-
-    let mut child_ptr = vec![0usize; n + 1];
-    for u in 0..n {
-        child_ptr[u + 1] = child_ptr[u] + child_counts[u];
-    }
-    let mut children = vec![0usize; child_ptr[n]];
-    let mut write_pos = child_ptr[..n].to_vec();
-    for (j, &p) in parent.iter().enumerate() {
-        if p != NO_PARENT {
-            children[write_pos[p]] = j;
-            write_pos[p] += 1;
-        }
-    }
-
-    // Compute exact subtree sizes: single linear pass when already topological (standard etree).
-    let mut subtree_size = vec![1usize; n];
-    if is_topological {
-        for (j, &p) in parent.iter().enumerate() {
+    let mut size = vec![1usize; n];
+    let mut post = vec![0; n];
+    let mut inv_post = vec![0; n];
+    if parent.iter().enumerate().all(|(v, &p)| p > v) {
+        // Standard elimination tree. Children precede their parent.
+        for (v, &p) in parent.iter().enumerate() {
             if p != NO_PARENT {
-                subtree_size[p] += subtree_size[j];
+                size[p] += size[v];
             }
         }
     } else {
-        let mut bfs_order = Vec::with_capacity(n);
-        bfs_order.extend_from_slice(&roots);
-        let mut head = 0;
-        while head < bfs_order.len() {
-            let u = bfs_order[head];
-            head += 1;
-            for &c in &children[child_ptr[u]..child_ptr[u + 1]] {
-                bfs_order.push(c);
-            }
-        }
-        debug_assert_eq!(bfs_order.len(), n, "parent array is not a valid forest");
-        for &u in bfs_order.iter().rev() {
-            let p = parent[u];
+        // Arbitrarily numbered forest. Reuse the two output arrays as
+        // pending child counts and a queue of completed subtrees.
+        for &p in parent {
             if p != NO_PARENT {
-                subtree_size[p] += subtree_size[u];
+                post[p] += 1;
+            }
+        }
+        let mut tail = 0;
+        for (v, &count) in post.iter().enumerate() {
+            if count == 0 {
+                inv_post[tail] = v;
+                tail += 1;
+            }
+        }
+        for i in 0..n {
+            assert!(i < tail, "parent array contains a cycle");
+            let v = inv_post[i];
+            let p = parent[v];
+            if p != NO_PARENT {
+                size[p] += size[v];
+                post[p] -= 1;
+                if post[p] == 0 {
+                    inv_post[tail] = p;
+                    tail += 1;
+                }
             }
         }
     }
 
-    // Order each node's children by ascending subtree size (heaviest child immediately before parent).
-    for u in 0..n {
-        let start = child_ptr[u];
-        let end = child_ptr[u + 1];
-        let deg = end - start;
-        if deg == 2 {
-            let c0 = children[start];
-            let c1 = children[start + 1];
-            let s0 = subtree_size[c0];
-            let s1 = subtree_size[c1];
-            if s0 > s1 || (s0 == s1 && c0 > c1) {
-                children[start] = c1;
-                children[start + 1] = c0;
-            }
-        } else if deg > 2 {
-            children[start..end].sort_unstable_by_key(|&c| (subtree_size[c], c));
+    // Every subtree occupies a contiguous interval ending at its root.
+    // Roots retain input order. Link the other vertices into size buckets
+    // in reverse vertex order. A non-root subtree has at most n-1 nodes.
+    let mut heads = vec![NO_PARENT; n];
+    let mut end = 0;
+    let mut largest = 0;
+    for (v, &p) in parent.iter().enumerate() {
+        let len = size[v];
+        if p == NO_PARENT {
+            end += len;
+            inv_post[v] = end - 1;
+            size[v] = end - 1;
+        } else {
+            post[v] = heads[len];
+            heads[len] = v;
+            largest = largest.max(len);
         }
     }
+    debug_assert_eq!(end, n);
 
-    // Iterative DFS postorder traversal (stack-safe for deep chains of 1M+ nodes).
-    write_pos.copy_from_slice(&child_ptr[..n]);
-    let cur_child = &mut write_pos;
-    let mut post = Vec::with_capacity(n);
-    let mut inv_post = vec![0usize; n];
-    let mut stack = Vec::with_capacity(256);
-
-    for &root in &roots {
-        stack.push(root);
-        while let Some(&u) = stack.last() {
-            let idx = cur_child[u];
-            if idx < child_ptr[u + 1] {
-                cur_child[u] = idx + 1;
-                stack.push(children[idx]);
-            } else {
-                stack.pop();
-                let k = post.len();
-                post.push(u);
-                inv_post[u] = k;
-            }
+    // Every parent is strictly larger than its children, hence its
+    // position is already known. Replace size by the exclusive end of
+    // its unassigned interval. Filling from right to left places siblings
+    // in ascending (subtree size, vertex) order without lists or sorting.
+    for len in (1..=largest).rev() {
+        let mut v = heads[len];
+        while v != NO_PARENT {
+            let p = parent[v];
+            let pos = size[p] - 1;
+            size[p] -= len;
+            size[v] = pos;
+            inv_post[v] = pos;
+            v = post[v];
         }
     }
-
-    debug_assert_eq!(post.len(), n);
+    for (v, &i) in inv_post.iter().enumerate() {
+        post[i] = v;
+    }
     (post, inv_post)
 }
 
@@ -1038,6 +1012,50 @@ mod tests {
             assert_eq!(s.ptr, p.ptr);
             assert_eq!(s.vals, p.vals);
             assert_eq!(s.off_diag_directed, p.off_diag_directed);
+        }
+    }
+
+    #[test]
+    fn bucket_postorder_matches_sorted_dfs_for_arbitrary_labels() {
+        fn visit(parent: &[usize], v: usize) -> Vec<usize> {
+            let mut children: Vec<_> = (0..parent.len())
+                .filter(|&u| parent[u] == v)
+                .map(|u| visit(parent, u))
+                .collect();
+            children.sort_unstable_by_key(|path| (path.len(), *path.last().unwrap()));
+            let mut result: Vec<_> = children.into_iter().flatten().collect();
+            result.push(v);
+            result
+        }
+        let mut rng = 43_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) as usize
+        };
+        for n in 0..96 {
+            let mut labels: Vec<_> = (0..n).collect();
+            for run in 0..5 {
+                if run != 0 {
+                    for i in 1..n {
+                        labels.swap(i, next() % (i + 1));
+                    }
+                }
+                let mut parent = vec![NO_PARENT; n];
+                for i in 0..n {
+                    if i + 1 < n && next() % 9 != 0 {
+                        parent[labels[i]] = labels[i + 1 + next() % (n - i - 1)];
+                    }
+                }
+                let want: Vec<_> = (0..n)
+                    .filter(|&v| parent[v] == NO_PARENT)
+                    .flat_map(|v| visit(&parent, v))
+                    .collect();
+                let (post, inv) = postorder_etree(&parent);
+                assert_eq!(post, want);
+                for (i, &v) in post.iter().enumerate() {
+                    assert_eq!(inv[v], i);
+                }
+            }
         }
     }
 

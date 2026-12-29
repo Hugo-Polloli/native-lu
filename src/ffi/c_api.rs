@@ -50,6 +50,9 @@ pub const NATIVE_LU_BTF_OFF: i32 = 2;
 
 pub const NATIVE_LU_PRECISION_FP64: i32 = 0;
 pub const NATIVE_LU_PRECISION_FP32_IR: i32 = 1;
+// Output-only codes. Neither is a valid NativeLuOptions::precision.
+pub const NATIVE_LU_PRECISION_NOT_FACTORED: i32 = -1;
+pub const NATIVE_LU_PRECISION_FP64_FALLBACK: i32 = 2;
 
 pub const NATIVE_LU_SIMD_SCALAR: i32 = 0;
 pub const NATIVE_LU_SIMD_AVX2: i32 = 1;
@@ -421,7 +424,6 @@ struct HandleInner {
     sol_scratch: Vec<f64>,
     last_analyze_ms: f64,
     last_factor_ms: f64,
-    last_solve_ms: f64,
 }
 
 /// Opaque solver handle owned across the C FFI boundary.
@@ -433,41 +435,65 @@ pub struct NativeLuHandle {
     last_stats: RwLock<NativeLuStats>,
 }
 
-/// Build a canonical `CscMatrix` and optional `ValueMap` from validated `usize` CSC arrays.
-fn build_csc_and_map(
+impl NativeLuHandle {
+    fn refresh_stats(&self, inner: &HandleInner, solve_ms: f64) {
+        let factor_ms = if inner.solver.is_factored() {
+            inner.last_factor_ms
+        } else {
+            0.
+        };
+        let current = stats_to_c(
+            inner.solver.stats(),
+            inner.n,
+            inner.canon_nnz,
+            inner.last_analyze_ms,
+            factor_ms,
+            solve_ms,
+        );
+        *self.last_stats.write().unwrap_or_else(|e| e.into_inner()) = current;
+    }
+}
+
+// Validate the requirements that can be checked without reading through
+// the pointer. The caller still owns the allocation and its lifetime.
+#[inline]
+fn checked<T>(ptr: *const T, n: usize) -> FfiResult {
+    if ptr.is_null() || !ptr.is_aligned() || n > isize::MAX as usize / size_of::<T>() {
+        return Err(err_args("null, misaligned or oversized buffer"));
+    }
+    Ok(())
+}
+
+/// Convert and validate each row index once, including sortedness for
+/// the canonical fast path. Column offsets have already been checked.
+fn build_csc_and_map<I: Copy + TryInto<usize>>(
     n: usize,
     col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
-    vals_ptr: *const f64,
+    raw_rows: &[I],
+    raw_vals: Option<&[f64]>,
 ) -> FfiResult<(CscMatrix, Option<ValueMap>)> {
-    let raw_nnz = row_idx.len();
-    let raw_vals: Option<&[f64]> = if vals_ptr.is_null() {
-        None
-    } else if raw_nnz == 0 {
-        Some(&[])
-    } else {
-        let s = unsafe { std::slice::from_raw_parts(vals_ptr, raw_nnz) };
-        if let Some((idx, &v)) = s.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(err_args(format!("non-finite matrix value {v} at index {idx}")));
-        }
-        Some(s)
-    };
-
+    let raw_nnz = raw_rows.len();
+    let mut row_idx = Vec::new();
+    row_idx
+        .try_reserve_exact(raw_nnz)
+        .map_err(|_| err_oom(format!("failed to allocate row_idx of len {raw_nnz}")))?;
     let mut already_sorted = true;
-    for j in 0..n {
-        let mut prev: Option<usize> = None;
-        for &r in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+    for (j, range) in col_ptr.windows(2).enumerate() {
+        let mut prev = None;
+        for &raw in &raw_rows[range[0]..range[1]] {
+            let r = raw.try_into().map_err(|_| {
+                err_args(format!("negative or oversized row_idx[{}]", row_idx.len()))
+            })?;
             if r >= n {
                 return Err(err_args(format!(
                     "row index {r} out of bounds for n={n} in col {j}"
                 )));
             }
-            if let Some(pr) = prev
-                && r <= pr
-            {
+            if prev.is_some_and(|p| r <= p) {
                 already_sorted = false;
             }
             prev = Some(r);
+            row_idx.push(r);
         }
     }
 
@@ -580,140 +606,75 @@ fn build_csc_and_map(
     ))
 }
 
-fn parse_csc_i32(
-    n_i32: i32,
-    nnz_i32: i32,
-    col_ptr_raw: *const i32,
-    row_idx_raw: *const i32,
+/// # Safety
+/// Non-null input buffers must be readable for the supplied lengths.
+unsafe fn parse_csc<I: Copy + TryInto<usize>>(
+    n: I,
+    nnz: I,
+    col_ptr_raw: *const I,
+    row_idx_raw: *const I,
     vals_raw: *const f64,
 ) -> FfiResult<(CscMatrix, Option<ValueMap>, usize)> {
-    if n_i32 <= 0 || nnz_i32 < 0 || col_ptr_raw.is_null() {
-        return Err(err_args("invalid n <= 0, nnz < 0, or null col_ptr"));
+    let n = n.try_into().map_err(|_| err_args("invalid n"))?;
+    let raw_nnz = nnz.try_into().map_err(|_| err_args("invalid nnz"))?;
+    if n == 0 {
+        return Err(err_args("n must be positive"));
     }
-    let n = n_i32 as usize;
-    let raw_nnz = nnz_i32 as usize;
-    let col_ptr_len = n
+    let len = n
         .checked_add(1)
         .ok_or_else(|| err_args("n + 1 overflows usize"))?;
-
-    let cp_slice = unsafe { std::slice::from_raw_parts(col_ptr_raw, col_ptr_len) };
-    if cp_slice[0] != 0 {
-        return Err(err_args(format!(
-            "col_ptr[0] must be 0, got {}",
-            cp_slice[0]
-        )));
+    checked(col_ptr_raw, len)?;
+    if raw_nnz != 0 {
+        checked(row_idx_raw, raw_nnz)?;
+        if !vals_raw.is_null() {
+            checked(vals_raw, raw_nnz)?;
+        }
     }
+    // SAFETY: checked alignment and representable byte lengths above.
+    // The unsafe caller guarantees readability for those lengths.
+    let cp = unsafe { std::slice::from_raw_parts(col_ptr_raw, len) };
     let mut col_ptr = Vec::new();
     col_ptr
-        .try_reserve_exact(col_ptr_len)
-        .map_err(|_| err_oom(format!("failed to allocate col_ptr of len {col_ptr_len}")))?;
-    let mut prev = 0usize;
-    for (j, &p_i32) in cp_slice.iter().enumerate() {
-        if p_i32 < 0 {
-            return Err(err_args(format!("negative col_ptr[{j}] = {p_i32}")));
-        }
-        let p = p_i32 as usize;
-        if p < prev {
+        .try_reserve_exact(len)
+        .map_err(|_| err_oom(format!("failed to allocate col_ptr of len {len}")))?;
+    let mut prev = 0;
+    for (j, &raw) in cp.iter().enumerate() {
+        let p = raw
+            .try_into()
+            .map_err(|_| err_args(format!("negative or oversized col_ptr[{j}]")))?;
+        if (j == 0 && p != 0) || p < prev || p > raw_nnz {
             return Err(err_args(format!(
-                "non-monotonic col_ptr at col {j}: {p} < {prev}"
+                "invalid col_ptr[{j}] = {p}, previous = {prev}, nnz = {raw_nnz}"
             )));
         }
-        prev = p;
         col_ptr.push(p);
+        prev = p;
     }
     if prev != raw_nnz {
         return Err(err_args(format!(
             "col_ptr[n] = {prev} does not match nnz = {raw_nnz}"
         )));
     }
-
-    if raw_nnz > 0 && row_idx_raw.is_null() {
-        return Err(err_args("null row_idx with nnz > 0"));
-    }
-    let mut row_idx = Vec::new();
-    row_idx
-        .try_reserve_exact(raw_nnz)
-        .map_err(|_| err_oom(format!("failed to allocate row_idx of len {raw_nnz}")))?;
-    if raw_nnz > 0 {
-        let ri_slice = unsafe { std::slice::from_raw_parts(row_idx_raw, raw_nnz) };
-        for (k, &r_i32) in ri_slice.iter().enumerate() {
-            if r_i32 < 0 {
-                return Err(err_args(format!("negative row_idx[{k}] = {r_i32}")));
-            }
-            row_idx.push(r_i32 as usize);
-        }
-    }
-
-    let (mat, map) = build_csc_and_map(n, col_ptr, row_idx, vals_raw)?;
-    Ok((mat, map, raw_nnz))
-}
-
-fn parse_csc_i64(
-    n_i64: i64,
-    nnz_i64: i64,
-    col_ptr_raw: *const i64,
-    row_idx_raw: *const i64,
-    vals_raw: *const f64,
-) -> FfiResult<(CscMatrix, Option<ValueMap>, usize)> {
-    if n_i64 <= 0 || nnz_i64 < 0 || col_ptr_raw.is_null() {
-        return Err(err_args("invalid n <= 0, nnz < 0, or null col_ptr"));
-    }
-    let n = usize::try_from(n_i64).map_err(|_| err_args("n overflows usize"))?;
-    let raw_nnz = usize::try_from(nnz_i64).map_err(|_| err_args("nnz overflows usize"))?;
-    let col_ptr_len = n
-        .checked_add(1)
-        .ok_or_else(|| err_args("n + 1 overflows usize"))?;
-
-    let cp_slice = unsafe { std::slice::from_raw_parts(col_ptr_raw, col_ptr_len) };
-    if cp_slice[0] != 0 {
-        return Err(err_args(format!(
-            "col_ptr[0] must be 0, got {}",
-            cp_slice[0]
-        )));
-    }
-    let mut col_ptr = Vec::new();
-    col_ptr
-        .try_reserve_exact(col_ptr_len)
-        .map_err(|_| err_oom(format!("failed to allocate col_ptr of len {col_ptr_len}")))?;
-    let mut prev = 0usize;
-    for (j, &p_i64) in cp_slice.iter().enumerate() {
-        if p_i64 < 0 {
-            return Err(err_args(format!("negative col_ptr[{j}] = {p_i64}")));
-        }
-        let p = usize::try_from(p_i64).map_err(|_| err_args("col_ptr entry overflows usize"))?;
-        if p < prev {
+    let rows = if raw_nnz == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(row_idx_raw, raw_nnz) }
+    };
+    let values = if vals_raw.is_null() {
+        None
+    } else if raw_nnz == 0 {
+        Some(&[][..])
+    } else {
+        let s = unsafe { std::slice::from_raw_parts(vals_raw, raw_nnz) };
+        if let Some(idx) = crate::first_nonfinite(s) {
             return Err(err_args(format!(
-                "non-monotonic col_ptr at col {j}: {p} < {prev}"
+                "non-finite matrix value {} at index {idx}",
+                s[idx]
             )));
         }
-        prev = p;
-        col_ptr.push(p);
-    }
-    if prev != raw_nnz {
-        return Err(err_args(format!(
-            "col_ptr[n] = {prev} does not match nnz = {raw_nnz}"
-        )));
-    }
-
-    if raw_nnz > 0 && row_idx_raw.is_null() {
-        return Err(err_args("null row_idx with nnz > 0"));
-    }
-    let mut row_idx = Vec::new();
-    row_idx
-        .try_reserve_exact(raw_nnz)
-        .map_err(|_| err_oom(format!("failed to allocate row_idx of len {raw_nnz}")))?;
-    if raw_nnz > 0 {
-        let ri_slice = unsafe { std::slice::from_raw_parts(row_idx_raw, raw_nnz) };
-        for (k, &r_i64) in ri_slice.iter().enumerate() {
-            if r_i64 < 0 {
-                return Err(err_args(format!("negative row_idx[{k}] = {r_i64}")));
-            }
-            let r = usize::try_from(r_i64).map_err(|_| err_args("row_idx entry overflows usize"))?;
-            row_idx.push(r);
-        }
-    }
-
-    let (mat, map) = build_csc_and_map(n, col_ptr, row_idx, vals_raw)?;
+        Some(s)
+    };
+    let (mat, map) = build_csc_and_map(n, col_ptr, rows, values)?;
     Ok((mat, map, raw_nnz))
 }
 
@@ -727,6 +688,7 @@ fn create_analyzed_handle(
     let rust_opts = if opts_ptr.is_null() {
         LuOptions::default()
     } else {
+        checked(opts_ptr, 1)?;
         options_from_c(unsafe { &*opts_ptr })?
     };
 
@@ -736,7 +698,7 @@ fn create_analyzed_handle(
 
     let t0 = Instant::now();
     solver
-        .analyze(&mat)
+        .analyze_owned(mat)
         .map_err(|e| (map_lu_error(&e), e.to_string()))?;
     let analyze_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -776,7 +738,6 @@ fn create_analyzed_handle(
             sol_scratch,
             last_analyze_ms: analyze_ms,
             last_factor_ms: 0.0,
-            last_solve_ms: 0.0,
         }),
         last_stats: RwLock::new(c_stats),
     });
@@ -792,22 +753,23 @@ fn factor_or_refactor_impl(
     vals_ptr: *const f64,
     is_refactor: bool,
 ) -> FfiResult {
-    if h_ptr.is_null() {
-        return Err(err_args("handle is null"));
-    }
+    checked(h_ptr, 1)?;
     let h = unsafe { &*h_ptr };
     let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
     let inner = &mut *guard;
     let raw_nnz = inner.raw_nnz;
-    if raw_nnz > 0 && vals_ptr.is_null() {
-        return Err(err_args("null vals pointer with nnz > 0"));
+    if raw_nnz > 0 {
+        checked(vals_ptr, raw_nnz)?;
     }
     let raw_vals: &[f64] = if raw_nnz == 0 {
         &[]
     } else {
         let s = unsafe { std::slice::from_raw_parts(vals_ptr, raw_nnz) };
-        if let Some((idx, &v)) = s.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(err_args(format!("non-finite matrix value {v} at index {idx}")));
+        if let Some(idx) = crate::first_nonfinite(s) {
+            let v = s[idx];
+            return Err(err_args(format!(
+                "non-finite matrix value {v} at index {idx}"
+            )));
         }
         s
     };
@@ -858,33 +820,13 @@ fn factor_or_refactor_impl(
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    match res {
-        Ok(()) => {
-            inner.last_factor_ms = elapsed_ms;
-            let c_stats = stats_to_c(
-                inner.solver.stats(),
-                inner.n,
-                inner.canon_nnz,
-                inner.last_analyze_ms,
-                elapsed_ms,
-                inner.last_solve_ms,
-            );
-            *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
-            Ok(())
-        }
-        Err(ref e) => {
-            let c_stats = stats_to_c(
-                inner.solver.stats(),
-                inner.n,
-                inner.canon_nnz,
-                inner.last_analyze_ms,
-                elapsed_ms,
-                inner.last_solve_ms,
-            );
-            *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
-            Err((map_lu_error(e), e.to_string()))
-        }
+    if res.is_ok() {
+        inner.last_factor_ms = elapsed_ms;
     }
+    if res.is_ok() || !inner.solver.is_factored() {
+        h.refresh_stats(inner, 0.);
+    }
+    res.map_err(|e| (map_lu_error(&e), e.to_string()))
 }
 
 fn solve_single_impl(
@@ -893,9 +835,9 @@ fn solve_single_impl(
     x_ptr: *mut f64,
     transpose: bool,
 ) -> FfiResult {
-    if h_ptr.is_null() || b_ptr.is_null() || x_ptr.is_null() {
-        return Err(err_args("null handle, b, or x pointer in solve"));
-    }
+    checked(h_ptr, 1)?;
+    checked(b_ptr, 1)?;
+    checked(x_ptr, 1)?;
     let h = unsafe { &*h_ptr };
     let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.solver.is_factored() {
@@ -925,12 +867,15 @@ fn solve_single_impl(
     let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     if let Err(e) = res {
+        // A mixed solve may have replaced its factors before the error.
+        h.refresh_stats(&guard, 0.);
         guard.rhs_scratch = rhs;
         guard.sol_scratch = sol;
         return Err((map_lu_error(&e), e.to_string()));
     }
 
     if sol.iter().any(|v| !v.is_finite()) {
+        h.refresh_stats(&guard, 0.);
         guard.rhs_scratch = rhs;
         guard.sol_scratch = sol;
         return Err(err_numeric("solve produced non-finite solution"));
@@ -942,17 +887,7 @@ fn solve_single_impl(
 
     guard.rhs_scratch = rhs;
     guard.sol_scratch = sol;
-    guard.last_solve_ms = solve_ms;
-
-    let c_stats = stats_to_c(
-        guard.solver.stats(),
-        guard.n,
-        guard.canon_nnz,
-        guard.last_analyze_ms,
-        guard.last_factor_ms,
-        solve_ms,
-    );
-    *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+    h.refresh_stats(&guard, solve_ms);
     Ok(())
 }
 
@@ -960,7 +895,7 @@ fn solve_single_impl(
 // Version, Diagnostics & SIMD Info
 // =========================================================================
 
-/// Return static, NUL-terminated UTF-8 SemVer string (`"1.0.0"`). Never returns NULL.
+/// Return static, NUL-terminated UTF-8 SemVer string. Never returns NULL.
 #[unsafe(no_mangle)]
 pub extern "C" fn native_lu_version() -> *const c_char {
     VERSION_CSTR.as_ptr() as *const c_char
@@ -996,9 +931,7 @@ pub extern "C" fn native_lu_simd_level() -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_lu_default_options(out: *mut NativeLuOptions) -> i32 {
     ffi_guard(|| {
-        if out.is_null() {
-            return Err(err_args("out is null in native_lu_default_options"));
-        }
+        checked(out, 1)?;
         unsafe {
             *out = NativeLuOptions::default();
         }
@@ -1029,13 +962,11 @@ pub unsafe extern "C" fn native_lu_analyze(
     out: *mut *mut NativeLuHandle,
 ) -> i32 {
     ffi_guard(|| {
-        if out.is_null() {
-            return Err(err_args("out is null in native_lu_analyze"));
-        }
+        checked(out, 1)?;
         unsafe {
             *out = std::ptr::null_mut();
         }
-        let (mat, value_map, raw_nnz) = parse_csc_i32(n, nnz, col_ptr, row_idx, vals)?;
+        let (mat, value_map, raw_nnz) = unsafe { parse_csc(n, nnz, col_ptr, row_idx, vals)? };
         create_analyzed_handle(mat, value_map, raw_nnz, opts, out)
     })
 }
@@ -1055,13 +986,11 @@ pub unsafe extern "C" fn native_lu_analyze_i64(
     out: *mut *mut NativeLuHandle,
 ) -> i32 {
     ffi_guard(|| {
-        if out.is_null() {
-            return Err(err_args("out is null in native_lu_analyze_i64"));
-        }
+        checked(out, 1)?;
         unsafe {
             *out = std::ptr::null_mut();
         }
-        let (mat, value_map, raw_nnz) = parse_csc_i64(n, nnz, col_ptr, row_idx, vals)?;
+        let (mat, value_map, raw_nnz) = unsafe { parse_csc(n, nnz, col_ptr, row_idx, vals)? };
         create_analyzed_handle(mat, value_map, raw_nnz, opts, out)
     })
 }
@@ -1148,8 +1077,9 @@ pub unsafe extern "C" fn native_lu_solve_multi(
     x: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if h.is_null() || nrhs < 0 {
-            return Err(err_args("null handle or negative nrhs in native_lu_solve_multi"));
+        checked(h, 1)?;
+        if nrhs < 0 {
+            return Err(err_args("negative nrhs in native_lu_solve_multi"));
         }
         let nrhs_usize = nrhs as usize;
         let handle = unsafe { &*h };
@@ -1162,14 +1092,13 @@ pub unsafe extern "C" fn native_lu_solve_multi(
         if nrhs_usize == 0 {
             return Ok(());
         }
-        if b.is_null() || x.is_null() {
-            return Err(err_args("null B or X pointer with nrhs > 0"));
-        }
         let n = guard.n;
         let total = n
             .checked_mul(nrhs_usize)
             .ok_or_else(|| err_args("n * nrhs overflows usize"))?;
 
+        checked(b, total)?;
+        checked(x, total)?;
         // Fast path for nrhs == 1 uses preallocated scratch buffers.
         if nrhs_usize == 1 {
             drop(guard);
@@ -1177,9 +1106,11 @@ pub unsafe extern "C" fn native_lu_solve_multi(
         }
 
         let mut rhs_buf = Vec::new();
-        rhs_buf
-            .try_reserve_exact(total)
-            .map_err(|_| err_oom(format!("failed to allocate multi-RHS buffer of len {total}")))?;
+        rhs_buf.try_reserve_exact(total).map_err(|_| {
+            err_oom(format!(
+                "failed to allocate multi-RHS buffer of len {total}"
+            ))
+        })?;
         rhs_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(b, total) });
         if let Some((idx, &v)) = rhs_buf.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(err_args(format!(
@@ -1188,36 +1119,35 @@ pub unsafe extern "C" fn native_lu_solve_multi(
         }
 
         let mut sol_buf = Vec::new();
-        sol_buf
-            .try_reserve_exact(total)
-            .map_err(|_| err_oom(format!("failed to allocate multi-sol buffer of len {total}")))?;
+        sol_buf.try_reserve_exact(total).map_err(|_| {
+            err_oom(format!(
+                "failed to allocate multi-sol buffer of len {total}"
+            ))
+        })?;
         sol_buf.resize(total, 0.0);
 
         let t0 = Instant::now();
-        guard
+        if let Err(e) = guard
             .solver
             .solve_multi_rhs_into(&rhs_buf, &mut sol_buf, nrhs_usize)
-            .map_err(|e| (map_lu_error(&e), e.to_string()))?;
+        {
+            handle.refresh_stats(&guard, 0.);
+            return Err((map_lu_error(&e), e.to_string()));
+        }
         let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         if sol_buf.iter().any(|v| !v.is_finite()) {
-            return Err(err_numeric("native_lu_solve_multi produced non-finite solution"));
+            handle.refresh_stats(&guard, 0.);
+            return Err(err_numeric(
+                "native_lu_solve_multi produced non-finite solution",
+            ));
         }
 
         unsafe {
             std::ptr::copy_nonoverlapping(sol_buf.as_ptr(), x, total);
         }
 
-        guard.last_solve_ms = solve_ms;
-        let c_stats = stats_to_c(
-            guard.solver.stats(),
-            guard.n,
-            guard.canon_nnz,
-            guard.last_analyze_ms,
-            guard.last_factor_ms,
-            solve_ms,
-        );
-        *handle.last_stats.write().unwrap_or_else(|e| e.into_inner()) = c_stats;
+        handle.refresh_stats(&guard, solve_ms);
         Ok(())
     })
 }
@@ -1240,9 +1170,10 @@ pub unsafe extern "C" fn native_lu_extract_lu_dims(
     out_nnz_u: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if h.is_null() || out_n.is_null() || out_nnz_l.is_null() || out_nnz_u.is_null() {
-            return Err(err_args("null pointer in native_lu_extract_lu_dims"));
-        }
+        checked(h, 1)?;
+        checked(out_n, 1)?;
+        checked(out_nnz_l, 1)?;
+        checked(out_nnz_u, 1)?;
         let handle = unsafe { &*h };
         let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.solver.is_factored() {
@@ -1283,9 +1214,9 @@ pub unsafe extern "C" fn native_lu_extract_lu_csc(
     u_vals: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if h.is_null() || l_col_ptr.is_null() || u_col_ptr.is_null() {
-            return Err(err_args("null pointer in native_lu_extract_lu_csc"));
-        }
+        checked(h, 1)?;
+        checked(l_col_ptr, 1)?;
+        checked(u_col_ptr, 1)?;
         let handle = unsafe { &*h };
         let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.solver.is_factored() {
@@ -1299,35 +1230,31 @@ pub unsafe extern "C" fn native_lu_extract_lu_csc(
                 "active LU backend does not expose explicit CSC L/U extraction".into(),
             ));
         };
-        if l.nnz() > 0 && (l_row_idx.is_null() || l_vals.is_null()) {
-            return Err(err_args("null L row_idx or vals buffer with nnz_l > 0"));
+        let outputs = [
+            (&l, l_col_ptr, l_row_idx, l_vals),
+            (&u, u_col_ptr, u_row_idx, u_vals),
+        ];
+        for (m, cp, ri, v) in outputs {
+            checked(cp, m.col_ptr.len())?;
+            if m.nnz() > 0 {
+                checked(ri, m.nnz())?;
+                checked(v, m.nnz())?;
+            }
         }
-        if u.nnz() > 0 && (u_row_idx.is_null() || u_vals.is_null()) {
-            return Err(err_args("null U row_idx or vals buffer with nnz_u > 0"));
-        }
-        unsafe {
-            let l_cp = std::slice::from_raw_parts_mut(l_col_ptr, l.col_ptr.len());
-            for (dst, &src) in l_cp.iter_mut().zip(l.col_ptr.iter()) {
-                *dst = usize_to_i64_sat(src);
-            }
-            if l.nnz() > 0 {
-                let l_ri = std::slice::from_raw_parts_mut(l_row_idx, l.row_idx.len());
-                for (dst, &src) in l_ri.iter_mut().zip(l.row_idx.iter()) {
-                    *dst = usize_to_i64_sat(src);
+        // SAFETY: the C caller provides writable buffers of the lengths
+        // returned by extract_lu_dims. They may be uninitialized, so do
+        // not create references to their contents before writing them.
+        for (m, cp, ri, v) in outputs {
+            unsafe {
+                for (i, &j) in m.col_ptr.iter().enumerate() {
+                    cp.add(i).write(usize_to_i64_sat(j));
                 }
-                std::ptr::copy_nonoverlapping(l.values.as_ptr(), l_vals, l.values.len());
-            }
-
-            let u_cp = std::slice::from_raw_parts_mut(u_col_ptr, u.col_ptr.len());
-            for (dst, &src) in u_cp.iter_mut().zip(u.col_ptr.iter()) {
-                *dst = usize_to_i64_sat(src);
-            }
-            if u.nnz() > 0 {
-                let u_ri = std::slice::from_raw_parts_mut(u_row_idx, u.row_idx.len());
-                for (dst, &src) in u_ri.iter_mut().zip(u.row_idx.iter()) {
-                    *dst = usize_to_i64_sat(src);
+                if m.nnz() > 0 {
+                    for (i, &j) in m.row_idx.iter().enumerate() {
+                        ri.add(i).write(usize_to_i64_sat(j));
+                    }
+                    std::ptr::copy_nonoverlapping(m.values.as_ptr(), v, m.nnz());
                 }
-                std::ptr::copy_nonoverlapping(u.values.as_ptr(), u_vals, u.values.len());
             }
         }
         Ok(())
@@ -1346,14 +1273,46 @@ pub unsafe extern "C" fn native_lu_extract_lu_csc(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut NativeLuStats) -> i32 {
     ffi_guard(|| {
-        if h.is_null() || out.is_null() {
-            return Err(err_args("null handle or out pointer in native_lu_stats"));
-        }
+        checked(h, 1)?;
+        checked(out, 1)?;
         let handle = unsafe { &*h };
         let stats = *handle.last_stats.read().unwrap_or_else(|e| e.into_inner());
         unsafe {
             *out = stats;
         }
+        Ok(())
+    })
+}
+
+fn actual_precision(stats: &LuStats, factored: bool) -> i32 {
+    if !factored {
+        return NATIVE_LU_PRECISION_NOT_FACTORED;
+    }
+    match stats.precision_used {
+        crate::ActualPrecision::Fp64 => NATIVE_LU_PRECISION_FP64,
+        crate::ActualPrecision::Fp32 => NATIVE_LU_PRECISION_FP32_IR,
+        crate::ActualPrecision::Fp64Fallback => NATIVE_LU_PRECISION_FP64_FALLBACK,
+    }
+}
+
+/// Report the current precision separately to preserve the statistics ABI.
+///
+/// # Safety
+/// A non-null handle must remain live during the call. A non-null output
+/// must be valid and writable for one aligned i32 outside the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_factor_precision(
+    h: *const NativeLuHandle,
+    out: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        checked(h, 1)?;
+        checked(out, 1)?;
+        let guard = unsafe { &*h }
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { *out = actual_precision(guard.solver.stats(), guard.solver.is_factored()) };
         Ok(())
     })
 }
@@ -1367,7 +1326,7 @@ pub unsafe extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut Nat
 /// `native_lu_analyze_i64`, not already freed, and not concurrently accessed by any other thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
-    if h.is_null() {
+    if h.is_null() || !h.is_aligned() {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -1379,6 +1338,71 @@ pub unsafe extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn checked_buffers_and_uninitialized_real_factor_outputs() {
+        use std::mem::MaybeUninit;
+        let mut h = std::ptr::null_mut();
+        let cp = [0i64, 2, 4];
+        let ri = [0i64, 1, 0, 1];
+        let vals = [3., 1., 1., 4.];
+        assert!(checked(cp.as_ptr(), usize::MAX).is_err());
+        let misaligned = cp.as_ptr().cast::<u8>().wrapping_add(1).cast::<i64>();
+        assert!(checked(misaligned, 1).is_err());
+        let opts = NativeLuOptions {
+            btf: NATIVE_LU_BTF_OFF,
+            ordering: NATIVE_LU_ORDERING_NATURAL,
+            scaling: NATIVE_LU_SCALING_NONE,
+            num_threads: 1,
+            ..Default::default()
+        };
+        // SAFETY: all arrays use the queried sizes. No element of any
+        // destination is read until extraction has succeeded.
+        unsafe {
+            assert_eq!(
+                native_lu_analyze_i64(2, 4, cp.as_ptr(), ri.as_ptr(), vals.as_ptr(), &opts, &mut h),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h, vals.as_ptr()), NATIVE_LU_OK);
+            let (mut n, mut nl, mut nu) = (0, 0, 0);
+            assert_eq!(
+                native_lu_extract_lu_dims(h, &mut n, &mut nl, &mut nu),
+                NATIVE_LU_OK
+            );
+            assert_eq!((n, nl, nu), (2, 3, 3));
+            let (mut lp, mut up) = (
+                MaybeUninit::<[i64; 3]>::uninit(),
+                MaybeUninit::<[i64; 3]>::uninit(),
+            );
+            let (mut lr, mut ur) = (
+                MaybeUninit::<[i64; 3]>::uninit(),
+                MaybeUninit::<[i64; 3]>::uninit(),
+            );
+            let (mut lv, mut uv) = (
+                MaybeUninit::<[f64; 3]>::uninit(),
+                MaybeUninit::<[f64; 3]>::uninit(),
+            );
+            assert_eq!(
+                native_lu_extract_lu_csc(
+                    h,
+                    lp.as_mut_ptr().cast(),
+                    lr.as_mut_ptr().cast(),
+                    lv.as_mut_ptr().cast(),
+                    up.as_mut_ptr().cast(),
+                    ur.as_mut_ptr().cast(),
+                    uv.as_mut_ptr().cast()
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(lp.assume_init(), [0, 2, 3]);
+            assert_eq!(up.assume_init(), [0, 1, 3]);
+            assert_eq!(lr.assume_init(), [0, 1, 1]);
+            assert_eq!(ur.assume_init(), [0, 0, 1]);
+            assert_eq!(lv.assume_init(), [1., 1. / 3., 1.]);
+            assert_eq!(uv.assume_init(), [3., 1., 4. - 1. / 3.]);
+            native_lu_free(h);
+        }
+    }
 
     #[test]
     fn test_abi_struct_sizes_and_defaults() {

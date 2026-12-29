@@ -643,6 +643,53 @@ fn test_btf_triangular_and_block_upper_scrambled() {
 }
 
 #[test]
+fn parallel_diagonal_probe_keeps_structural_decisions_and_scales() {
+    use native_lu::numeric::multifrontal::{HybridPlan, hybrid_analyze};
+    use native_lu::parallel::DagPool;
+    use native_lu::{LuError, LuOptions};
+
+    let n = 65_536;
+    let analyze = |a: &CscMatrix, workers: usize| {
+        let options = LuOptions {
+            num_threads: workers,
+            ordering: OrderingStrategy::Natural,
+            ..Default::default()
+        };
+        hybrid_analyze(a, &options, &DagPool::new(workers))
+    };
+    for width in [n, 8] {
+        let mut triplets = TripletMatrix::new(n, n);
+        for j in 0..n {
+            let base = j / width * width;
+            let scale = if j % 3 == 0 { 1e5 } else { 1. };
+            for (shift, coefficient) in [(0, 8.), (1, -0.5), (2, 0.25)] {
+                let r = base + (j + shift) % width;
+                // Swap two rows in one group, leaving the underlying
+                // ring nonsingular but disrupting the diagonal.
+                let i = if r < 2 { 1 - r } else { r };
+                triplets.push(i, j, coefficient * scale);
+            }
+        }
+        let mut a = triplets.to_csc().unwrap();
+        let serial = analyze(&a, 1).unwrap();
+        let parallel = analyze(&a, 2).unwrap();
+        for plan in [&serial.plan, &parallel.plan] {
+            assert_eq!(matches!(plan, HybridPlan::BtfKlu { .. }), width < n);
+        }
+        assert_eq!(serial.matching, parallel.matching);
+        // Keep the stored pattern and eliminate every usable entry
+        // in one column. The structural error must take precedence.
+        a.values[..a.col_ptr[1]].fill(0.);
+        for workers in [1, 2] {
+            assert!(matches!(
+                analyze(&a, workers),
+                Err(LuError::StructurallySingular { rank, .. }) if rank == n - 1
+            ));
+        }
+    }
+}
+
+#[test]
 fn test_btf_deep_chain_stack_safety() {
     // 50,000-node bidiagonal chain + one giant cycle at the end:
     // would overflow default stack if Tarjan SCC were recursive!

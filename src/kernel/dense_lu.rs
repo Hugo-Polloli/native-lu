@@ -124,6 +124,29 @@ fn max_abs_f64(level: SimdLevel, s: &[f64]) -> f64 {
     m
 }
 
+/// Apply the same runtime-selected column operations to an exactly real
+/// panel in a complex solve as to a native double-precision panel.
+#[inline]
+pub(super) fn scale_real_column(x: &mut [f64], alpha: f64) {
+    scale_slice_f64(active_simd_level(), x, alpha);
+}
+
+#[inline]
+pub(super) fn subtract_real_column(x: &[f64], y: &mut [f64], alpha: f64) {
+    assert_eq!(x.len(), y.len());
+    // SAFETY: disjoint slices span the same number of readable and
+    // writable elements. The dispatcher checks the current CPU.
+    unsafe {
+        axpy_sub_f64(
+            active_simd_level(),
+            x.len(),
+            alpha,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
+    }
+}
+
 #[inline]
 fn scale_slice_f64(level: SimdLevel, s: &mut [f64], alpha: f64) {
     if s.is_empty() {
@@ -2889,9 +2912,19 @@ pub fn dtrsm_left_lower_unit_par(
     let level = active_simd_level();
     let l_p = SyncConstPtr(l.as_ptr());
     let b_p = SyncMutPtr(b.as_mut_ptr());
-    let chunk = (n / (pool.num_threads() * 2).max(1)).clamp(24, 128);
+    let chunk = (n / (pool.num_threads() * 2).max(1))
+        .clamp(24, 128)
+        .next_multiple_of(8);
     pool.parallel_for_chunks(n, chunk, |j0, j1| unsafe {
-        dtrsm_left_lower_unit_raw(level, m, j1 - j0, l_p.ptr(), ldl, b_p.ptr().add(j0 * ldb), ldb);
+        dtrsm_left_lower_unit_raw(
+            level,
+            m,
+            j1 - j0,
+            l_p.ptr(),
+            ldl,
+            b_p.ptr().add(j0 * ldb),
+            ldb,
+        );
     });
 }
 
@@ -3878,8 +3911,9 @@ where
                                 {
                                     let l11_s = SyncConstPtr(l11_ptr);
                                     let right_s = SyncMutPtr(right_ptr);
-                                    let chunk =
-                                        (trail_cols / (num_threads * 2).max(1)).clamp(24, 128);
+                                    let chunk = (trail_cols / (num_threads * 2).max(1))
+                                        .clamp(24, 128)
+                                        .next_multiple_of(8);
                                     let n_chunks = trail_cols.div_ceil(chunk);
                                     par_for(n_chunks, &|ci| {
                                         let j0 = ci * chunk;
@@ -4043,7 +4077,9 @@ where
                             {
                                 let l11_s = SyncConstPtr(l11_ptr);
                                 let right_s = SyncMutPtr(right_ptr);
-                                let chunk = (trail_cols / (num_threads * 2).max(1)).clamp(24, 128);
+                                let chunk = (trail_cols / (num_threads * 2).max(1))
+                                    .clamp(24, 128)
+                                    .next_multiple_of(8);
                                 let n_chunks = trail_cols.div_ceil(chunk);
                                 par_for(n_chunks, &|ci| {
                                     let j0 = ci * chunk;
