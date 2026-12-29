@@ -14,7 +14,8 @@ Checks:
 7. Complex RHS solve (`complex128`)
 8. Singular matrix rejection (`NativeLuSingularError` and `NativeLuStructurallySingularError`)
 9. Pattern reanalysis on changed sparsity pattern
-10. Failure recovery: failed refactor preserves the previously factored handle intact
+10. Failure recovery: failed pattern change preserves the previously factored handle
+11. Complex matrices, operation modes, dtype promotion and raw duplicate updates
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ def normwise_berr(A: sp.spmatrix, x: np.ndarray, b: np.ndarray) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify an installed native-lu wheel.")
-    ap.add_argument("--expected-version", default="1.2.0")
+    ap.add_argument("--expected-version", default="1.3.0")
     ap.add_argument("--expected-simd", default="", help="Optional required simd_level() value (e.g. neon)")
     ap.add_argument("--repo-root", default="", help="Optional repo root that must NOT be loaded")
     args = ap.parse_args()
@@ -87,6 +88,49 @@ def main() -> int:
         assert not str(lib_path).startswith(str(repo_res)), (
             f"Loaded shared library from repo checkout {lib_path} instead of installed wheel"
         )
+
+    # Exercise the complex factorization itself, including noncontiguous RHS,
+    # raw value remapping and a real-to-complex handle promotion.
+    dense = np.array([[0, 3-2j, 1], [1j, 4+2j, 0], [1, 0, -2+1j]])
+    rhs = np.array([[1j, 2+3j], [3-1j, 2], [-3, 5j]])
+    for ctor in (sp.csc_matrix, sp.csr_matrix, sp.coo_matrix):
+        for dtype in (np.complex64, np.complex128):
+            z = ctor(dense.astype(dtype))
+            ref = sp.linalg.splu(z.tocsc().astype(np.complex128))
+            with splu(z) as lu:
+                for mode, op in (("N", z), ("T", z.T), ("H", z.conj().T)):
+                    x = lu.solve(rhs[:, ::-1], trans=mode)
+                    assert x.dtype == np.complex128
+                    np.testing.assert_allclose(x, ref.solve(rhs[:, ::-1], trans=mode),
+                                               rtol=1e-12, atol=1e-13)
+                    for j in range(2):
+                        assert normwise_berr(op, x[:, j], rhs[:, 1-j]) < 1e-12
+                lu.refactor(z.data.conj())
+                assert normwise_berr(z.conj(), lu.solve(rhs[:, 0]), rhs[:, 0]) < 1e-12
+                lu.refactor(z)
+                assert normwise_berr(z, lu.solve(rhs[:, 0]), rhs[:, 0]) < 1e-12
+            vec = rhs[:, 1]
+            np.testing.assert_allclose(spsolve(z, vec), sp.linalg.spsolve(
+                z.tocsc().astype(np.complex128), vec), atol=1e-13, rtol=1e-12)
+            assert normwise_berr(z, factorized(z)(vec), vec) < 1e-12
+    real = sp.csc_matrix([[2., 1.], [1., 3.]])
+    with splu(real) as lu:
+        z = real.astype(np.complex128)
+        z.data += 1j
+        lu.refactor(z.data)
+        assert normwise_berr(z, lu.solve(vec[:2]), vec[:2]) < 1e-12
+    # Unsorted CSC with duplicate coordinates. A phase-only change must
+    # refresh both the numeric factors and any previously extracted L/U.
+    dup = sp.csc_matrix((np.array([2j, -1j, 3, 2, 4, 0.5j]),
+                         np.array([1, 1, 0, 1, 0, 0]), np.array([0, 3, 6])),
+                        shape=(2, 2))
+    with splu(dup, btf="off") as lu:
+        before = lu.U
+        assert before.dtype == np.complex128
+        lu.refactor(dup.data.conj())
+        assert lu.U is not before
+        assert normwise_berr(dup.conj(), lu.solve(vec[:2]), vec[:2]) < 1e-12
+    print("Complex128 N/T/H, refactor and SciPy parity passed")
 
     # 3. Basic solve (unsymmetric with zero diagonal entries)
     A = sp.csc_matrix(
@@ -192,7 +236,7 @@ def main() -> int:
     except NativeLuStructurallySingularError:
         pass
 
-    print("WHEEL_VERIFY_OK: all 10 checks passed.")
+    print("WHEEL_VERIFY_OK: all 11 checks passed.")
     return 0
 
 

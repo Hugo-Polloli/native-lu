@@ -1,6 +1,8 @@
 //! `native-lu`: Pure-Rust, zero-dependency, AVX-512 + multi-threaded general unsymmetric
 //! sparse direct LU solver (`PAQ = LU`).
 
+pub mod complex;
+pub use complex::{Complex64, Complex128, C64, ComplexOp, ComplexCscMatrix, ComplexLuSolver};
 pub mod ffi;
 pub mod kernel;
 pub mod matrix;

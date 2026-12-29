@@ -64,8 +64,8 @@ fn print_usage() {
            --warmup <W>                       Warmup iterations before timing (default: 1)\n\
            --repeats <R>                      Timed repeats for median (default: 3)\n\
            --refactor-iters <K>               Timed refactor_values iterations (default: 0)\n\
-           --rhs <path.bin>                   Optional raw little-endian f64 RHS file\n\
-           --dump-x <path.bin>                Write raw little-endian f64 solution x\n\
+           --rhs <path.bin>                   Little-endian f64 RHS (pairs for complex)\n\
+           --dump-x <path.bin>                Little-endian f64 solution (pairs for complex)\n\
            --json                             Emit single JSON object to stdout\n\
            -h, --help                         Show this help message"
     );
@@ -284,20 +284,6 @@ fn simd_name() -> &'static str {
     }
 }
 
-fn inf_norm_vec(v: &[f64]) -> f64 {
-    let mut m = 0.0f64;
-    for &x in v {
-        if !x.is_finite() {
-            return f64::INFINITY;
-        }
-        let a = x.abs();
-        if a > m {
-            m = a;
-        }
-    }
-    m
-}
-
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
     let len = values.len();
@@ -345,8 +331,7 @@ fn json_escape(s: &str) -> String {
 }
 
 fn read_f64_bin(path: &PathBuf, expected_len: usize) -> Result<Vec<f64>, String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let expected_bytes = expected_len * 8;
     if bytes.len() != expected_bytes {
         return Err(format!(
@@ -370,8 +355,8 @@ fn write_f64_bin(path: &PathBuf, values: &[f64]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    let mut file = File::create(path)
-        .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    let mut file =
+        File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
     let mut buf = Vec::with_capacity(values.len() * 8);
     for &v in values {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -422,6 +407,206 @@ fn fail_and_exit(cli: &CliArgs, n: usize, nnz_a: usize, effective_threads: usize
     process::exit(1);
 }
 
+fn read_z(path: &PathBuf, n: usize) -> Result<Vec<native_lu::C64>, String> {
+    let v = read_f64_bin(path, n.checked_mul(2).ok_or("complex length overflow")?)?;
+    Ok(v.chunks_exact(2)
+        .map(|p| native_lu::C64::new(p[0], p[1]))
+        .collect())
+}
+fn write_z(path: &PathBuf, x: &[native_lu::C64]) -> Result<(), String> {
+    write_f64_bin(
+        path,
+        &x.iter().flat_map(|z| [z.re, z.im]).collect::<Vec<_>>(),
+    )
+}
+
+// Monomorphize the identical timing and verification protocol for both types.
+macro_rules! run_case {
+    ($cli:expr, $opts:expr, $threads:expr, $matrix:ident, $solver:ident, $value:ty,
+     $read:ident, $write:ident, $known:expr, $abs:ident) => {{
+    let cli = &$cli;
+    let effective_threads = $threads;
+    let opts = $opts;
+    let mat = match $matrix::from_mtx_file(&cli.mtx_path) {
+        Ok(m) => m,
+        Err(e) => fail_and_exit(
+            cli,
+            0,
+            0,
+            effective_threads,
+            &format!("failed to load {}: {e}", cli.mtx_path.display()),
+        ),
+    };
+    if !mat.is_square() {
+        fail_and_exit(
+            cli,
+            mat.n_rows,
+            mat.nnz(),
+            effective_threads,
+            &format!("matrix is not square: {}x{}", mat.n_rows, mat.n_cols),
+        );
+    }
+
+    let n = mat.n_cols;
+    let nnz_a = mat.nnz();
+
+    // Exact deterministic RHS matching benches/verify_and_bench.py unless overridden by --rhs.
+    let (x_true, b) = if let Some(ref rhs_path) = cli.rhs_path {
+        let b_ext = match $read(rhs_path, n) {
+            Ok(v) => v,
+            Err(e) => fail_and_exit(cli, n, nnz_a, effective_threads, &e),
+        };
+        (None, b_ext)
+    } else {
+        let x_t: Vec<$value> = (0..n)
+            .map(|i| {
+                let fi = i as f64;
+                ($known)(fi)
+            })
+            .collect();
+        let mut rhs = vec![<$value>::default(); n];
+        mat.spmv(&x_t, &mut rhs);
+        (Some(x_t), rhs)
+    };
+
+    let a_inf = mat.inf_norm();
+
+    let mut solver = $solver::new(opts);
+
+    // Warmup passes
+    for _ in 0..cli.warmup {
+        if let Err(e) = solver.analyze(&mat) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("warmup analyze failed: {e}"));
+        }
+        if let Err(e) = solver.factor(&mat) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("warmup factor failed: {e}"));
+        }
+        if let Err(e) = solver.solve(&b) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("warmup solve failed: {e}"));
+        }
+    }
+
+    // Timed analyze / factor / solve repeats
+    let mut analyze_times = Vec::with_capacity(cli.repeats);
+    let mut factor_times = Vec::with_capacity(cli.repeats);
+    let mut solve_times = Vec::with_capacity(cli.repeats);
+    let mut x_final = vec![<$value>::default(); n];
+
+    for _ in 0..cli.repeats {
+        let t_ana = Instant::now();
+        if let Err(e) = solver.analyze(&mat) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("analyze failed: {e}"));
+        }
+        analyze_times.push(t_ana.elapsed().as_secs_f64() * 1e3);
+
+        let t_fac = Instant::now();
+        if let Err(e) = solver.factor(&mat) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("factor failed: {e}"));
+        }
+        factor_times.push(t_fac.elapsed().as_secs_f64() * 1e3);
+
+        let t_slv = Instant::now();
+        if let Err(e) = solver.solve_into(&b, &mut x_final) {
+            fail_and_exit(cli, n, nnz_a, effective_threads, &format!("solve failed: {e}"));
+        }
+        solve_times.push(t_slv.elapsed().as_secs_f64() * 1e3);
+    }
+
+    // Capture initial timed solve stats BEFORE any optional post-refactor solve mutates them.
+    let stats = solver.stats().clone();
+
+    // Optional timed refactor_values iterations (keep initial x_final distinct from post-refactor x_refactor)
+    let (refactor_ms, refactor_backward_error) = if cli.refactor_iters > 0 {
+        let mut ref_times = Vec::with_capacity(cli.refactor_iters);
+        for _ in 0..cli.refactor_iters {
+            let t_ref = Instant::now();
+            if let Err(e) = solver.refactor_values(&mat.values) {
+                fail_and_exit(
+                    cli,
+                    n,
+                    nnz_a,
+                    effective_threads,
+                    &format!("refactor_values failed: {e}"),
+                );
+            }
+            ref_times.push(t_ref.elapsed().as_secs_f64() * 1e3);
+        }
+        // Re-solve after refactor into a distinct buffer so initial x_final is never overwritten,
+        // while still verifying post-refactor numerical accuracy.
+        let mut x_refactor = vec![<$value>::default(); n];
+        if let Err(e) = solver.solve_into(&b, &mut x_refactor) {
+            fail_and_exit(
+                cli,
+                n,
+                nnz_a,
+                effective_threads,
+                &format!("post-refactor solve failed: {e}"),
+            );
+        }
+        let ref_berr = mat.backward_error_with_norm(&x_refactor, &b, a_inf);
+        if !ref_berr.is_finite() || x_refactor.iter().any(|v| !v.is_finite()) {
+            fail_and_exit(
+                cli,
+                n,
+                nnz_a,
+                effective_threads,
+                "numerical breakdown: post-refactor solve produced non-finite solution or backward error",
+            );
+        }
+        (Some(median(&mut ref_times)), Some(ref_berr))
+    } else {
+        (None, None)
+    };
+
+    if let Some(ref dump_path) = cli.dump_x_path
+        && let Err(e) = $write(dump_path, &x_final)
+    {
+        fail_and_exit(cli, n, nnz_a, effective_threads, &e);
+    }
+
+    let backward_error = mat.backward_error_with_norm(&x_final, &b, a_inf);
+    if !backward_error.is_finite() || x_final.iter().any(|v| !v.is_finite()) {
+        fail_and_exit(
+            cli,
+            n,
+            nnz_a,
+            effective_threads,
+            "numerical breakdown: solve produced non-finite solution or backward error",
+        );
+    }
+
+    let rel_err = match &x_true {
+        Some(xt) => {
+            let xt_inf = xt.iter().map(|x|x.$abs()).fold(0.,f64::max);
+            let mut err_inf = 0.0f64;
+            for i in 0..n {
+                let d = (x_final[i] - xt[i]).$abs();
+                if !d.is_finite() {
+                    err_inf = f64::INFINITY;
+                    break;
+                }
+                if d > err_inf {
+                    err_inf = d;
+                }
+            }
+            if !err_inf.is_finite() {
+                f64::INFINITY
+            } else if xt_inf > 0.0 {
+                err_inf / xt_inf
+            } else if err_inf == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        }
+        None => f64::NAN,
+    };
+
+    (n,nnz_a,stats,analyze_times,factor_times,solve_times,refactor_ms,
+     refactor_backward_error,backward_error,rel_err)
+    }};
+}
+
 fn main() {
     let cli = match parse_args() {
         Ok(c) => c,
@@ -458,181 +643,55 @@ fn main() {
         fail_and_exit(&cli, 0, 0, effective_threads, &e.to_string());
     }
 
-    let mat = match CscMatrix::from_mtx_file(&cli.mtx_path) {
-        Ok(m) => m,
-        Err(e) => fail_and_exit(
-            &cli,
-            0,
-            0,
+    use native_lu::{C64, ComplexCscMatrix, ComplexLuSolver};
+    use std::io::BufRead;
+    let complex = File::open(&cli.mtx_path)
+        .ok()
+        .and_then(|f| std::io::BufReader::new(f).lines().next()?.ok())
+        .is_some_and(|s| {
+            s.split_whitespace()
+                .nth(3)
+                .is_some_and(|t| t.eq_ignore_ascii_case("complex"))
+        });
+    let real = |fi: f64| (0.7 * fi + 1.0).sin() + 0.5 * (0.3 * fi).cos();
+    let (
+        n,
+        nnz_a,
+        stats,
+        mut analyze_times,
+        mut factor_times,
+        mut solve_times,
+        refactor_ms,
+        refactor_backward_error,
+        backward_error,
+        rel_err,
+    ) = if complex {
+        run_case!(
+            cli,
+            opts,
             effective_threads,
-            &format!("failed to load {}: {e}", cli.mtx_path.display()),
-        ),
-    };
-    if !mat.is_square() {
-        fail_and_exit(
-            &cli,
-            mat.n_rows,
-            mat.nnz(),
-            effective_threads,
-            &format!("matrix is not square: {}x{}", mat.n_rows, mat.n_cols),
-        );
-    }
-
-    let n = mat.n_cols;
-    let nnz_a = mat.nnz();
-
-    // Exact deterministic RHS matching benches/verify_and_bench.py unless overridden by --rhs.
-    let (x_true, b) = if let Some(ref rhs_path) = cli.rhs_path {
-        let b_ext = match read_f64_bin(rhs_path, n) {
-            Ok(v) => v,
-            Err(e) => fail_and_exit(&cli, n, nnz_a, effective_threads, &e),
-        };
-        (None, b_ext)
+            ComplexCscMatrix,
+            ComplexLuSolver,
+            C64,
+            read_z,
+            write_z,
+            |i| C64::new(real(i), real(i + 0.5)),
+            norm
+        )
     } else {
-        let x_t: Vec<f64> = (0..n)
-            .map(|i| {
-                let fi = i as f64;
-                (0.7 * fi + 1.0).sin() + 0.5 * (0.3 * fi).cos()
-            })
-            .collect();
-        let mut rhs = vec![0.0f64; n];
-        mat.spmv(&x_t, &mut rhs);
-        (Some(x_t), rhs)
-    };
-
-    let a_inf = mat.inf_norm();
-
-    let mut solver = LuSolver::new(opts);
-
-    // Warmup passes
-    for _ in 0..cli.warmup {
-        if let Err(e) = solver.analyze(&mat) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("warmup analyze failed: {e}"));
-        }
-        if let Err(e) = solver.factor(&mat) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("warmup factor failed: {e}"));
-        }
-        if let Err(e) = solver.solve(&b) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("warmup solve failed: {e}"));
-        }
-    }
-
-    // Timed analyze / factor / solve repeats
-    let mut analyze_times = Vec::with_capacity(cli.repeats);
-    let mut factor_times = Vec::with_capacity(cli.repeats);
-    let mut solve_times = Vec::with_capacity(cli.repeats);
-    let mut x_final = vec![0.0f64; n];
-
-    for _ in 0..cli.repeats {
-        let t_ana = Instant::now();
-        if let Err(e) = solver.analyze(&mat) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("analyze failed: {e}"));
-        }
-        analyze_times.push(t_ana.elapsed().as_secs_f64() * 1e3);
-
-        let t_fac = Instant::now();
-        if let Err(e) = solver.factor(&mat) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("factor failed: {e}"));
-        }
-        factor_times.push(t_fac.elapsed().as_secs_f64() * 1e3);
-
-        let t_slv = Instant::now();
-        if let Err(e) = solver.solve_into(&b, &mut x_final) {
-            fail_and_exit(&cli, n, nnz_a, effective_threads, &format!("solve failed: {e}"));
-        }
-        solve_times.push(t_slv.elapsed().as_secs_f64() * 1e3);
-    }
-
-    // Capture initial timed solve stats BEFORE any optional post-refactor solve mutates them.
-    let stats = solver.stats().clone();
-
-    // Optional timed refactor_values iterations (keep initial x_final distinct from post-refactor x_refactor)
-    let (refactor_ms, refactor_backward_error) = if cli.refactor_iters > 0 {
-        let mut ref_times = Vec::with_capacity(cli.refactor_iters);
-        for _ in 0..cli.refactor_iters {
-            let t_ref = Instant::now();
-            if let Err(e) = solver.refactor_values(&mat.values) {
-                fail_and_exit(
-                    &cli,
-                    n,
-                    nnz_a,
-                    effective_threads,
-                    &format!("refactor_values failed: {e}"),
-                );
-            }
-            ref_times.push(t_ref.elapsed().as_secs_f64() * 1e3);
-        }
-        // Re-solve after refactor into a distinct buffer so initial x_final is never overwritten,
-        // while still verifying post-refactor numerical accuracy.
-        let mut x_refactor = vec![0.0f64; n];
-        if let Err(e) = solver.solve_into(&b, &mut x_refactor) {
-            fail_and_exit(
-                &cli,
-                n,
-                nnz_a,
-                effective_threads,
-                &format!("post-refactor solve failed: {e}"),
-            );
-        }
-        let ref_berr = mat.backward_error_with_norm(&x_refactor, &b, a_inf);
-        if !ref_berr.is_finite() || x_refactor.iter().any(|v| !v.is_finite()) {
-            fail_and_exit(
-                &cli,
-                n,
-                nnz_a,
-                effective_threads,
-                "numerical breakdown: post-refactor solve produced non-finite solution or backward error",
-            );
-        }
-        (Some(median(&mut ref_times)), Some(ref_berr))
-    } else {
-        (None, None)
-    };
-
-    if let Some(ref dump_path) = cli.dump_x_path
-        && let Err(e) = write_f64_bin(dump_path, &x_final)
-    {
-        fail_and_exit(&cli, n, nnz_a, effective_threads, &e);
-    }
-
-    let backward_error = mat.backward_error_with_norm(&x_final, &b, a_inf);
-    if !backward_error.is_finite() || x_final.iter().any(|v| !v.is_finite()) {
-        fail_and_exit(
-            &cli,
-            n,
-            nnz_a,
+        run_case!(
+            cli,
+            opts,
             effective_threads,
-            "numerical breakdown: solve produced non-finite solution or backward error",
-        );
-    }
-
-    let rel_err = match &x_true {
-        Some(xt) => {
-            let xt_inf = inf_norm_vec(xt);
-            let mut err_inf = 0.0f64;
-            for i in 0..n {
-                let d = (x_final[i] - xt[i]).abs();
-                if !d.is_finite() {
-                    err_inf = f64::INFINITY;
-                    break;
-                }
-                if d > err_inf {
-                    err_inf = d;
-                }
-            }
-            if !err_inf.is_finite() {
-                f64::INFINITY
-            } else if xt_inf > 0.0 {
-                err_inf / xt_inf
-            } else if err_inf == 0.0 {
-                0.0
-            } else {
-                f64::INFINITY
-            }
-        }
-        None => f64::NAN,
+            CscMatrix,
+            LuSolver,
+            f64,
+            read_f64_bin,
+            write_f64_bin,
+            real,
+            abs
+        )
     };
-
     let analyze_ms = median(&mut analyze_times);
     let factor_ms = median(&mut factor_times);
     let solve_ms = median(&mut solve_times);
@@ -721,7 +780,10 @@ fn main() {
     } else {
         println!("Matrix:          {}", cli.mtx_path.display());
         println!("Dimension (n):   {} (nnz_a={})", n, nnz_a);
-        println!("Factors:         nnz_l={}  nnz_u={}", stats.nnz_l, stats.nnz_u);
+        println!(
+            "Factors:         nnz_l={}  nnz_u={}",
+            stats.nnz_l, stats.nnz_u
+        );
         println!(
             "Structure:       btf_blocks={} (max={}, singletons={})  supernodes={}",
             stats.num_btf_blocks, stats.max_btf_block, stats.num_singletons, stats.num_supernodes
@@ -742,10 +804,7 @@ fn main() {
             cli.repeats, analyze_ms, factor_ms, solve_ms, total_ms
         );
         if let Some(rms) = refactor_ms {
-            println!(
-                "Refactor (med/{}): {:.3} ms",
-                cli.refactor_iters, rms
-            );
+            println!("Refactor (med/{}): {:.3} ms", cli.refactor_iters, rms);
         }
         println!(
             "Pivots & IR:     delayed={}  tiny={}  ir_iters={}  gmres_inner={}",

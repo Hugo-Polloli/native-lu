@@ -3404,7 +3404,7 @@ unsafe fn extend_add_range_neon(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn add_contiguous_neon(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
+pub(crate) unsafe fn add_contiguous_neon(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
     use std::arch::aarch64::{vaddq_f64, vld1q_f64, vst1q_f64};
 
     while len >= 8 {
@@ -3616,7 +3616,7 @@ unsafe fn extend_add_range_avx2(
 }
 
 #[inline(always)]
-unsafe fn add_contiguous_scalar(dst: *mut f64, src: *const f64, len: usize) {
+pub(crate) unsafe fn add_contiguous_scalar(dst: *mut f64, src: *const f64, len: usize) {
     for k in 0..len {
         unsafe {
             *dst.add(k) += *src.add(k);
@@ -3627,7 +3627,7 @@ unsafe fn add_contiguous_scalar(dst: *mut f64, src: *const f64, len: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
-unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
+pub(crate) unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
     use std::arch::x86_64::{
         _mm512_add_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd,
         _mm512_storeu_pd,
@@ -3707,7 +3707,7 @@ unsafe fn add_contiguous_avx512(mut dst: *mut f64, mut src: *const f64, mut len:
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn add_contiguous_avx2(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
+pub(crate) unsafe fn add_contiguous_avx2(mut dst: *mut f64, mut src: *const f64, mut len: usize) {
     use std::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_storeu_pd};
 
     while len >= 16 {

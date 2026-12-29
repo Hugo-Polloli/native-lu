@@ -1,0 +1,280 @@
+//! Complex entry points. Pointer lengths, ownership and aliasing are specified
+//! in native_lu.h. Every handle owns its analysis and canonicalization map.
+use super::*;
+use crate::{Complex64 as Z, ComplexCscMatrix as Matrix, ComplexLuSolver, ComplexOp};
+pub type NativeLuComplex64 = Z;
+pub const NATIVE_LU_TRANS_N: i32 = 0;
+pub const NATIVE_LU_TRANS_T: i32 = 1;
+pub const NATIVE_LU_TRANS_H: i32 = 2;
+pub struct NativeLuZHandle(Mutex<State>);
+struct State {
+    solver: ComplexLuSolver,
+    map: Option<ValueMap>,
+    raw: usize,
+    pattern: Option<Matrix>,
+}
+fn error(e: LuError) -> (i32, String) {
+    (map_lu_error(&e), e.to_string())
+}
+fn checked<T>(ptr: *const T, n: usize) -> FfiResult {
+    if ptr.is_null() || !ptr.is_aligned() || n > isize::MAX as usize / size_of::<T>() {
+        return Err(err_args("null, misaligned or oversized buffer"));
+    }
+    Ok(())
+}
+unsafe fn state<'a>(h: *const NativeLuZHandle) -> FfiResult<std::sync::MutexGuard<'a, State>> {
+    checked(h, 1)?;
+    unsafe { &*h }
+        .0
+        .lock()
+        .map_err(|_| err_numeric("poisoned handle"))
+}
+unsafe fn canonical<'a>(
+    p: *const Z,
+    n: usize,
+    map: &Option<ValueMap>,
+) -> FfiResult<std::borrow::Cow<'a, [Z]>> {
+    use std::borrow::Cow;
+    if n == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    checked(p, n)?;
+    let v = unsafe { std::slice::from_raw_parts(p, n) };
+    if v.iter().any(|z| !z.is_finite()) {
+        return Err(err_args("nonfinite matrix value"));
+    }
+    let data: Vec<_> = match map {
+        None => return Ok(Cow::Borrowed(v)),
+        Some(ValueMap::Permute(idx)) => idx.iter().map(|&i| v[i]).collect(),
+        Some(ValueMap::Accumulate { dst_ptr, src_idx }) => dst_ptr
+            .windows(2)
+            .map(|p| src_idx[p[0]..p[1]].iter().fold(Z::ZERO, |z, &i| z + v[i]))
+            .collect(),
+    };
+    if data.iter().any(|z| !z.is_finite()) {
+        return Err(err_numeric("complex duplicate sum overflow"));
+    }
+    Ok(Cow::Owned(data))
+}
+macro_rules! analyze {
+    ($name:ident,$ty:ty,$parse:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            n: $ty,
+            nnz: $ty,
+            cp: *const $ty,
+            ri: *const $ty,
+            v: *const Z,
+            opts: *const NativeLuOptions,
+            out: *mut *mut NativeLuZHandle,
+        ) -> i32 {
+            ffi_guard(|| {
+                checked(out, 1)?;
+                unsafe { *out = std::ptr::null_mut() }
+                if n <= 0 || nnz < 0 {
+                    return Err(err_args("invalid dimensions"));
+                }
+                checked(cp, n as usize + 1)?;
+                if nnz > 0 {
+                    checked(ri, nnz as usize)?
+                }
+                let options = if opts.is_null() {
+                    LuOptions::default()
+                } else {
+                    checked(opts, 1)?;
+                    options_from_c(unsafe { &*opts })?
+                };
+                if options.precision != PrecisionMode::Fp64 {
+                    return Err((
+                        NATIVE_LU_ERR_NOT_SUPPORTED,
+                        "complex LU requires FP64".into(),
+                    ));
+                }
+                let (pat, map, raw) = $parse(n, nnz, cp, ri, std::ptr::null())?;
+                let values = if v.is_null() {
+                    vec![Z::ONE; pat.nnz()]
+                } else {
+                    unsafe { canonical(v, raw, &map)? }.into_owned()
+                };
+                let mat = Matrix {
+                    n_rows: pat.n_rows,
+                    n_cols: pat.n_cols,
+                    col_ptr: pat.col_ptr,
+                    row_idx: pat.row_idx,
+                    values,
+                };
+                let mut solver = ComplexLuSolver::new(options);
+                solver.analyze(&mat).map_err(error)?;
+                let s = State {
+                    solver,
+                    map,
+                    raw,
+                    pattern: v.is_null().then_some(mat),
+                };
+                unsafe { *out = Box::into_raw(Box::new(NativeLuZHandle(Mutex::new(s)))) };
+                Ok(())
+            })
+        }
+    };
+}
+analyze!(native_lu_z_analyze, i32, parse_csc_i32);
+analyze!(native_lu_z_analyze_i64, i64, parse_csc_i64);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_factor(h: *mut NativeLuZHandle, p: *const Z) -> i32 {
+    ffi_guard(|| {
+        let mut s = unsafe { state(h)? };
+        let v = unsafe { canonical(p, s.raw, &s.map)? };
+        let State {
+            solver, pattern, ..
+        } = &mut *s;
+        if let Some(a) = pattern {
+            a.values.copy_from_slice(&v);
+            solver.analyze(a).map_err(error)?;
+            *pattern = None
+        }
+        solver.factor_values(&v).map_err(error)
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_refactor(h: *mut NativeLuZHandle, p: *const Z) -> i32 {
+    unsafe { native_lu_z_factor(h, p) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_solve_multi(
+    h: *mut NativeLuZHandle,
+    nrhs: i32,
+    trans: i32,
+    b: *const Z,
+    x: *mut Z,
+) -> i32 {
+    ffi_guard(|| {
+        let op = match trans {
+            0 => ComplexOp::N,
+            1 => ComplexOp::T,
+            2 => ComplexOp::H,
+            _ => return Err(err_args("invalid operation")),
+        };
+        if nrhs <= 0 {
+            return Err(err_args("invalid nrhs"));
+        }
+        let mut s = unsafe { state(h)? };
+        if !s.solver.is_factored() {
+            return Err(err_not_factored("complex LU not factored"));
+        }
+        let len = s
+            .solver
+            .n()
+            .checked_mul(nrhs as usize)
+            .ok_or_else(|| err_args("size overflow"))?;
+        checked(b, len)?;
+        checked(x, len)?;
+        // Complete the immutable borrow before copying out, including b == x.
+        let result = s
+            .solver
+            .solve_multi_rhs_op(
+                unsafe { std::slice::from_raw_parts(b, len) },
+                nrhs as usize,
+                op,
+            )
+            .map_err(error)?;
+        unsafe { std::ptr::copy_nonoverlapping(result.as_ptr(), x, len) };
+        Ok(())
+    })
+}
+macro_rules! solve {
+    ($name:ident,$op:expr) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(h: *mut NativeLuZHandle, b: *const Z, x: *mut Z) -> i32 {
+            unsafe { native_lu_z_solve_multi(h, 1, $op, b, x) }
+        }
+    };
+}
+solve!(native_lu_z_solve, 0);
+solve!(native_lu_z_solve_transpose, 1);
+solve!(native_lu_z_solve_adjoint, 2);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_solve_in_place(h: *mut NativeLuZHandle, x: *mut Z) -> i32 {
+    unsafe { native_lu_z_solve(h, x, x) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_stats(
+    h: *const NativeLuZHandle,
+    out: *mut NativeLuStats,
+) -> i32 {
+    ffi_guard(|| {
+        checked(out, 1)?;
+        let s = unsafe { state(h)? };
+        unsafe { *out = stats_to_c(s.solver.stats(), s.solver.n(), s.solver.nnz(), 0., 0., 0.) };
+        Ok(())
+    })
+}
+unsafe fn extract(h: *const NativeLuZHandle) -> FfiResult<(Matrix, Matrix)> {
+    let s = unsafe { state(h)? };
+    if !s.solver.is_factored() {
+        return Err(err_not_factored("complex LU not factored"));
+    }
+    s.solver.extract_lu_csc().ok_or_else(|| {
+        (
+            NATIVE_LU_ERR_NOT_SUPPORTED,
+            "BTF extraction unsupported".into(),
+        )
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_extract_lu_dims(
+    h: *const NativeLuZHandle,
+    n: *mut i64,
+    l: *mut i64,
+    u: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        checked(n, 1)?;
+        checked(l, 1)?;
+        checked(u, 1)?;
+        let (a, b) = unsafe { extract(h)? };
+        unsafe {
+            *n = a.n() as i64;
+            *l = a.nnz() as i64;
+            *u = b.nnz() as i64
+        };
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_extract_lu_csc(
+    h: *const NativeLuZHandle,
+    lp: *mut i64,
+    lr: *mut i64,
+    lv: *mut Z,
+    up: *mut i64,
+    ur: *mut i64,
+    uv: *mut Z,
+) -> i32 {
+    ffi_guard(|| {
+        let (l, u) = unsafe { extract(h)? };
+        for (m, p, r, v) in [(l, lp, lr, lv), (u, up, ur, uv)] {
+            checked(p, m.n() + 1)?;
+            checked(r, m.nnz())?;
+            checked(v, m.nnz())?;
+            unsafe {
+                for (i, &j) in m.col_ptr.iter().enumerate() {
+                    *p.add(i) = j as i64
+                }
+                for (i, &j) in m.row_idx.iter().enumerate() {
+                    *r.add(i) = j as i64
+                }
+                std::ptr::copy_nonoverlapping(m.values.as_ptr(), v, m.nnz())
+            }
+        }
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_free(h: *mut NativeLuZHandle) {
+    if !h.is_null() {
+        let _ = ffi_guard(|| {
+            unsafe { drop(Box::from_raw(h)) };
+            Ok(())
+        });
+    }
+}

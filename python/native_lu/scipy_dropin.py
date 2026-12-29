@@ -39,14 +39,14 @@ def _to_canonical_csc(
     int,
     NDArray[Any],
     NDArray[Any],
-    NDArray[np.float64],
+    NDArray[Any],
     Optional[NDArray[np.intp]],
     Optional[NDArray[np.intp]],
     bool,
 ]:
     """Convert any SciPy sparse matrix/array or 2-D ndarray to canonical CSC buffers.
 
-    Zero-copy when `A` is already a canonical `csc_matrix`/`csc_array` with float64 data.
+    Zero-copy when `A` is already a canonical `csc_matrix`/`csc_array` with float64 or complex128 data.
 
     Returns `(n, indptr, indices, data, data_perm, dup_reduce_starts)` where:
     - `data_perm` (when not `None`) maps a caller's raw 1-D `A.data` vector into the
@@ -63,26 +63,23 @@ def _to_canonical_csc(
             raise ValueError(f"expected square matrix, got shape {A.shape}")
         if nrows == 0:
             raise ValueError("matrix must be non-empty (shape (0, 0) is invalid)")
-        if np.iscomplexobj(A):
-            raise TypeError(
-                f"native-lu supports real-valued matrices only, got dtype {A.dtype}"
-            )
+        dtype = np.complex128 if np.iscomplexobj(A) else np.float64
         n = int(nrows)
         if A.format == "csc":
             if A.has_canonical_format:
-                data = np.ascontiguousarray(A.data, dtype=np.float64)
+                data = np.ascontiguousarray(A.data, dtype=dtype)
                 return n, A.indptr, A.indices, data, None, None, True
 
             raw_indptr = np.asarray(A.indptr)
             raw_indices = np.asarray(A.indices)
-            raw_data = np.asarray(A.data, dtype=np.float64)
+            raw_data = np.asarray(A.data, dtype=dtype)
             nnz = int(raw_indices.size)
             if nnz == 0:
                 return (
                     n,
                     raw_indptr,
                     raw_indices,
-                    np.ascontiguousarray(raw_data, dtype=np.float64),
+                    np.ascontiguousarray(raw_data, dtype=dtype),
                     None,
                     None,
                     True,
@@ -103,9 +100,9 @@ def _to_canonical_csc(
                 is_identity = bool(np.array_equal(order, np.arange(nnz, dtype=np.intp)))
                 data_perm: Optional[NDArray[np.intp]] = None if is_identity else order
                 data = (
-                    np.ascontiguousarray(raw_data, dtype=np.float64)
+                    np.ascontiguousarray(raw_data, dtype=dtype)
                     if is_identity
-                    else np.ascontiguousarray(raw_data[order], dtype=np.float64)
+                    else np.ascontiguousarray(raw_data[order], dtype=dtype)
                 )
                 return n, raw_indptr, sorted_rows, data, data_perm, None, True
 
@@ -119,12 +116,12 @@ def _to_canonical_csc(
             canon_indptr[0] = 0
             np.cumsum(counts, out=canon_indptr[1:])
             canon_data = np.ascontiguousarray(
-                np.add.reduceat(raw_data[order], reduce_starts), dtype=np.float64
+                np.add.reduceat(raw_data[order], reduce_starts), dtype=dtype
             )
             return n, canon_indptr, canon_indices, canon_data, order, reduce_starts, True
 
         if A.format in ("csr", "coo"):
-            raw_data = np.asarray(A.data, dtype=np.float64)
+            raw_data = np.asarray(A.data, dtype=dtype)
             nnz = int(raw_data.size)
             if nnz == 0:
                 csc = A.tocsc()
@@ -132,7 +129,7 @@ def _to_canonical_csc(
                     n,
                     csc.indptr,
                     csc.indices,
-                    np.ascontiguousarray(csc.data, dtype=np.float64),
+                    np.ascontiguousarray(csc.data, dtype=dtype),
                     None,
                     None,
                     True,
@@ -159,7 +156,7 @@ def _to_canonical_csc(
                 canon_indptr[0] = 0
                 np.cumsum(counts, out=canon_indptr[1:])
                 canon_indices = sorted_rows.astype(np.int64, copy=False)
-                canon_data = np.ascontiguousarray(raw_data[order], dtype=np.float64)
+                canon_data = np.ascontiguousarray(raw_data[order], dtype=dtype)
                 return n, canon_indptr, canon_indices, canon_data, order, None, True
             unique_mask = np.empty(nnz, dtype=bool)
             unique_mask[0] = True
@@ -171,7 +168,7 @@ def _to_canonical_csc(
             canon_indptr[0] = 0
             np.cumsum(counts, out=canon_indptr[1:])
             canon_data = np.ascontiguousarray(
-                np.add.reduceat(raw_data[order], reduce_starts), dtype=np.float64
+                np.add.reduceat(raw_data[order], reduce_starts), dtype=dtype
             )
             return n, canon_indptr, canon_indices, canon_data, order, reduce_starts, True
 
@@ -179,7 +176,7 @@ def _to_canonical_csc(
         if not csc.has_canonical_format:
             csc.sum_duplicates()
             csc.sort_indices()
-        data = np.ascontiguousarray(csc.data, dtype=np.float64)
+        data = np.ascontiguousarray(csc.data, dtype=dtype)
         return n, csc.indptr, csc.indices, data, None, None, False
 
     if isinstance(A, np.ndarray):
@@ -187,11 +184,8 @@ def _to_canonical_csc(
             raise ValueError(f"expected square 2-D matrix, got shape {A.shape}")
         if A.shape[0] == 0:
             raise ValueError("matrix must be non-empty (shape (0, 0) is invalid)")
-        if np.iscomplexobj(A):
-            raise TypeError(
-                f"native-lu supports real-valued matrices only, got dtype {A.dtype}"
-            )
-        csc = sp.csc_matrix(A, dtype=np.float64)
+        dtype = np.complex128 if np.iscomplexobj(A) else np.float64
+        csc = sp.csc_matrix(A, dtype=dtype)
         if not csc.has_canonical_format:
             csc.sum_duplicates()
             csc.sort_indices()
@@ -199,7 +193,7 @@ def _to_canonical_csc(
             int(A.shape[0]),
             csc.indptr,
             csc.indices,
-            np.ascontiguousarray(csc.data, dtype=np.float64),
+            np.ascontiguousarray(csc.data, dtype=dtype),
             None,
             None,
             False,
@@ -213,8 +207,8 @@ def _to_canonical_csc(
 class NativeSuperLU:
     """Factored general sparse matrix `P A Q = L U` (solve-compatible with `scipy.sparse.linalg.SuperLU`).
 
-    Supports `.solve(rhs, trans='N')`, `.refactor(A_or_data)` (reuses symbolic plan and numerical
-    workspaces on unchanged pattern), `.L`, `.U` (when exposed by backend; unavailable for BTF/FP32),
+    Supports `.solve(rhs, trans='N')`, `.refactor(A_or_data)` (reuses the symbolic plan
+    for unchanged patterns and compatible types), `.L`, `.U` (when exposed by backend; unavailable for BTF/FP32),
     `.nnz`, `.shape`, `.stats`, `.close()`, and context manager protocol.
     """
 
@@ -309,7 +303,7 @@ class NativeSuperLU:
     def solve(
         self, rhs: ArrayLike, trans: Literal["N", "T", "H"] = "N"
     ) -> NDArray[Any]:
-        """Solve `A x = rhs` (`trans='N'`) or `A^T x = rhs` (`trans='T'` / `'H'`).
+        """Solve with A (N), its transpose (T) or its conjugate transpose (H).
 
         Supports 1-D `(n,)` and 2-D `(n, k)` real or complex right-hand sides.
         """
@@ -335,13 +329,9 @@ class NativeSuperLU:
                 f"rhs has incompatible shape {b_arr.shape} for matrix of shape {self.shape}"
             )
 
-        if np.iscomplexobj(b_arr):
-            b_c = np.asarray(b_arr, dtype=np.complex128)
-            sol_r = self._solver.solve(b_c.real, transpose=use_transpose)
-            sol_i = self._solver.solve(b_c.imag, transpose=use_transpose)
-            result: NDArray[Any] = sol_r + 1j * sol_i
-        else:
-            result = self._solver.solve(b_arr, transpose=use_transpose)
+        result = self._solver.solve(
+            b_arr, transpose=use_transpose, adjoint=t_key == "H"
+        )
 
         if b_arr.ndim == 1 or b_arr.shape[1] > 0:
             self._stats = self._solver.stats()
@@ -353,8 +343,8 @@ class NativeSuperLU:
         """Refactorize with updated numerical values.
 
         - If `A_or_data` is a 1-D array/sequence matching the analyzed `nnz`, invokes
-          `native_lu_refactor` directly without CSC conversion, reusing the symbolic plan
-          and numerical workspaces.
+          the matching refactor entry point after any required permutation or duplicate sum.
+          Promoting real factors to complex creates a new handle atomically.
         - If `A_or_data` is a sparse matrix/array with identical CSC pattern (and
           `reanalyze=False`), invokes `native_lu_refactor` on its `data` buffer directly.
         - If the sparsity pattern changed (or `reanalyze=True`), atomically analyzes and
@@ -367,10 +357,7 @@ class NativeSuperLU:
         if not sp.issparse(A_or_data):
             arr = np.asarray(A_or_data)
             if arr.ndim == 1:
-                if np.iscomplexobj(arr):
-                    raise TypeError(
-                        f"native-lu supports real-valued matrices only, got dtype {arr.dtype}"
-                    )
+                dtype = np.complex128 if np.iscomplexobj(arr) else self._solver.dtype
                 if reanalyze:
                     raise ValueError(
                         "reanalyze=True requires a sparse matrix, not a 1-D data vector"
@@ -380,18 +367,24 @@ class NativeSuperLU:
                         "1-D value-vector refactor requires the initial matrix to be CSC, CSR, or COO; pass a 2-D sparse/dense matrix instead"
                     )
                 if self._data_perm is not None:
-                    arr_f64 = np.asarray(arr, dtype=np.float64)
-                    if arr_f64.size != self._data_perm.size:
+                    raw_values = np.asarray(arr, dtype=dtype)
+                    if raw_values.size != self._data_perm.size:
                         raise ValueError(
-                            f"values length {arr_f64.size} != analyzed input nnz ({self._data_perm.size})"
+                            f"values length {raw_values.size} != analyzed input nnz ({self._data_perm.size})"
                         )
-                    arr = np.ascontiguousarray(arr_f64[self._data_perm], dtype=np.float64)
+                    arr = np.ascontiguousarray(raw_values[self._data_perm], dtype=dtype)
                     if self._dup_reduce_starts is not None:
                         arr = np.ascontiguousarray(
                             np.add.reduceat(arr, self._dup_reduce_starts),
-                            dtype=np.float64,
+                            dtype=dtype,
                         )
-                self._stats = self._solver.refactor(arr)
+                if np.iscomplexobj(arr) and not self._solver.is_complex:
+                    self._stats = self._solver.analyze_and_factor(
+                        self._n, self._pattern_indptr, self._pattern_indices, arr
+                    )
+                else:
+                    self._cached_lu = None
+                    self._stats = self._solver.refactor(arr)
                 self._cached_lu = None
                 return self
 
@@ -400,13 +393,14 @@ class NativeSuperLU:
         )
         same_pattern = (
             not reanalyze
+            and (self._solver.is_complex or not np.iscomplexobj(data))
             and n == self._n
             and np.array_equal(indptr, self._pattern_indptr)
             and np.array_equal(indices, self._pattern_indices)
         )
         if same_pattern:
-            self._stats = self._solver.refactor(data)
             self._cached_lu = None
+            self._stats = self._solver.refactor(data)
             self._data_perm = (
                 np.array(data_perm, copy=True) if data_perm is not None else None
             )

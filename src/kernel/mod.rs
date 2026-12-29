@@ -9,6 +9,7 @@
 //! - AArch64 NEON (`neon`)
 //! - Portable scalar fallback
 
+pub mod z;
 pub mod dense_lu;
 pub mod gemm_avx512;
 

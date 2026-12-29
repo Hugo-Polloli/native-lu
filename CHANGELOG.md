@@ -2,6 +2,12 @@
 
 All notable changes to `native-lu` are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+- Added complex128 CSC factorization, numerical refactorization, normal, transpose and adjoint solves, and compensated complex iterative refinement.
+- Added complex Rust and C APIs, automatic Python dtype selection and complex coordinate Matrix Market benchmark input.
+- Added split-packed four-product complex GEMM on AVX-512, AVX2, NEON and scalar CPUs. Real kernels retain their existing dispatch.
+
 ## [1.2.0] - 2026-12-28
 
 ### ARM64 NEON SIMD Backend & Wheels

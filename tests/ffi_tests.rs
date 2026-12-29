@@ -358,7 +358,7 @@ sys.path.insert(0, os.path.abspath("python"))
 from native_lu import _ffi
 
 # 0. Stdlib-only ctypes C-ABI smoke test (runs even on bare CI runners without numpy/scipy)
-assert _ffi.version() == "1.2.0"
+assert _ffi.version() == "1.3.0"
 assert _ffi.simd_level() in ("scalar", "avx2", "avx512", "neon")
 
 # 3x3 unsymmetric matrix with a zero diagonal:
@@ -481,11 +481,10 @@ with native_lu.splu(M_uns) as lu_uns:
     x_uns2 = lu_uns.solve(b_uns)
     res_uns2 = np.linalg.norm(M_uns2 @ x_uns2 - b_uns, np.inf)
     assert res_uns2 <= 1e-12, f"unsorted CSC refactor(A2.data) residual={res_uns2:.3e}"
-    try:
-        lu_uns.refactor(M_uns2.data.astype(np.complex128) + 1j)
-        raise AssertionError("expected TypeError for complex 1-D refactor array")
-    except TypeError:
-        pass
+    Z_uns = M_uns2.copy()
+    Z_uns.data = M_uns2.data.astype(np.complex128) + 1j
+    lu_uns.refactor(Z_uns.data)
+    assert np.linalg.norm(Z_uns @ lu_uns.solve(b_uns) - b_uns, np.inf) <= 1e-12
 
 # Regression test: atomic swap on failed pattern-changing refactor(B_singular) for CSC, CSR, COO
 A_dense = np.array([[1.0, 2.0, 0.0], [0.0, 3.0, 4.0], [0.0, 0.0, 5.0]])

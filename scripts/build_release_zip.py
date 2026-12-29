@@ -135,6 +135,7 @@ OPTIONAL_EXACT_FILES = [
 REQUIRED_TREES = [
     "src",
     "tests",
+    "examples",
     "python/native_lu",
 ]
 

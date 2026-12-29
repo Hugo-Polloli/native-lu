@@ -45,6 +45,8 @@ pub struct TripletMatrix {
     pub values: Vec<f64>,
 }
 
+pub use crate::complex::ComplexCscMatrix;
+
 impl TripletMatrix {
     /// Create an empty `n_rows x n_cols` triplet matrix.
     pub fn new(n_rows: usize, n_cols: usize) -> Self {

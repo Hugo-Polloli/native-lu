@@ -8,6 +8,8 @@
 //!   `NativeLuHandle` instances can be analyzed, factored, solved, and freed concurrently
 //!   from arbitrary threads with zero contention.
 
+mod z;
+pub use z::*;
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};

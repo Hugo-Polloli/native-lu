@@ -369,6 +369,21 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.native_lu_free.argtypes = [c_void_p]
     lib.native_lu_free.restype = None
 
+    # ctypes pointers describe the underlying interleaved double storage.
+    if hasattr(lib, "native_lu_z_analyze"):
+        for suffix in ("analyze", "analyze_i64", "factor", "refactor", "solve",
+                       "solve_in_place", "solve_transpose", "extract_lu_dims",
+                       "extract_lu_csc", "stats", "free"):
+            real = getattr(lib, "native_lu_" + suffix)
+            z = getattr(lib, "native_lu_z_" + suffix)
+            z.argtypes, z.restype = real.argtypes, real.restype
+        lib.native_lu_z_solve_adjoint.argtypes = lib.native_lu_solve.argtypes
+        lib.native_lu_z_solve_adjoint.restype = c_int32
+        lib.native_lu_z_solve_multi.argtypes = [
+            c_void_p, c_int32, c_int32, c_double_p, c_double_p
+        ]
+        lib.native_lu_z_solve_multi.restype = c_int32
+
     return lib
 
 
@@ -725,6 +740,7 @@ class NativeLuSolver:
             small_pivot_tol=small_pivot_tol,
             ir_tol=ir_tol,
         )
+        self.is_complex = False
         self._handle: Optional[ctypes.c_void_p] = None
         self._n: int = 0
         self._nnz: int = 0
@@ -751,7 +767,7 @@ class NativeLuSolver:
         if self._handle is not None and self._handle.value:
             h = self._handle
             self._handle = None
-            self._lib.native_lu_free(h)
+            self._fn("free")(h)
 
     def __enter__(self) -> "NativeLuSolver":
         return self
@@ -765,163 +781,108 @@ class NativeLuSolver:
         except Exception:
             pass
 
-    def analyze(
-        self,
-        n: int,
-        col_ptr: Any,
-        row_idx: Any,
-        values: Optional[Any] = None,
-    ) -> NativeLuStats:
-        """Analyze a 0-based square CSC matrix and allocate a new native handle."""
-        use_i64, _cp_k, cp_ptr, _ri_k, ri_ptr, cp_len, ri_len = as_index_ptrs(
-            col_ptr, row_idx
-        )
-        if cp_len != int(n) + 1:
-            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
+    def _fn(self, name: str, complex_mode: Optional[bool] = None) -> Any:
+        z = self.is_complex if complex_mode is None else complex_mode
+        if z and not hasattr(self._lib, "native_lu_z_analyze"):
+            raise NativeLuNotSupportedError(-7, "complex LU requires native-lu >= 1.3")
+        return getattr(self._lib, ("native_lu_z_" if z else "native_lu_") + name)
 
+    @property
+    def dtype(self) -> Any:
+        return _np.complex128 if self.is_complex else _np.float64
+
+    def _values(self, values: Any, z: bool) -> Any:
+        if not z:
+            if _np is not None and _np.iscomplexobj(values):
+                raise TypeError("complex values require complex analysis")
+            return as_float64_ptr(values)
+        buf = _np.require(values, dtype=_np.complex128, requirements=["C", "A"]).ravel()
+        return buf, buf.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double)), buf.size
+
+    def analyze(self, n: int, col_ptr: Any, row_idx: Any,
+                values: Optional[Any] = None) -> NativeLuStats:
+        return self._analyze(n, col_ptr, row_idx, values, False)
+
+    def analyze_and_factor(self, n: int, col_ptr: Any, row_idx: Any,
+                           values: Any) -> NativeLuStats:
+        """Swap the handle only after both analysis and factorization succeed."""
+        return self._analyze(n, col_ptr, row_idx, values, True)
+
+    def _analyze(self, n: int, col_ptr: Any, row_idx: Any, values: Any,
+                 factor: bool) -> NativeLuStats:
+        wide, _cp, cp, _ri, ri, count, nnz = as_index_ptrs(col_ptr, row_idx)
+        if count != n + 1:
+            raise ValueError(f"col_ptr length {count} != n + 1 ({n + 1})")
+        z = bool(_np is not None and _np.iscomplexobj(values))
+        ptr = None
         if values is not None:
-            _v_k, v_ptr, v_len = as_float64_ptr(values)
-            if v_len != ri_len:
-                raise ValueError(f"values length {v_len} != row_idx length {ri_len}")
-        else:
-            v_ptr = ctypes.POINTER(ctypes.c_double)()
-
-        new_handle = ctypes.c_void_p()
-        if use_i64:
-            rc = self._lib.native_lu_analyze_i64(
-                ctypes.c_int64(int(n)),
-                ctypes.c_int64(ri_len),
-                cp_ptr,
-                ri_ptr,
-                v_ptr,
-                ctypes.byref(self._opts),
-                ctypes.byref(new_handle),
-            )
-            check_status(rc, "native_lu_analyze_i64", self._lib)
-        else:
-            rc = self._lib.native_lu_analyze(
-                ctypes.c_int32(int(n)),
-                ctypes.c_int32(ri_len),
-                cp_ptr,
-                ri_ptr,
-                v_ptr,
-                ctypes.byref(self._opts),
-                ctypes.byref(new_handle),
-            )
-            check_status(rc, "native_lu_analyze", self._lib)
-
-        # Free any previous handle only after the new analysis succeeded.
+            _buf, ptr, size = self._values(values, z)
+            if size != nnz:
+                raise ValueError(f"values length {size} != row_idx length {nnz}")
+        handle = ctypes.c_void_p()
+        name = "analyze_i64" if wide else "analyze"
+        rc = self._fn(name, z)(n, nnz, cp, ri, ptr, ctypes.byref(self._opts), ctypes.byref(handle))
+        check_status(rc, name, self._lib)
+        if factor:
+            try:
+                check_status(self._fn("factor", z)(handle, ptr), "factor", self._lib)
+            except BaseException:
+                self._fn("free", z)(handle)
+                raise
         self.close()
-        self._handle = new_handle
-        self._n = int(n)
-        self._nnz = ri_len
-        return self.stats()
-
-    def analyze_and_factor(
-        self,
-        n: int,
-        col_ptr: Any,
-        row_idx: Any,
-        values: Any,
-    ) -> NativeLuStats:
-        """Atomically analyze and factor a 0-based square CSC matrix.
-
-        Builds and factors a temporary native handle and swaps it into `self` only
-        after both analysis and factorization succeed; on failure, the temporary
-        handle is freed and any previous handle remains intact.
-        """
-        use_i64, _cp_k, cp_ptr, _ri_k, ri_ptr, cp_len, ri_len = as_index_ptrs(
-            col_ptr, row_idx
-        )
-        if cp_len != int(n) + 1:
-            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
-
-        _v_k, v_ptr, v_len = as_float64_ptr(values)
-        if v_len != ri_len:
-            raise ValueError(f"values length {v_len} != row_idx length {ri_len}")
-
-        new_handle = ctypes.c_void_p()
-        if use_i64:
-            rc = self._lib.native_lu_analyze_i64(
-                ctypes.c_int64(int(n)),
-                ctypes.c_int64(ri_len),
-                cp_ptr,
-                ri_ptr,
-                v_ptr,
-                ctypes.byref(self._opts),
-                ctypes.byref(new_handle),
-            )
-            check_status(rc, "native_lu_analyze_i64", self._lib)
-        else:
-            rc = self._lib.native_lu_analyze(
-                ctypes.c_int32(int(n)),
-                ctypes.c_int32(ri_len),
-                cp_ptr,
-                ri_ptr,
-                v_ptr,
-                ctypes.byref(self._opts),
-                ctypes.byref(new_handle),
-            )
-            check_status(rc, "native_lu_analyze", self._lib)
-
-        try:
-            rc_f = self._lib.native_lu_factor(new_handle, v_ptr)
-            check_status(rc_f, "native_lu_factor", self._lib)
-        except Exception:
-            if new_handle.value:
-                self._lib.native_lu_free(new_handle)
-            raise
-
-        self.close()
-        self._handle = new_handle
-        self._n = int(n)
-        self._nnz = ri_len
+        self._handle, self.is_complex = handle, z
+        self._n, self._nnz = int(n), nnz
         return self.stats()
 
     def factor(self, values: Any) -> NativeLuStats:
         """Perform full numerical LU factorization with pivoting."""
         h = self._require_handle()
-        _v_k, v_ptr, v_len = as_float64_ptr(values)
+        _v_k, v_ptr, v_len = self._values(values, self.is_complex)
         if v_len != self._nnz:
             raise ValueError(f"values length {v_len} != analyzed nnz ({self._nnz})")
-        check_status(self._lib.native_lu_factor(h, v_ptr), "native_lu_factor", self._lib)
+        check_status(self._fn("factor")(h, v_ptr), "native_lu_factor", self._lib)
         return self.stats()
 
     def refactor(self, values: Any) -> NativeLuStats:
-        """Fast numerical refactorization reusing the symbolic plan and numerical workspaces."""
+        """Numerical refactorization reusing the symbolic plan."""
         h = self._require_handle()
-        _v_k, v_ptr, v_len = as_float64_ptr(values)
+        _v_k, v_ptr, v_len = self._values(values, self.is_complex)
         if v_len != self._nnz:
             raise ValueError(f"values length {v_len} != analyzed nnz ({self._nnz})")
         check_status(
-            self._lib.native_lu_refactor(h, v_ptr), "native_lu_refactor", self._lib
+            self._fn("refactor")(h, v_ptr), "native_lu_refactor", self._lib
         )
         return self.stats()
 
     def solve_vec_into(
-        self, rhs: Any, out: Any, *, transpose: bool = False
+        self, rhs: Any, out: Any, *, transpose: bool = False, adjoint: bool = False
     ) -> None:
-        """Zero-copy single-RHS solve directly into a contiguous float64 NumPy buffer."""
+        """Solve directly into a contiguous output of the factor dtype."""
         if _np is None:
             raise RuntimeError("solve_vec_into requires NumPy")
         h = self._require_handle()
-        rhs_arr = _np.ascontiguousarray(rhs, dtype=_np.float64).ravel()
+        if not self.is_complex and _np.iscomplexobj(rhs):
+            raise TypeError("complex RHS needs a complex output")
+        rhs_arr = _np.require(rhs, dtype=self.dtype, requirements=["A", "C"]).ravel()
         if rhs_arr.size != self._n:
             raise ValueError(f"rhs length {rhs_arr.size} != matrix dimension {self._n}")
         if out.size != self._n:
             raise ValueError(f"out length {out.size} != matrix dimension {self._n}")
-        if out.dtype != _np.float64 or not out.flags.c_contiguous:
-            raise ValueError("out must be a C-contiguous float64 NumPy array")
+        if out.dtype != self.dtype or not (out.flags.c_contiguous and out.flags.writeable and out.flags.aligned):
+            raise ValueError("out must be a writable aligned C-contiguous array of the solver dtype")
         rhs_ptr = rhs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        if transpose:
-            rc = self._lib.native_lu_solve_transpose(h, rhs_ptr, out_ptr)
+        if adjoint and self.is_complex:
+            rc = self._fn("solve_adjoint")(h, rhs_ptr, out_ptr)
+            check_status(rc, "native_lu_z_solve_adjoint", self._lib)
+        elif transpose or adjoint:
+            rc = self._fn("solve_transpose")(h, rhs_ptr, out_ptr)
             check_status(rc, "native_lu_solve_transpose", self._lib)
         else:
-            rc = self._lib.native_lu_solve(h, rhs_ptr, out_ptr)
+            rc = self._fn("solve")(h, rhs_ptr, out_ptr)
             check_status(rc, "native_lu_solve", self._lib)
 
-    def solve_multi_into(self, rhs_f: Any, out_f: Any) -> None:
+    def solve_multi_into(self, rhs_f: Any, out_f: Any, *, trans: int = 0) -> None:
         """Zero-copy multi-RHS solve on Fortran-ordered (n, nrhs) float64 arrays."""
         if _np is None:
             raise RuntimeError("solve_multi_into requires NumPy")
@@ -934,31 +895,43 @@ class NativeLuSolver:
                 f"shape mismatch: rhs={rhs_f.shape}, out={out_f.shape}, n={self._n}"
             )
         if not (
-            rhs_f.dtype == _np.float64
-            and out_f.dtype == _np.float64
+            rhs_f.dtype == self.dtype
+            and out_f.dtype == self.dtype
             and rhs_f.flags.f_contiguous
-            and out_f.flags.f_contiguous
+            and out_f.flags.f_contiguous and out_f.flags.writeable
+            and rhs_f.flags.aligned and out_f.flags.aligned
         ):
-            raise ValueError("rhs_f and out_f must be Fortran-contiguous float64 arrays")
+            raise ValueError("rhs_f and out_f must be aligned Fortran arrays of the solver dtype with writable output")
         if nrhs == 0:
             return
         b_ptr = rhs_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         x_ptr = out_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        rc = self._lib.native_lu_solve_multi(h, ctypes.c_int32(nrhs), b_ptr, x_ptr)
+        if self.is_complex:
+            rc = self._fn("solve_multi")(h, nrhs, trans, b_ptr, x_ptr)
+        elif trans:
+            for j in range(nrhs):
+                self.solve_vec_into(rhs_f[:, j], out_f[:, j], transpose=True)
+            return
+        else:
+            rc = self._fn("solve_multi")(h, nrhs, b_ptr, x_ptr)
         check_status(rc, "native_lu_solve_multi", self._lib)
 
-    def solve(self, rhs: Any, *, transpose: bool = False) -> Any:
+    def solve(self, rhs: Any, *, transpose: bool = False, adjoint: bool = False) -> Any:
         """Solve `A x = rhs` (or `A^T x = rhs`) for 1-D `(n,)` or 2-D `(n, nrhs)` RHS."""
         h = self._require_handle()
         if _np is not None:
-            b = _np.asarray(rhs, dtype=_np.float64)
+            if not self.is_complex and _np.iscomplexobj(rhs):
+                z = _np.asarray(rhs)
+                return self.solve(z.real, transpose=transpose or adjoint) + 1j * self.solve(
+                    z.imag, transpose=transpose or adjoint)
+            b = _np.asarray(rhs, dtype=self.dtype)
             if b.ndim == 1:
                 if b.shape[0] != self._n:
                     raise ValueError(
                         f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
                     )
-                out = _np.empty(self._n, dtype=_np.float64)
-                self.solve_vec_into(b, out, transpose=transpose)
+                out = _np.empty(self._n, dtype=self.dtype)
+                self.solve_vec_into(b, out, transpose=transpose, adjoint=adjoint)
                 return out
             if b.ndim == 2:
                 n, nrhs = int(b.shape[0]), int(b.shape[1])
@@ -967,15 +940,10 @@ class NativeLuSolver:
                         f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
                     )
                 if nrhs == 0:
-                    return _np.empty((n, 0), dtype=_np.float64)
-                if not transpose:
-                    b_f = _np.asfortranarray(b, dtype=_np.float64)
-                    out_f = _np.empty((n, nrhs), dtype=_np.float64, order="F")
-                    self.solve_multi_into(b_f, out_f)
-                    return out_f
-                out_f = _np.empty((n, nrhs), dtype=_np.float64, order="F")
-                for k in range(nrhs):
-                    self.solve_vec_into(b[:, k], out_f[:, k], transpose=True)
+                    return _np.empty((n, 0), dtype=self.dtype)
+                b_f = _np.require(b, dtype=self.dtype, requirements=["F", "A"])
+                out_f = _np.empty((n, nrhs), dtype=self.dtype, order="F")
+                self.solve_multi_into(b_f, out_f, trans=2 if adjoint else int(transpose))
                 return out_f
             raise ValueError(f"rhs must be 1-D or 2-D, got shape {b.shape}")
 
@@ -986,10 +954,10 @@ class NativeLuSolver:
         sol_buf = (ctypes.c_double * n)()
         sol_ptr = ctypes.cast(sol_buf, ctypes.POINTER(ctypes.c_double))
         if transpose:
-            rc = self._lib.native_lu_solve_transpose(h, b_ptr, sol_ptr)
+            rc = self._fn("solve_transpose")(h, b_ptr, sol_ptr)
             check_status(rc, "native_lu_solve_transpose", self._lib)
         else:
-            rc = self._lib.native_lu_solve(h, b_ptr, sol_ptr)
+            rc = self._fn("solve")(h, b_ptr, sol_ptr)
             check_status(rc, "native_lu_solve", self._lib)
         return [float(sol_buf[i]) for i in range(n)]
 
@@ -1001,7 +969,7 @@ class NativeLuSolver:
         c_n = ctypes.c_int64()
         c_nnz_l = ctypes.c_int64()
         c_nnz_u = ctypes.c_int64()
-        rc = self._lib.native_lu_extract_lu_dims(
+        rc = self._fn("extract_lu_dims")(
             h, ctypes.byref(c_n), ctypes.byref(c_nnz_l), ctypes.byref(c_nnz_u)
         )
         check_status(rc, "native_lu_extract_lu_dims", self._lib)
@@ -1012,12 +980,12 @@ class NativeLuSolver:
 
         l_cp = _np.empty(n + 1, dtype=_np.int64)
         l_ri = _np.empty(nnz_l, dtype=_np.int64)
-        l_val = _np.empty(nnz_l, dtype=_np.float64)
+        l_val = _np.empty(nnz_l, dtype=self.dtype)
         u_cp = _np.empty(n + 1, dtype=_np.int64)
         u_ri = _np.empty(nnz_u, dtype=_np.int64)
-        u_val = _np.empty(nnz_u, dtype=_np.float64)
+        u_val = _np.empty(nnz_u, dtype=self.dtype)
 
-        rc = self._lib.native_lu_extract_lu_csc(
+        rc = self._fn("extract_lu_csc")(
             h,
             l_cp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             l_ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
@@ -1042,7 +1010,7 @@ class NativeLuSolver:
         h = self._require_handle()
         st = NativeLuStatsC()
         check_status(
-            self._lib.native_lu_stats(h, ctypes.byref(st)),
+            self._fn("stats")(h, ctypes.byref(st)),
             "native_lu_stats",
             self._lib,
         )

@@ -89,7 +89,7 @@ typedef struct NativeLuStats {
     double  backward_err;
 } NativeLuStats;
 
-/* Return static NUL-terminated SemVer string ("1.2.0"). Never returns NULL. */
+/* Return static NUL-terminated SemVer string ("1.3.0"). Never returns NULL. */
 const char *native_lu_version(void);
 
 /* Return thread-local NUL-terminated UTF-8 error message for the last failed call ("" on OK). */
@@ -203,6 +203,54 @@ int32_t native_lu_stats(
 
 /* Destroy a handle allocated by native_lu_analyze[_i64]. Passing NULL is a safe no-op. */
 void native_lu_free(NativeLuHandle *h);
+
+/* Complex128 ABI. The real API's dimensions, raw CSC value order, alias
+ * rules and error codes apply. Sizes count complex elements. Arrays contain
+ * adjacent real and imaginary doubles. Use FP64. Free only with z_free.
+ * Multi-RHS buffers are column-major. N, T and H select A, A^T and A^H. */
+typedef struct NativeLuComplex64 {
+    double re;
+    double im;
+} NativeLuComplex64;
+
+/* Solve transpose modes for multi-RHS complex entry point */
+#define NATIVE_LU_TRANS_N 0  /* A   * X = B */
+#define NATIVE_LU_TRANS_T 1  /* A^T * X = B (transpose, no conjugation) */
+#define NATIVE_LU_TRANS_H 2  /* A^H * X = B (conjugate transpose / adjoint) */
+
+typedef struct NativeLuZHandle NativeLuZHandle;
+
+int32_t native_lu_z_analyze(
+    int32_t n, int32_t nnz,
+    const int32_t *col_ptr, const int32_t *row_idx,
+    const NativeLuComplex64 *vals,
+    const NativeLuOptions *opts,
+    NativeLuZHandle **out);
+
+int32_t native_lu_z_analyze_i64(
+    int64_t n, int64_t nnz,
+    const int64_t *col_ptr, const int64_t *row_idx,
+    const NativeLuComplex64 *vals,
+    const NativeLuOptions *opts,
+    NativeLuZHandle **out);
+
+int32_t native_lu_z_factor(NativeLuZHandle *h, const NativeLuComplex64 *vals);
+int32_t native_lu_z_refactor(NativeLuZHandle *h, const NativeLuComplex64 *vals);
+int32_t native_lu_z_solve(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
+int32_t native_lu_z_solve_in_place(NativeLuZHandle *h, NativeLuComplex64 *rhs_and_sol);
+int32_t native_lu_z_solve_transpose(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
+int32_t native_lu_z_solve_adjoint(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
+int32_t native_lu_z_solve_multi(
+    NativeLuZHandle *h, int32_t nrhs, int32_t trans,
+    const NativeLuComplex64 *B, NativeLuComplex64 *X);
+int32_t native_lu_z_extract_lu_dims(
+    const NativeLuZHandle *h, int64_t *out_n, int64_t *out_nnz_l, int64_t *out_nnz_u);
+int32_t native_lu_z_extract_lu_csc(
+    const NativeLuZHandle *h,
+    int64_t *l_col_ptr, int64_t *l_row_idx, NativeLuComplex64 *l_vals,
+    int64_t *u_col_ptr, int64_t *u_row_idx, NativeLuComplex64 *u_vals);
+int32_t native_lu_z_stats(const NativeLuZHandle *h, NativeLuStats *out);
+void    native_lu_z_free(NativeLuZHandle *h);
 
 #ifdef __cplusplus
 }

@@ -30,7 +30,7 @@ pub(crate) const TLS_CB_FREELIST_MAX_BYTES: usize = 128 * 1024;
 pub(crate) const CB_POOL_MIN_ELEMS: usize = TLS_CB_FREELIST_MAX_BYTES / size_of::<f64>();
 
 /// Maximum rectangular contribution-block element count (512 MiB) cached in `CbBufferPool`.
-pub(crate) const CB_POOL_MAX_ELEMS: usize = 64 * 1024 * 1024;
+pub(crate) const CB_POOL_MAX_ELEMS: usize = ACTIVE_CB_POOL_MAX_BYTES / size_of::<f64>();
 
 /// Maximum aggregate bytes retained in active per-factorization pools.
 pub(crate) const ACTIVE_CB_POOL_MAX_BYTES: usize = 512 * 1024 * 1024;
