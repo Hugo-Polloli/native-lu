@@ -51,7 +51,10 @@ extern "C" {
 #define NATIVE_LU_SIMD_AVX512                2
 #define NATIVE_LU_SIMD_NEON                  3
 
-/* Opaque solver handle (thread-safe across independent handles) */
+/* Independent solver handles may be used concurrently. The caller must
+ * ensure a handle remains alive until every call using it has returned.
+ * Do not change the factors (including via solve-time retries) between an
+ * extract_lu_dims query and the matching extract_lu_csc call. */
 typedef struct NativeLuHandle NativeLuHandle;
 
 /* Solver configuration (64 bytes, zero internal padding on 64-bit platforms) */

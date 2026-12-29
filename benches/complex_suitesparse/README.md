@@ -60,7 +60,7 @@ The results use the same source bundle on both hosts. [pack.py](pack.py) reads t
 ```bash
 set -euo pipefail
 out=$(mktemp -d)
-python benches/complex_suitesparse/pack.py "$out/source.tgz"
+python benches/complex_suitesparse/pack.py --revision fd8049d807b218a770ef5f56d2586c1d36b225ce "$out/source.tgz"
 cd "$out"
 sha256sum source.tgz > source.sha
 tar -xzf source.tgz
@@ -82,9 +82,25 @@ taskset -c "$cpus" python -u "$bench/run.py" "$arch" ""
 taskset -c "$cpus" python -u "$bench/reuse.py" "$arch" ""
 ```
 
+The command above reconstructs the measured alpha from Git, including the driver and input lists. Both commits must be available locally. With the same packing tools, its SHA-256 is `83e85d66d90024d1379e6ac44c881260c194fe5fbab8001e62c943890b2f9375`. Omitting `--revision` runs the working tree instead. Later changes align AVX2 edge updates with full tiles, validate Python indices, serialize operations on each Python handle and correct shifted output in real transpose batches. A change to the untimed structural rank check orders the validation copy of small graphs. The real C solve now borrows its preallocated scratch buffers directly. C handle cleanup, recovery after panic and Python argument checks also changed. The measured hosts use AVX-512 and signed 32-bit indices. Each benchmark worker owns its handle. The reported times include the wrappers at the measured revision and exclude the later Python locking cost.
+
 Use the actual machine type, zone and `arch=epyc` on the second host. The last argument can identify a GCS directory for incremental uploads. [audit_alpha.py](audit_alpha.py) uses the standard library to read both hosts' four CSV files and four JSON metadata files in one directory. Run it with that directory as its argument to check completeness, protocol settings, hashes, ordering, budgets, numerical gates, medians, wins and ratios. [test_audit_alpha.py](test_audit_alpha.py) exercises failure cases. Setting `NLU_PROBE` produces separate diagnostic files with one timed round. The auditor does not accept them for the comparison.
 
-[check_real_refactor.py](../check_real_refactor.py) is a separate numerical regression run over both full local manifests. It checks each original file hash, solves normal and transpose systems in both precision modes, multiplies column `j` by `1 + 0.002 cos(j + 2)`, refactors and repeats both solves. It records rejections for the four singular controls. From the repository root, pass `--library` with the built library and `--output` with a fresh CSV path, or `--audit` with an existing report. This run contributes no timing ratios.
+## Numerical refactor checks
+
+[check_refactor.py](../check_refactor.py) launches a fresh process for each matrix, verifies the source hash and library selection, and runs both precision requests. These local runs contribute no timing ratios.
+
+- The real suite uses the 116 core and 48 validation files with one independent Gaussian right-hand side. It solves the normal and transpose systems, multiplies column `j` by `1 + 0.002 cos(j + 2)`, refactors and repeats both solves.
+- The complex suite uses all 23 complex inputs with five independent complex Gaussian right-hand sides. Its scale also adds `0.001 i sin(j + 1)`, which can break transpose and Hermitian symmetry without changing sparsity. It checks normal, transpose and adjoint solves on both matrices. Each entry reports the maximum of the five independently normalized errors.
+
+For the first column of the initial normal solve, the checker also evaluates every equation independently. It represents the input floating-point numbers as integer multiples of powers of two. Products and sums in `b - A x` are exact multiples of `2^-2148`. The real and imaginary parts are rounded to binary64 before taking the magnitude. All denominators use ordinary binary64 arithmetic. The recorded row indices start at zero.
+
+- `rhs_relative` divides the largest residual magnitude by `||b||inf`. `rhs_spmv` uses SciPy's sparse product for the same measure.
+- `componentwise` is the maximum of `|r_i| / (|b_i| + sum_j |a_ij| |x_j|)`. The report includes the maximizing row, its residual and its scale. Complex values use the Euclidean modulus. This is the rowwise measure behind [LAPACK's real refinement test](https://netlib.org/lapack/explore-html/df/d32/dgerfs_8f_source.html) with the actual positive row scales of these systems.
+
+The independent diagnostics expose the effect of scaling and cancellation. A small normwise error does not imply a small error in every equation. None of these measures establishes solution uniqueness or bounds forward error without further conditioning information.
+
+The auditor checks the expected input set, hashes, thresholds, singularity classifications and actual precision at each solve. The four singular real systems and one structurally singular complex system must be rejected. Use `--library` with the built library and `--output` with a fresh CSV path, or `--audit` with an existing report. For complex inputs add `--complex` and, when solving, `--matrix-dir` pointing to the decompressed files.
 
 ## Historical 1.3.0 measurements at a0e182e
 

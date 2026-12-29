@@ -1,0 +1,60 @@
+"""Cross-check exact sparse residual accumulation on small binary64 inputs."""
+from fractions import Fraction
+import math
+import unittest
+
+import numpy as np
+from scipy.sparse import csc_matrix
+
+from check_refactor import first_rhs_errors, residual_magnitudes
+
+
+def reference(row, x, b):
+    # Independent reference, working in rational real and imaginary parts.
+    b = complex(b)
+    r, i = Fraction(b.real), Fraction(b.imag)
+    for a, v in zip(row, x):
+        a, v = complex(a), complex(v)
+        ar, ai = Fraction(a.real), Fraction(a.imag)
+        vr, vi = Fraction(v.real), Fraction(v.imag)
+        r -= ar * vr - ai * vi
+        i -= ar * vi + ai * vr
+    return math.hypot(float(r), float(i))
+
+
+class ResidualTest(unittest.TestCase):
+    def test_cancellation_and_worst_row(self):
+        a = csc_matrix([[1e30, 2., -1e30], [0., 1., 0.], [0., 0., 1.]])
+        x = np.ones(3)
+        b = np.array([4., 1.125, 1.])
+        numbers = first_rhs_errors(a, x, b, a @ x)
+        self.assertEqual(numbers["rhs_row"], 0)
+        self.assertEqual(numbers["rhs_relative"], 0.5)
+        self.assertEqual(numbers["component_row"], 1)
+        self.assertEqual(numbers["componentwise"], 0.125 / 2.125)
+
+    def test_binary64_products(self):
+        rng = np.random.default_rng(413)
+        sub = np.nextafter(0., 1.)
+        for complex_values in (False, True):
+            def values(n):
+                y = np.ldexp(rng.normal(size=n), rng.integers(-300, 300, size=n))
+                if complex_values:
+                    y = y + 1j * np.ldexp(rng.normal(size=n), rng.integers(-300, 300, size=n))
+                return y
+
+            a = values((19, 19))
+            a[rng.uniform(size=a.shape) < 0.6] = 0.
+            a[0, :] = 0.
+            a[0, :3] = [sub, -sub, sub]
+            a[1, :] = 0.
+            a[1, :3] = [1e300, 2., -1e300]
+            x, b = values(19), values(19)
+            x[:3] = 1.
+            b[:2] = 0.
+            expected = [reference(row, x, rhs) for row, rhs in zip(a, b)]
+            np.testing.assert_array_equal(residual_magnitudes(csc_matrix(a), x, b), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

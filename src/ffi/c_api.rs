@@ -436,6 +436,14 @@ pub struct NativeLuHandle {
 }
 
 impl NativeLuHandle {
+    // A panic can leave partially replaced numeric factors. Only destruction
+    // remains safe after a mutation has poisoned the handle.
+    fn lock(&self) -> FfiResult<std::sync::MutexGuard<'_, HandleInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| err_numeric("poisoned handle"))
+    }
+
     fn refresh_stats(&self, inner: &HandleInner, solve_ms: f64) {
         let factor_ms = if inner.solver.is_factored() {
             inner.last_factor_ms
@@ -755,7 +763,7 @@ fn factor_or_refactor_impl(
 ) -> FfiResult {
     checked(h_ptr, 1)?;
     let h = unsafe { &*h_ptr };
-    let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = h.lock()?;
     let inner = &mut *guard;
     let raw_nnz = inner.raw_nnz;
     if raw_nnz > 0 {
@@ -836,57 +844,50 @@ fn solve_single_impl(
     transpose: bool,
 ) -> FfiResult {
     checked(h_ptr, 1)?;
-    checked(b_ptr, 1)?;
-    checked(x_ptr, 1)?;
     let h = unsafe { &*h_ptr };
-    let mut guard = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = h.lock()?;
     if !guard.solver.is_factored() {
         return Err(err_not_factored("solve called before successful factor"));
     }
     let n = guard.n;
 
-    // Copy b into preallocated scratch first so b == x (or partial overlap) is 100% UB-free.
-    let mut rhs = std::mem::take(&mut guard.rhs_scratch);
-    let mut sol = std::mem::take(&mut guard.sol_scratch);
-    rhs.resize(n, 0.0);
-    sol.resize(n, 0.0);
+    checked(b_ptr, n)?;
+    checked(x_ptr, n)?;
+    // Both buffers have length n for the lifetime of the handle. Copy the
+    // input first so the caller may reuse all or part of it for the output.
+    let HandleInner {
+        solver,
+        rhs_scratch: rhs,
+        sol_scratch: sol,
+        ..
+    } = &mut *guard;
     rhs.copy_from_slice(unsafe { std::slice::from_raw_parts(b_ptr, n) });
 
     if let Some((idx, &v)) = rhs.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-        guard.rhs_scratch = rhs;
-        guard.sol_scratch = sol;
         return Err(err_args(format!("non-finite RHS value {v} at index {idx}")));
     }
 
     let t0 = Instant::now();
     let res = if transpose {
-        guard.solver.solve_transpose_into(&rhs, &mut sol)
+        solver.solve_transpose_into(rhs, sol)
     } else {
-        guard.solver.solve_into(&rhs, &mut sol)
+        solver.solve_into(rhs, sol)
     };
     let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     if let Err(e) = res {
         // A mixed solve may have replaced its factors before the error.
         h.refresh_stats(&guard, 0.);
-        guard.rhs_scratch = rhs;
-        guard.sol_scratch = sol;
         return Err((map_lu_error(&e), e.to_string()));
     }
-
     if sol.iter().any(|v| !v.is_finite()) {
         h.refresh_stats(&guard, 0.);
-        guard.rhs_scratch = rhs;
-        guard.sol_scratch = sol;
         return Err(err_numeric("solve produced non-finite solution"));
     }
 
     unsafe {
         std::ptr::copy_nonoverlapping(sol.as_ptr(), x_ptr, n);
     }
-
-    guard.rhs_scratch = rhs;
-    guard.sol_scratch = sol;
     h.refresh_stats(&guard, solve_ms);
     Ok(())
 }
@@ -1083,7 +1084,7 @@ pub unsafe extern "C" fn native_lu_solve_multi(
         }
         let nrhs_usize = nrhs as usize;
         let handle = unsafe { &*h };
-        let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = handle.lock()?;
         if !guard.solver.is_factored() {
             return Err(err_not_factored(
                 "native_lu_solve_multi called before successful factor",
@@ -1175,7 +1176,7 @@ pub unsafe extern "C" fn native_lu_extract_lu_dims(
         checked(out_nnz_l, 1)?;
         checked(out_nnz_u, 1)?;
         let handle = unsafe { &*h };
-        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = handle.lock()?;
         if !guard.solver.is_factored() {
             return Err(err_not_factored(
                 "native_lu_extract_lu_dims called before successful factor",
@@ -1218,7 +1219,7 @@ pub unsafe extern "C" fn native_lu_extract_lu_csc(
         checked(l_col_ptr, 1)?;
         checked(u_col_ptr, 1)?;
         let handle = unsafe { &*h };
-        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = handle.lock()?;
         if !guard.solver.is_factored() {
             return Err(err_not_factored(
                 "native_lu_extract_lu_csc called before successful factor",
@@ -1276,7 +1277,13 @@ pub unsafe extern "C" fn native_lu_stats(h: *const NativeLuHandle, out: *mut Nat
         checked(h, 1)?;
         checked(out, 1)?;
         let handle = unsafe { &*h };
-        let stats = *handle.last_stats.read().unwrap_or_else(|e| e.into_inner());
+        if handle.inner.is_poisoned() {
+            return Err(err_numeric("poisoned handle"));
+        }
+        let stats = *handle
+            .last_stats
+            .read()
+            .map_err(|_| err_numeric("poisoned statistics"))?;
         unsafe {
             *out = stats;
         }
@@ -1308,10 +1315,7 @@ pub unsafe extern "C" fn native_lu_factor_precision(
     ffi_guard(|| {
         checked(h, 1)?;
         checked(out, 1)?;
-        let guard = unsafe { &*h }
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = unsafe { &*h }.lock()?;
         unsafe { *out = actual_precision(guard.solver.stats(), guard.solver.is_factored()) };
         Ok(())
     })
@@ -1338,6 +1342,85 @@ pub unsafe extern "C" fn native_lu_free(h: *mut NativeLuHandle) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn poisoned_real_handle_rejects_further_calls() {
+        let cp = [0, 1];
+        let rows = [0];
+        let a = 2.;
+        let mut h = std::ptr::null_mut();
+        let opts = NativeLuOptions {
+            num_threads: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                native_lu_analyze(1, 1, cp.as_ptr(), rows.as_ptr(), &a, &opts, &mut h),
+                NATIVE_LU_OK
+            );
+            assert_eq!(native_lu_factor(h, &a), NATIVE_LU_OK);
+            assert_eq!(
+                ffi_guard(|| {
+                    let _mutation = (*h).inner.lock().unwrap();
+                    panic!("interrupted numeric mutation")
+                }),
+                NATIVE_LU_ERR_PANIC
+            );
+            let mut x = 17.;
+            let mut precision = -42;
+            let mut stats = NativeLuStats::default();
+            let solve = native_lu_solve(h, &a, &mut x);
+            let refactor = native_lu_refactor(h, &a);
+            let code = native_lu_factor_precision(h, &mut precision);
+            let snapshot = native_lu_stats(h, &mut stats);
+            native_lu_free(h);
+            assert_eq!(
+                [solve, refactor, code, snapshot],
+                [NATIVE_LU_ERR_NUMERIC; 4]
+            );
+            assert_eq!(x, 17.);
+            assert_eq!(precision, -42);
+        }
+    }
+
+    #[test]
+    fn complex_cleanup_preserves_the_failure_diagnostic() {
+        let cp = [0, 1];
+        let rows = [0];
+        let mut h = std::ptr::null_mut();
+        let opts = NativeLuOptions {
+            num_threads: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                native_lu_z_analyze(
+                    1,
+                    1,
+                    cp.as_ptr(),
+                    rows.as_ptr(),
+                    std::ptr::null(),
+                    &opts,
+                    &mut h,
+                ),
+                NATIVE_LU_OK
+            );
+            assert_eq!(
+                native_lu_z_solve_multi(
+                    h,
+                    0,
+                    NATIVE_LU_TRANS_N,
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                NATIVE_LU_ERR_NOT_FACTORED
+            );
+            let before = CStr::from_ptr(native_lu_last_error()).to_owned();
+            native_lu_z_free(h);
+            assert!(!before.to_bytes().is_empty());
+            assert_eq!(CStr::from_ptr(native_lu_last_error()), before.as_c_str());
+        }
+    }
 
     #[test]
     fn checked_buffers_and_uninitialized_real_factor_outputs() {

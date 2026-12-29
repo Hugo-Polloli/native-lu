@@ -143,6 +143,16 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(single["omitted"], {})
         self.assertEqual(single["rounds"], [(2., 2.)] * 3)
 
+    def test_residual_screen_is_symmetric_and_does_not_change_primary_pairs(self):
+        results = {(CASE, solver): ("gold", samples(solver)[1:])
+                   for solver in ("current", "pardiso")}
+        peaks = {key: 1e-6 for key in results}
+        args = results, "complex", "current", "pardiso"
+        self.assertEqual(audit.rhs_screen(*args, peaks), {"Chevron1"})
+        for key in peaks:
+            self.assertFalse(audit.rhs_screen(*args, {**peaks, key: 1.01e-6}))
+        self.assertEqual(audit.summarize(*args)["pairs"], 1)
+
     def test_suite_order_and_input_digest(self):
         rows = sorted([r for solver in audit.solvers(CASE, False) for r in samples(solver)],
                       key=lambda r: (r["repeat"], r["order"]))
@@ -151,14 +161,18 @@ class ProtocolTest(unittest.TestCase):
                 r.update(precision_used="fp64_fallback", precision_factor="fp32")
         with tempfile.TemporaryDirectory() as tmp, patch.object(audit, "CASES", {CASE: "complex"}), \
                 patch.object(audit, "metadata", return_value={}):
+            peaks = {}
+
             def load():
                 with (Path(tmp) / "results_alpha_xeon.csv").open("w", newline="") as out:
                     writer = csv.DictWriter(out, fieldnames=rows[0].keys())
                     writer.writeheader()
                     writer.writerows(rows)
-                return audit.read_suite(Path(tmp), "xeon", False)
+                return audit.read_suite(Path(tmp), "xeon", False, rhs_peaks=peaks)
 
+            rows[0]["rel_res"] = 0.125
             self.assertEqual(load()[-1], {})
+            self.assertEqual(peaks[CASE, "current"], 0.125)
             rows[1], rows[2] = rows[2], rows[1]
             with self.assertRaisesRegex(ValueError, "CSV row order"):
                 load()

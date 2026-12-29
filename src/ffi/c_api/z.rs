@@ -94,10 +94,15 @@ macro_rules! analyze {
                 let (pat, map, raw) = unsafe { parse_csc(n, nnz, cp, ri, std::ptr::null())? };
                 let mut solver = ComplexLuSolver::new(options);
                 let pattern = if v.is_null() {
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(pat.nnz())
+                        .map_err(|_| err_oom("complex pattern values"))?;
+                    values.resize(pat.nnz(), Z::ONE);
                     let mat = Matrix {
                         n_rows: pat.n_rows,
                         n_cols: pat.n_cols,
-                        values: vec![Z::ONE; pat.nnz()],
+                        values,
                         col_ptr: pat.col_ptr,
                         row_idx: pat.row_idx,
                     };
@@ -320,9 +325,9 @@ pub unsafe extern "C" fn native_lu_z_extract_lu_csc(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_lu_z_free(h: *mut NativeLuZHandle) {
     if !h.is_null() && h.is_aligned() {
-        let _ = ffi_guard(|| {
-            unsafe { drop(Box::from_raw(h)) };
-            Ok(())
-        });
+        // Releasing an owner must not clear a preceding failure diagnostic.
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(h));
+        }));
     }
 }

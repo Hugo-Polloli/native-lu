@@ -3835,9 +3835,8 @@ fn preanalyze_mf_block(
     }))
 }
 
-/// Adapter wrapping a multifrontal factorization of a single large dense irreducible BTF block
-/// for [`KluBlockFactors`](crate::numeric::klu_block::KluBlockFactors), supporting zero-alloc
-/// `refactor_values()`.
+/// Multifrontal factor of one large diagonal block in [`KluBlockFactors`].
+/// Repeated numerical factorizations reuse its symbolic analysis.
 #[derive(Debug)]
 pub struct MultifrontalBlockFactor {
     pub symbolic: Arc<SymbolicLu>,
@@ -3941,9 +3940,8 @@ impl LargeBlockFactor for MultifrontalBlockFactor {
     }
 }
 
-/// Callback for [`KluFactorHooks::large_block`] that dispatches large dense irreducible BTF
-/// blocks to the AVX-512 multifrontal engine (returning `Ok(None)` to transparently fall back
-/// to Gilbert-Peierls whenever `sym.use_unsym_gp_fallback` is flagged on sparse asymmetric blocks).
+/// Callback for [`KluFactorHooks::large_block`](crate::numeric::klu_block::KluFactorHooks::large_block).
+/// Returns `Ok(None)` when the sparse block should use Gilbert-Peierls LU.
 pub fn klu_multifrontal_hook(
     block_mat: &CscMatrix,
     opts: &LuOptions,

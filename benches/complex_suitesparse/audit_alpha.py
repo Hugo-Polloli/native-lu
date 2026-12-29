@@ -175,7 +175,7 @@ def audit_series(rows, case, solver, reuse):
     return ("gold" if elapsed <= TIMEOUT else "over_60s"), rows[1:]
 
 
-def read_suite(root, arch, reuse):
+def read_suite(root, arch, reuse, *, rhs_peaks=None):
     suite = "reuse" if reuse else "alpha"
     env = metadata(root / f"bench_env_{suite}_{arch}.json", arch, reuse)
     inputs, groups, results, errors = {}, defaultdict(list), {}, {}
@@ -201,11 +201,30 @@ def read_suite(root, arch, reuse):
                 # Preserve raw residual passes in the CSV, separate them
                 # from solves of full-rank inputs in every timing table.
                 status, samples = "residual_only", None
+            if status == "gold" and rhs_peaks is not None:
+                # The robustness check includes the warmup and every solve,
+                # even though only the three timed rounds enter the median.
+                rhs_peaks[name, solver] = max(
+                    float(v) for r in rows for k, v in r.items() if k.startswith("rel_res") and v
+                )
             results[name, solver] = status, samples
             if status != "gold":
                 errors[name, solver] = status, rows[-1]["reason"]
     check(not groups, "extra measurements")
     return env, inputs, results, errors
+
+
+def rhs_screen(results, kind, candidate, reference, peaks, limit=1e-6):
+    """Filter eligible pairs symmetrically by the worst RHS-relative residual."""
+    eligible = set()
+    for case, category in CASES.items():
+        if category != kind:
+            continue
+        keys = (case, candidate), (case, reference)
+        if all(results.get(key, ("absent", None))[0] == "gold" for key in keys):
+            if all(peaks[key] <= limit for key in keys):
+                eligible.add(case.split("/")[-1])
+    return eligible
 
 
 def summarize(results, kind, candidate, reference, metric="total_ms", *,
@@ -267,21 +286,21 @@ def cold_sensitivity(results, kind, candidate="current", reference="pardiso"):
     return dict(rounds=rounds, omitted=omitted)
 
 
-def report(results, reuse):
+def report(results, reuse, rhs_peaks=None):
     counts = defaultdict(Counter)
     for (name, solver), (status, series) in results.items():
         counts[CASES[name], solver][status] += 1
     for (kind, solver), tallies in sorted(counts.items()):
         print(f"  {kind:7} {solver:14} {dict(tallies)}")
 
-    def ratio(*args, **kwargs):
+    def ratio(*args, subset="", **kwargs):
         sample = summarize(results, *args, **kwargs)
         if sample:
             label = " ".join(args)
             if kwargs.get("extended"):
                 label += " version-only"
-            if "cases" in kwargs:
-                label += " FP32 retained"
+            if subset:
+                label += " " + subset
             if "reference_metric" in kwargs:
                 label += " vs " + kwargs["reference_metric"]
             print(f"  {label:55} {sample['wins']:2}/{sample['pairs']:<2}  "
@@ -319,7 +338,11 @@ def report(results, reuse):
             ratio(kind, "current_fp32", "current", metric)
             ratio(kind, "current_fp32", "pardiso", metric)
             ratio(kind, "current_fp32", "baseline_fp32", metric)
-            ratio(kind, "current_fp32", "current", metric, cases=kept)
+            ratio(kind, "current_fp32", "current", metric, cases=kept, subset="FP32 retained")
+            if rhs_peaks is not None and metric in ("total_ms", "refactor_ms"):
+                for reference in ("pardiso", "baseline"):
+                    selected = rhs_screen(results, kind, "current", reference, rhs_peaks)
+                    ratio(kind, "current", reference, metric, cases=selected, subset="RHS residual <= 1e-6")
         if reuse:
             ratio(kind, "current", "current", "refactor_ms", reference_metric="numeric_ms")
     if reuse:
@@ -330,6 +353,7 @@ def report(results, reuse):
         for metric in ("analyze_ms", "numeric_ms", "refactor_ms", "solve_ms"):
             for solver in ("current_1t", "current"):
                 ratio("real", solver, "klu", metric)
+                ratio("real", solver, "klu", metric, cases=CIRCUITS - {"rajat24"}, subset="except rajat24")
             ratio("real", "current_1t", "baseline_1t", metric)
     else:
         ratio("complex", "current", "baseline", "total_ms", extended=True)
@@ -342,7 +366,8 @@ def audit(root=HERE):
     for arch in HOSTS:
         pinned = {}
         for reuse in (False, True):
-            env, cases, results, errors = read_suite(root, arch, reuse)
+            peaks = {}
+            env, cases, results, errors = read_suite(root, arch, reuse, rhs_peaks=peaks)
             for key in ("source_sha256", "python", "numpy", "scipy", "rustc", "baseline_fp32"):
                 check(software.setdefault(key, env[key]) == env[key], arch, key, "different builds")
             for key in ("binaries", "cpu_socket_core", "machine", "zone"):
@@ -354,7 +379,7 @@ def audit(root=HERE):
             print(arch, "reuse" if reuse else "alpha", env["source_sha256"])
             for key, reason in errors.items():
                 print(" ", *key, *reason)
-            report(results, reuse)
+            report(results, reuse, peaks)
             if not reuse:
                 gold = sum(results[name, "current"][0] == "gold"
                            for name, kind in CASES.items() if kind == "complex")

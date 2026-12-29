@@ -66,6 +66,8 @@ The benchmark CLI detects complex coordinate headers, including symmetric, Hermi
 
 Use `precision="fp32"` to request a mixed factorization in Python. Complex multifrontal fronts use complex64 arithmetic, then widen their updates and factors. The original complex128 matrix remains available for iterative refinement. A small or unsafe pivot, an unsupported plan or insufficient refinement can lead to full double precision. Check `lu.stats["precision_used"]` after the solve on a SciPy-compatible factor. The C functions `native_lu_factor_precision` and `native_lu_z_factor_precision` expose the same state.
 
+Python serializes operations on one solver instance, including `close()` and refactor. Use separate solver instances for concurrent work. Native handles cannot be copied.
+
 For multiple right-hand sides, pass an array of shape `(n, k)`. The solver groups columns for normal, transpose and adjoint solves and checks convergence separately for each column. It can reuse a real subtree, a transpose-symmetric factor or a Hermitian subtree after checking the current values. [Design and numerical guards](DESIGN.md#analysis-and-factorization-in-130-alpha1) describe those checks and the general LU retry.
 
 Real Auto analysis can skip explicitly stored zeros on large sparse inputs. The caller still passes the original CSC value array. Activating any omitted entry rebuilds the plan on the complete pattern before the solver accepts new factors.

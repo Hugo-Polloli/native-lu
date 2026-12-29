@@ -54,7 +54,12 @@ from typing import Dict, List, Optional, Tuple
 if __package__:
     from .build_wheel import parse_cargo_version
 else:
-    from build_wheel import parse_cargo_version
+    # Resolve the sibling script even under Python's isolated (-I) mode.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from build_wheel import parse_cargo_version
+    finally:
+        sys.path.pop(0)
 
 FIXED_ZIP_DATE_TIME = (2026, 12, 26, 0, 0, 0)
 
@@ -91,6 +96,9 @@ FORBIDDEN_SUFFIXES = (
     ".synctex.gz",
     ".mtx",
     ".tar.gz",
+    ".tgz",
+    ".tar",
+    ".zip",
     ".swp",
     ".swo",
     ".tmp",
@@ -114,7 +122,7 @@ REQUIRED_EXACT_FILES = [
     "scripts/verify_wheel.py",
     "pyproject.toml",
     "benches/bench_python_refactor.py",
-    "benches/check_real_refactor.py",
+    "benches/check_refactor.py",
     "paper/main.tex",
     "paper/references.bib",
     "paper/generate_figures.py",
@@ -216,7 +224,32 @@ def audit_zero_external_dependencies(cargo_toml_text: str, label: str = "Cargo.t
             )
 
 
-def collect_tree(repo_root: Path, subdir: str) -> List[Tuple[str, bytes]]:
+def tracked_files(repo_root: Path) -> Optional[set[str]]:
+    """Read the index once, including stage and mode, before reading any paths."""
+    repo_root = repo_root.resolve()
+    if not (repo_root / ".git").exists():
+        return None
+    raw = subprocess.check_output(["git", "ls-files", "-z", "--stage"], cwd=repo_root)
+    entries = set()
+    for record in raw.decode("utf-8").split("\0"):
+        if not record:
+            continue
+        header, rel = record.split("\t", 1)
+        mode, _, stage = header.split()
+        if stage != "0" or rel in entries:
+            raise ValueError(f"Unmerged or duplicate index entry: {rel!r}")
+        if mode not in {"100644", "100755"} or any(c in rel for c in "\n\r\\"):
+            raise ValueError(f"Expected a regular file with a single-line POSIX name: {rel!r}")
+        path = repo_root / rel
+        if path.is_symlink() or not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Expected a regular working file: {rel!r}")
+        entries.add(rel)
+    if "Cargo.toml" not in entries:
+        raise ValueError("Cargo.toml is absent from the Git index")
+    return entries
+
+
+def collect_tree(repo_root: Path, subdir: str, tracked: Optional[set[str]] = None) -> List[Tuple[str, bytes]]:
     base = repo_root / subdir
     if not base.is_dir():
         raise FileNotFoundError(f"Required directory missing: {base}")
@@ -226,7 +259,7 @@ def collect_tree(repo_root: Path, subdir: str) -> List[Tuple[str, bytes]]:
         for fname in sorted(files):
             fpath = Path(root) / fname
             rel = fpath.relative_to(repo_root).as_posix()
-            if is_forbidden_relpath(rel) is not None:
+            if (tracked is not None and rel not in tracked) or is_forbidden_relpath(rel) is not None:
                 continue
             collected.append((rel, fpath.read_bytes()))
     if not collected:
@@ -294,30 +327,36 @@ def build_package_manifest(
     include_binaries: bool = True,
 ) -> Tuple[Dict[str, bytes], Dict[str, bytes]]:
     """Collect release archive entries and repo-root reproducible manifest entries."""
+    repo_root = repo_root.resolve()
     repo_entries: Dict[str, bytes] = {}
+    tracked = tracked_files(repo_root)
+
+    def included(path: Path) -> bool:
+        rel = path.relative_to(repo_root).as_posix()
+        return (tracked is None or rel in tracked) and path.is_file() and not path.is_symlink()
 
     for rel in REQUIRED_EXACT_FILES:
         src = repo_root / rel
-        if not src.is_file():
-            raise FileNotFoundError(f"Required release file missing: {src}")
+        if not included(src):
+            raise FileNotFoundError(f"Required release file missing or untracked: {src}")
         repo_entries[rel] = src.read_bytes()
 
     for rel in OPTIONAL_EXACT_FILES:
         src = repo_root / rel
-        if src.is_file():
+        if included(src):
             repo_entries[rel] = src.read_bytes()
 
     # Collect all raw benchmark result CSVs in benches/ and Intel Xeon artifacts
     bench_dir = repo_root / "benches"
     if bench_dir.is_dir():
         for csv_path in sorted(bench_dir.glob("results_*.csv")):
-            if csv_path.is_file():
+            if included(csv_path):
                 rel = csv_path.relative_to(repo_root).as_posix()
                 repo_entries[rel] = csv_path.read_bytes()
         intel_dir = bench_dir / "intel_xeon_8581c"
         if intel_dir.is_dir():
             for p in sorted(intel_dir.iterdir()):
-                if p.is_file() and is_forbidden_relpath(p.relative_to(repo_root).as_posix()) is None:
+                if included(p) and is_forbidden_relpath(p.relative_to(repo_root).as_posix()) is None:
                     rel = p.relative_to(repo_root).as_posix()
                     repo_entries[rel] = p.read_bytes()
 
@@ -325,12 +364,12 @@ def build_package_manifest(
     fig_dir = repo_root / "paper" / "figures"
     if fig_dir.is_dir():
         for fig_path in sorted(fig_dir.iterdir()):
-            if fig_path.is_file() and fig_path.suffix.lower() in {".pdf", ".png"}:
+            if included(fig_path) and fig_path.suffix.lower() in {".pdf", ".png"}:
                 rel = fig_path.relative_to(repo_root).as_posix()
                 repo_entries[rel] = fig_path.read_bytes()
 
     for subdir in REQUIRED_TREES:
-        for rel, data in collect_tree(repo_root, subdir):
+        for rel, data in collect_tree(repo_root, subdir, tracked):
             repo_entries[rel] = data
 
     # Audit zero external dependencies in root Cargo.toml
@@ -568,19 +607,12 @@ def verify_release_offline(
 
 def root_manifest(repo_root: Path, source: Dict[str, bytes]) -> bytes:
     """Hash tracked working files without adding them to the release archive."""
-    if not (repo_root / ".git").exists():
+    repo_root = repo_root.resolve()
+    tracked = tracked_files(repo_root)
+    if tracked is None:
         return format_lf_checksums(source)
-    raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=repo_root)
-    entries = {}
-    for rel in raw.decode("utf-8").split("\0"):
-        if not rel or rel == "SHA256SUMS":
-            continue
-        path = repo_root / rel
-        if path.is_symlink() or not path.is_file() or "\n" in rel or "\r" in rel:
-            raise ValueError(f"Expected a regular file with a single-line name: {rel!r}")
-        entries[rel] = path.read_bytes()
-    if "Cargo.toml" not in entries:
-        raise ValueError("Cargo.toml is absent from the Git index")
+    entries = {rel: (repo_root / rel).read_bytes() for rel in tracked if rel != "SHA256SUMS"}
+    audit_zero_external_dependencies(entries["Cargo.toml"].decode("utf-8"))
     return format_lf_checksums(entries)
 
 
@@ -644,10 +676,13 @@ def main(argv: List[str]) -> int:
     external_sums_path = out_dir / "SHA256SUMS"
     root_sums_path = repo_root / "SHA256SUMS"
 
-    zip_entries, repo_entries = build_package_manifest(
-        repo_root=repo_root,
-        include_binaries=not (args.no_binaries or args.checksums_only),
-    )
+    if args.checksums_only and (repo_root / ".git").exists():
+        zip_entries, repo_entries = {}, {}
+    else:
+        zip_entries, repo_entries = build_package_manifest(
+            repo_root=repo_root,
+            include_binaries=not (args.no_binaries or args.checksums_only),
+        )
 
     # Write strictly-LF repo-root SHA256SUMS covering reproducible repo files
     root_sums_bytes = root_manifest(repo_root, repo_entries)

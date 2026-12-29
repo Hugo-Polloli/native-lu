@@ -88,8 +88,23 @@ def diagnostics(a, x, b, norm):
     return dict(eta=float(eta), rel_res=float(rel), x_inf=float(np.max(x_inf)))
 
 
-def input_matrix(group, name, kind):
+def active_pattern_rank(a):
+    """Check the active graph without changing the order seen by any solver."""
     from scipy.sparse.csgraph import structural_rank
+
+    if np.all(a.diagonal()):
+        return a.shape[0]
+    active = a.tocsr(copy=True)
+    active.eliminate_zeros()
+    # Visiting sparse rows first shortens the search on small graphs with
+    # many missing diagonals. On large circuits it can cost both time and a
+    # second copy of the active matrix, so retain their original row order.
+    if active.shape[0] <= 4096:
+        active = active[np.argsort(np.diff(active.indptr), kind="stable"), :]
+    return int(structural_rank(active))
+
+
+def input_matrix(group, name, kind):
     path = Path(name + ".mtx")
     digest = verify_input(path, group, name)
     a = mmread(path, spmatrix=True).tocsc()
@@ -97,13 +112,7 @@ def input_matrix(group, name, kind):
     a.sort_indices()
     assert a.dtype == (np.complex128 if kind == "complex" else np.float64)
     assert a.shape[0] == a.shape[1] and np.isfinite(a.data).all()
-    # Full structural rank follows from a zero-free diagonal. Otherwise
-    # test the active pattern, excluding explicitly stored zero entries.
-    rank = a.shape[0]
-    if not np.all(a.diagonal()):
-        active = a.copy()
-        active.eliminate_zeros()
-        rank = int(structural_rank(active))
+    rank = active_pattern_rank(a)
     return a, dict(n=a.shape[0], nnz=a.nnz, mtx_sha256=digest, structural_rank=rank)
 
 

@@ -24,6 +24,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import scipy.sparse as sp
@@ -36,6 +37,165 @@ def normwise_berr(A: sp.spmatrix, x: np.ndarray, b: np.ndarray) -> float:
     b_inf = float(np.max(np.abs(b)))
     denom = a_inf * x_inf + b_inf
     return 0.0 if denom == 0.0 else r_inf / denom
+
+
+def verify_checked_arguments(native_lu) -> None:
+    for key, bad in (("num_threads", (1 << 32) + 1), ("ir_max_iters", -(1 << 32)),
+                     ("btf_small_block_limit", 1 << 31), ("supernode_relax", 2.5),
+                     ("precision", True)):
+        try:
+            native_lu.NativeLuSolver(**{key: bad})
+        except (ValueError, TypeError):
+            continue
+        raise AssertionError(f"invalid option {key} accepted")
+
+    class ConvertOnce:
+        def __init__(self, value):
+            self.value = value
+
+        def __array__(self, dtype=None, copy=None):
+            value, self.value = self.value, None
+            if value is None:
+                raise AssertionError("array-like converted more than once")
+            return np.array(value, dtype=dtype)
+
+    with native_lu.NativeLuSolver(num_threads=1) as solver:
+        for dtype in (np.float64, np.complex128):
+            v = np.array([2, 1, 3], dtype=dtype)
+            solver.analyze(2, [0, 1, 3], [0, 0, 1], ConvertOnce(v))
+            empty = np.empty((2, 0), dtype=dtype)
+            try:
+                solver.solve(empty, adjoint=True)
+            except native_lu.NativeLuNotFactoredError:
+                pass
+            else:
+                raise AssertionError("unfactored handle accepted empty solve")
+            solver.factor(ConvertOnce(v))
+            assert solver.solve(empty, transpose=True).shape == (2, 0)
+            out = np.empty(2, dtype=dtype)
+            solver.solve_vec_into(ConvertOnce([2, 4]), out, transpose=True)
+            np.testing.assert_allclose(out, [1, 1])
+            try:
+                solver.solve_vec_into(out, [0, 0])
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("non-array output accepted")
+            for trans in (0, 1, 2):
+                block = np.asfortranarray([[2, 3], [4, np.nan]], dtype=dtype)
+                before = block.copy()
+                try:
+                    solver.solve_multi_into(block, block, trans=trans)
+                except native_lu.NativeLuError:
+                    np.testing.assert_array_equal(block, before)
+                else:
+                    raise AssertionError("nonfinite RHS accepted")
+
+    with native_lu.splu(sp.eye(2, format="csc"), num_threads=1) as lu:
+        with patch.object(lu._solver, "stats", side_effect=RuntimeError("secondary failure")):
+            for operation, argument in (("solve", [1., np.nan]), ("refactor", [np.nan, 1.])):
+                try:
+                    getattr(lu, operation)(argument)
+                except native_lu.NativeLuInvalidArgsError:
+                    continue
+                raise AssertionError("primary solver failure was masked")
+
+
+def verify_handle_ownership(native_lu) -> None:
+    """Exercise Python ownership without racing a native call on a freed pointer."""
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy, deepcopy
+    from threading import Event
+
+    with native_lu.NativeLuSolver(num_threads=1) as solver:
+        for clone in (copy, deepcopy):
+            try:
+                clone(solver)
+            except TypeError:
+                continue
+            raise AssertionError("an owning solver must not be copyable")
+        try:
+            solver.is_complex = True
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError("native ABI discriminator must be read-only")
+
+        for dtype in (np.float64, np.complex128):
+            solver.analyze_and_factor(2, [0, 1, 3], [0, 0, 1], np.array([2, 1, 3], dtype=dtype))
+            for trans in (0, 1, 2):
+                block = np.arange(1, 9, dtype=dtype).reshape(2, 4, order="F")
+                source, dest = block[:, :-1], block[:, 1:]
+                expect = solver.solve(source.copy(), transpose=trans == 1, adjoint=trans == 2)
+                solver.solve_multi_into(source, dest, trans=trans)
+                assert np.allclose(dest, expect)
+            for trans in (-1, 3, 1 << 32):
+                try:
+                    solver.solve_multi_into(source, dest, trans=trans)
+                except ValueError:
+                    continue
+                raise AssertionError("invalid transpose flag accepted")
+            if sys.maxsize > 2**32:
+                huge = np.broadcast_to(np.zeros((), dtype=dtype), (2, 1 << 32))
+                try:
+                    with patch.object(np, "require", side_effect=AssertionError("copy before size check")):
+                        solver.solve(huge)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("oversized RHS count accepted")
+
+        # A failed publication must release just the provisional handle.
+        with patch.object(solver, "_close", side_effect=KeyboardInterrupt):
+            try:
+                solver.analyze(1, [0, 1], [0], [1.])
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("interruption was swallowed")
+        assert solver.is_complex and solver.n == 2
+
+        class Reenter:
+            def __array__(self, dtype=None, copy=None):
+                try:
+                    solver.close()
+                except RuntimeError as err:
+                    assert "reentrant" in str(err)
+                    return np.array([2, 4], dtype=dtype)
+                raise AssertionError("close ran inside solve")
+
+        assert np.allclose(solver.solve(Reenter(), adjoint=True), [1, 1])
+
+        # Hold an operation inside input conversion, before its first native
+        # call. Always abort conversion if the lifetime guarantee is violated.
+        converting, attempt, release = Event(), Event(), Event()
+
+        class Block:
+            def __array__(self, dtype=None, copy=None):
+                converting.set()
+                if not release.wait(10) or solver.closed:
+                    raise AssertionError("handle closed during conversion or test stalled")
+                return np.array([2, 4], dtype=dtype)
+
+        def close_after_entry():
+            attempt.set()
+            solver.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result = pool.submit(solver.solve, Block(), transpose=True)
+            try:
+                assert converting.wait(10)
+                closed = pool.submit(close_after_entry)
+                assert attempt.wait(10)
+                with native_lu.NativeLuSolver(num_threads=1) as other:
+                    other.analyze_and_factor(1, [0, 1], [0], [3.0])
+                    assert other.solve([6.0])[0] == 2.0
+                assert not closed.done()
+            finally:
+                release.set()
+            assert np.allclose(result.result(timeout=10), [1, 1])
+            closed.result(timeout=10)
+        assert solver.closed
 
 
 def main() -> int:
@@ -188,6 +348,41 @@ def main() -> int:
                     misaligned(A.indices.astype(idx_type)), misaligned(A.data.astype(dtype)),
                 )
                 assert normwise_berr(A, solver.solve(misaligned(b.astype(dtype))), b) <= 1e-12
+
+    verify_handle_ownership(native_lu)
+    verify_checked_arguments(native_lu)
+
+    # A uint64 index above 2**32 must never wrap into a valid small matrix.
+    # A rejected replacement must leave the preceding handle usable.
+    with native_lu.NativeLuSolver(num_threads=2) as solver:
+        for index_type in (np.uint32, np.uint64, np.dtype(">i8")):
+            solver.analyze_and_factor(1, np.array([0, 1], dtype=index_type),
+                                      np.array([0], dtype=index_type), [2.0])
+            assert solver.solve([4.0])[0] == 2.0
+        for cp, ri in (([0, 1], np.array([1 << 32], dtype=np.uint64)),
+                       (np.array([0, (1 << 32) + 1], dtype=np.uint64), [0]),
+                       ([0, 1], np.array([1 << 63], dtype=np.uint64)),
+                       ([0, 1], [0.25]),
+                       ([0, 1], [float("inf")]),
+                       ([0, float("nan")], [0])):
+            try:
+                solver.analyze_and_factor(1, cp, ri, [1.0])
+            except (ValueError, native_lu.NativeLuInvalidArgsError):
+                pass
+            else:
+                raise AssertionError("invalid CSC index accepted")
+            assert solver.solve([4.0])[0] == 2.0
+
+    # Exercise the sequence-only path also available without NumPy.
+    with patch.object(native_lu._ffi, "_np", None), native_lu.NativeLuSolver(num_threads=1) as solver:
+        solver.analyze_and_factor(2, [0, 1, 3], [0, 0, 1], [2, 1, 3])
+        assert np.allclose(solver.solve([2, 4], adjoint=True), [1, 1])
+        for bad_index in (1 << 32, 1 << 64, float("inf"), float("nan")):
+            try:
+                solver.analyze_and_factor(1, [0, 1], [bad_index], [1.0])
+            except (ValueError, native_lu.NativeLuInvalidArgsError):
+                continue
+            raise AssertionError("sequence-only CSC index overflow accepted")
 
     x_direct = spsolve(A, b)
     assert normwise_berr(A, x_direct, b) <= 1e-12

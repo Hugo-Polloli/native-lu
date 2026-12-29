@@ -4536,66 +4536,27 @@ mod avx2_f64 {
     #[inline]
     unsafe fn uk_8x6_edge(
         kc: usize,
-        mut ap: *const f64,
-        mut bp: *const f64,
+        ap: *const f64,
+        bp: *const f64,
         c: *mut f64,
         ldc: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
+        // Seed the scratch tile from C. An edge can become a full tile
+        // after a parallel split, so it must round the same sequence of FMAs.
+        let mut buf = TileBuf8x6F64([0.0; MR_AVX2_F64 * NR_AVX2_F64]);
+        let tile = buf.0.as_mut_ptr();
+        // SAFETY: only the active mr_eff by nr_eff rectangle exists in C.
+        // The local tile is disjoint and has space for all six padded columns.
+        // The packers supply the same padded A and B as for a full tile.
         unsafe {
-            let z = _mm256_setzero_pd();
-            let (mut c00, mut c10) = (z, z);
-            let (mut c01, mut c11) = (z, z);
-            let (mut c02, mut c12) = (z, z);
-            let (mut c03, mut c13) = (z, z);
-            let (mut c04, mut c14) = (z, z);
-            let (mut c05, mut c15) = (z, z);
-
-            for _ in 0..kc {
-                let a0 = _mm256_load_pd(ap);
-                let a1 = _mm256_load_pd(ap.add(4));
-                let b = _mm256_broadcast_sd(&*bp);
-                c00 = _mm256_fnmadd_pd(a0, b, c00);
-                c10 = _mm256_fnmadd_pd(a1, b, c10);
-                let b = _mm256_broadcast_sd(&*bp.add(1));
-                c01 = _mm256_fnmadd_pd(a0, b, c01);
-                c11 = _mm256_fnmadd_pd(a1, b, c11);
-                let b = _mm256_broadcast_sd(&*bp.add(2));
-                c02 = _mm256_fnmadd_pd(a0, b, c02);
-                c12 = _mm256_fnmadd_pd(a1, b, c12);
-                let b = _mm256_broadcast_sd(&*bp.add(3));
-                c03 = _mm256_fnmadd_pd(a0, b, c03);
-                c13 = _mm256_fnmadd_pd(a1, b, c13);
-                let b = _mm256_broadcast_sd(&*bp.add(4));
-                c04 = _mm256_fnmadd_pd(a0, b, c04);
-                c14 = _mm256_fnmadd_pd(a1, b, c14);
-                let b = _mm256_broadcast_sd(&*bp.add(5));
-                c05 = _mm256_fnmadd_pd(a0, b, c05);
-                c15 = _mm256_fnmadd_pd(a1, b, c15);
-                ap = ap.add(8);
-                bp = bp.add(6);
+            for j in 0..nr_eff {
+                std::ptr::copy_nonoverlapping(c.add(j * ldc), tile.add(j * MR_AVX2_F64), mr_eff);
             }
-
-            let mut buf = TileBuf8x6F64([0.0; MR_AVX2_F64 * NR_AVX2_F64]);
-            let p = buf.0.as_mut_ptr();
-            _mm256_store_pd(p, c00);
-            _mm256_store_pd(p.add(4), c10);
-            _mm256_store_pd(p.add(8), c01);
-            _mm256_store_pd(p.add(12), c11);
-            _mm256_store_pd(p.add(16), c02);
-            _mm256_store_pd(p.add(20), c12);
-            _mm256_store_pd(p.add(24), c03);
-            _mm256_store_pd(p.add(28), c13);
-            _mm256_store_pd(p.add(32), c04);
-            _mm256_store_pd(p.add(36), c14);
-            _mm256_store_pd(p.add(40), c05);
-            _mm256_store_pd(p.add(44), c15);
-
-            for jj in 0..nr_eff {
-                for ii in 0..mr_eff {
-                    *c.add(jj * ldc + ii) += buf.0[jj * MR_AVX2_F64 + ii];
-                }
+            uk_8x6_full(kc, ap, bp, tile, MR_AVX2_F64);
+            for j in 0..nr_eff {
+                std::ptr::copy_nonoverlapping(tile.add(j * MR_AVX2_F64), c.add(j * ldc), mr_eff);
             }
         }
     }
@@ -4949,63 +4910,27 @@ mod avx2_f32 {
     #[inline]
     unsafe fn uk_16x6_edge_f32(
         kc: usize,
-        mut ap: *const f32,
-        mut bp: *const f32,
+        ap: *const f32,
+        bp: *const f32,
         c: *mut f32,
         ldc: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
+        // Seed the scratch tile from C. An edge can become a full tile
+        // after a parallel split, so it must round the same sequence of FMAs.
+        let mut buf = TileBuf16x6F32([0.0; MR_AVX2_F32 * NR_AVX2_F32]);
+        let tile = buf.0.as_mut_ptr();
+        // SAFETY: only the active mr_eff by nr_eff rectangle exists in C.
+        // The local tile is disjoint and has space for all six padded columns.
+        // The packers supply the same padded A and B as for a full tile.
         unsafe {
-            let z = _mm256_setzero_ps();
-            let (mut c00, mut c10) = (z, z);
-            let (mut c01, mut c11) = (z, z);
-            let (mut c02, mut c12) = (z, z);
-            let (mut c03, mut c13) = (z, z);
-            let (mut c04, mut c14) = (z, z);
-            let (mut c05, mut c15) = (z, z);
-            for _ in 0..kc {
-                let a0 = _mm256_load_ps(ap);
-                let a1 = _mm256_load_ps(ap.add(8));
-                let b = _mm256_broadcast_ss(&*bp);
-                c00 = _mm256_fnmadd_ps(a0, b, c00);
-                c10 = _mm256_fnmadd_ps(a1, b, c10);
-                let b = _mm256_broadcast_ss(&*bp.add(1));
-                c01 = _mm256_fnmadd_ps(a0, b, c01);
-                c11 = _mm256_fnmadd_ps(a1, b, c11);
-                let b = _mm256_broadcast_ss(&*bp.add(2));
-                c02 = _mm256_fnmadd_ps(a0, b, c02);
-                c12 = _mm256_fnmadd_ps(a1, b, c12);
-                let b = _mm256_broadcast_ss(&*bp.add(3));
-                c03 = _mm256_fnmadd_ps(a0, b, c03);
-                c13 = _mm256_fnmadd_ps(a1, b, c13);
-                let b = _mm256_broadcast_ss(&*bp.add(4));
-                c04 = _mm256_fnmadd_ps(a0, b, c04);
-                c14 = _mm256_fnmadd_ps(a1, b, c14);
-                let b = _mm256_broadcast_ss(&*bp.add(5));
-                c05 = _mm256_fnmadd_ps(a0, b, c05);
-                c15 = _mm256_fnmadd_ps(a1, b, c15);
-                ap = ap.add(16);
-                bp = bp.add(6);
+            for j in 0..nr_eff {
+                std::ptr::copy_nonoverlapping(c.add(j * ldc), tile.add(j * MR_AVX2_F32), mr_eff);
             }
-            let mut buf = TileBuf16x6F32([0.0; MR_AVX2_F32 * NR_AVX2_F32]);
-            let p = buf.0.as_mut_ptr();
-            _mm256_store_ps(p, c00);
-            _mm256_store_ps(p.add(8), c10);
-            _mm256_store_ps(p.add(16), c01);
-            _mm256_store_ps(p.add(24), c11);
-            _mm256_store_ps(p.add(32), c02);
-            _mm256_store_ps(p.add(40), c12);
-            _mm256_store_ps(p.add(48), c03);
-            _mm256_store_ps(p.add(56), c13);
-            _mm256_store_ps(p.add(64), c04);
-            _mm256_store_ps(p.add(72), c14);
-            _mm256_store_ps(p.add(80), c05);
-            _mm256_store_ps(p.add(88), c15);
-            for jj in 0..nr_eff {
-                for ii in 0..mr_eff {
-                    *c.add(jj * ldc + ii) += buf.0[jj * MR_AVX2_F32 + ii];
-                }
+            uk_16x6_full_f32(kc, ap, bp, tile, MR_AVX2_F32);
+            for j in 0..nr_eff {
+                std::ptr::copy_nonoverlapping(tile.add(j * MR_AVX2_F32), c.add(j * ldc), mr_eff);
             }
         }
     }
@@ -5622,6 +5547,54 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f64, f64::max);
         assert!(max_err < 1e-12, "tiled dgemm max_err={max_err:.3e}");
+    }
+
+    #[test]
+    fn avx2_edge_tiles_match_full_tile_fma_order() {
+        let level = SimdLevel::Avx2;
+        if clamp_simd_level(level) != level {
+            return;
+        }
+        // Exercise all row and column remainders with a padded stride, a
+        // nonzero destination and a reduction that crosses both KC limits.
+        for m in 1..=17 {
+            for n in 6..=11 {
+                for k in [3, 16, 257] {
+                    let (lda, ldb, ldc) = (m + 3, k + 1, m + 5);
+                    let a = rand_f64(lda * k, 0x321);
+                    let b = rand_f64(ldb * n, 0x451);
+                    let mut c = rand_f64(ldc * n, 0x536);
+                    let narrow = |s: &[f64]| s.iter().map(|&v| v as f32).collect::<Vec<_>>();
+                    let (a32, b32, mut c32) = (narrow(&a), narrow(&b), narrow(&c));
+                    let (mut reference, mut reference32) = (c.clone(), c32.clone());
+                    for j in 0..n {
+                        for i in 0..m {
+                            let idx = j * ldc + i;
+                            for p in 0..k {
+                                let ai = p * lda + i;
+                                let bi = j * ldb + p;
+                                reference[idx] = (-a[ai]).mul_add(b[bi], reference[idx]);
+                                reference32[idx] = (-a32[ai]).mul_add(b32[bi], reference32[idx]);
+                            }
+                        }
+                    }
+                    dgemm_sub_with_level(level, m, n, k, &a, lda, &b, ldb, &mut c, ldc);
+                    sgemm_sub_with_level(level, m, n, k, &a32, lda, &b32, ldb, &mut c32, ldc);
+                    assert!(
+                        c.iter()
+                            .zip(&reference)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "FP64 m={m}, n={n}, k={k}"
+                    );
+                    assert!(
+                        c32.iter()
+                            .zip(&reference32)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "FP32 m={m}, n={n}, k={k}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

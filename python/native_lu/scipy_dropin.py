@@ -16,7 +16,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 import scipy.sparse as sp
 
-from ._ffi import NativeLuSolver, NativeLuStats
+from ._ffi import NativeLuSolver, NativeLuStats, _HandleOwner, _option_int, _serialized
 
 SparseInput = Union[sp.spmatrix, sp.sparray, NDArray[Any]]
 
@@ -204,11 +204,11 @@ def _to_canonical_csc(
     )
 
 
-class NativeSuperLU:
+class NativeSuperLU(_HandleOwner):
     """Factored general sparse matrix `P A Q = L U` (solve-compatible with `scipy.sparse.linalg.SuperLU`).
 
     Supports `.solve(rhs, trans='N')`, `.refactor(A_or_data)` (reuses the symbolic plan
-    for unchanged patterns and compatible types), `.L`, `.U` (when exposed by backend; unavailable for BTF/FP32),
+    for unchanged patterns and compatible types), `.L` and `.U` (available for panel factors except real mixed factors),
     `.nnz`, `.shape`, `.stats`, `.close()`, and context manager protocol.
     """
 
@@ -224,6 +224,7 @@ class NativeSuperLU:
         dup_reduce_starts: Optional[NDArray[np.intp]] = None,
         allow_1d_refactor: bool = True,
     ) -> None:
+        super().__init__()
         self._solver = solver
         self._n = int(n)
         self._stats = stats
@@ -248,13 +249,15 @@ class NativeSuperLU:
     @property
     def nnz(self) -> int:
         """Total number of nonzeros in `L` and `U` (`nnz_l + nnz_u`, matching SuperLU)."""
-        return int(self._stats["nnz_l"]) + int(self._stats["nnz_u"])
+        stats = self._stats
+        return int(stats["nnz_l"]) + int(stats["nnz_u"])
 
     @property
     def stats(self) -> NativeLuStats:
         """Latest factorization/solve statistics."""
         return self._stats.copy()
 
+    @_serialized
     def _ensure_lu_cached(self) -> Tuple[sp.csc_matrix, sp.csc_matrix]:
         if self._cached_lu is None:
             l_cp, l_ri, l_val, u_cp, u_ri, u_val, n = self._solver.extract_lu_csc()
@@ -277,6 +280,7 @@ class NativeSuperLU:
     def closed(self) -> bool:
         return self._solver.closed
 
+    @_serialized
     def close(self) -> None:
         """Explicitly release the underlying native solver handle (idempotent)."""
         self._cached_lu = None
@@ -300,6 +304,7 @@ class NativeSuperLU:
         state = "closed" if self.closed else "open"
         return f"<NativeSuperLU shape={self.shape} nnz={self.nnz} [{state}]>"
 
+    @_serialized
     def solve(
         self, rhs: ArrayLike, trans: Literal["N", "T", "H"] = "N"
     ) -> NDArray[Any]:
@@ -329,17 +334,25 @@ class NativeSuperLU:
                 f"rhs has incompatible shape {b_arr.shape} for matrix of shape {self.shape}"
             )
 
+        nonempty = b_arr.ndim == 1 or b_arr.shape[1] > 0
+        if nonempty and self._solver.is_complex:
+            # A guarded solve can change factors even at the same precision.
+            self._cached_lu = None
         try:
-            return self._solver.solve(
-                b_arr, transpose=use_transpose, adjoint=t_key == "H"
-            )
-        finally:
-            if b_arr.ndim == 1 or b_arr.shape[1] > 0:
-                # A guarded complex solve may refactor in double precision
-                # or with general LU, even when the precision code is unchanged.
-                if self._solver.is_complex:
-                    self._cached_lu = None
-                self._stats = self._solver.stats()
+            result = self._solver.solve(b_arr, transpose=use_transpose, adjoint=t_key == "H")
+        except Exception:
+            self._refresh_after_error()
+            raise
+        if nonempty:
+            self._stats = self._solver.stats()
+        return result
+
+    def _refresh_after_error(self) -> None:
+        # Keep the primary solver exception if the handle is also poisoned.
+        try:
+            self._stats = self._solver.stats()
+        except Exception:
+            pass
 
     def _refactor_values(self, data: NDArray[Any]) -> None:
         self._cached_lu = None
@@ -347,9 +360,10 @@ class NativeSuperLU:
             self._stats = self._solver.refactor(data)
         except Exception:
             # Failed in-place numerical updates can invalidate the factors.
-            self._stats = self._solver.stats()
+            self._refresh_after_error()
             raise
 
+    @_serialized
     def refactor(
         self, A_or_data: Union[SparseInput, ArrayLike], *, reanalyze: bool = False
     ) -> "NativeSuperLU":
@@ -487,7 +501,7 @@ def _resolve_options(
 
     if "pivot_tol" not in resolved and diag_pivot_thresh is not None:
         val = float(diag_pivot_thresh)
-        if val < 0.0 or val > 1.0:
+        if not 0.0 <= val <= 1.0:
             raise ValueError(
                 f"diag_pivot_thresh must be in [0.0, 1.0], got {diag_pivot_thresh}"
             )
@@ -495,7 +509,7 @@ def _resolve_options(
         resolved["pivot_tol"] = max(val, 1e-15)
 
     if "supernode_relax" not in resolved and relax is not None:
-        r_int = int(relax)
+        r_int = _option_int("relax", relax)
         if r_int >= 1:
             resolved["supernode_relax"] = r_int
 

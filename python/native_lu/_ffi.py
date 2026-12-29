@@ -1,4 +1,4 @@
-"""Low-level zero-copy ctypes bindings for the `native-lu` C-ABI.
+"""Low-level ctypes bindings for the `native-lu` C-ABI.
 
 Auto-locates `native_lu.dll` (Windows), `libnative_lu.so` (Linux), or
 `libnative_lu.dylib` (macOS) and passes NumPy array pointers directly to Rust
@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import operator
 import os
 import sys
 import threading
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -541,6 +543,15 @@ def check_status(
     raise NativeLuError(code, f"{op}: unknown error code{suffix}")
 
 
+def _option_int(name: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} requires an integer")
+    result = operator.index(value)
+    if not -(1 << 31) <= result < (1 << 31):
+        raise ValueError(f"{name} exceeds the signed 32-bit ABI range")
+    return result
+
+
 def build_c_options(
     lib: ctypes.CDLL,
     *,
@@ -566,13 +577,13 @@ def build_c_options(
     )
 
     if ordering is not None:
-        key = ordering.strip().lower() if isinstance(ordering, str) else ordering
+        key = ordering.strip().lower() if isinstance(ordering, str) else _option_int("ordering", ordering)
         if key not in ORDERING_MAP:
             raise ValueError(f"Unknown ordering strategy: {ordering!r}")
         opts.ordering = ORDERING_MAP[key]
 
     if scaling is not None:
-        key = scaling.strip().lower() if isinstance(scaling, str) else scaling
+        key = scaling.strip().lower() if isinstance(scaling, str) else _option_int("scaling", scaling)
         if key not in SCALING_MAP:
             raise ValueError(f"Unknown scaling mode: {scaling!r}")
         opts.scaling = SCALING_MAP[key]
@@ -581,25 +592,25 @@ def build_c_options(
         if isinstance(btf, bool):
             opts.btf = 1 if btf else 2
         else:
-            key = btf.strip().lower() if isinstance(btf, str) else btf
+            key = btf.strip().lower() if isinstance(btf, str) else _option_int("btf", btf)
             if key not in BTF_MAP:
                 raise ValueError(f"Unknown BTF mode: {btf!r}")
             opts.btf = BTF_MAP[key]
 
     if precision is not None:
-        key = precision.strip().lower() if isinstance(precision, str) else precision
+        key = precision.strip().lower() if isinstance(precision, str) else _option_int("precision", precision)
         if key not in PRECISION_MAP:
             raise ValueError(f"Unknown precision mode: {precision!r}")
         opts.precision = PRECISION_MAP[key]
 
     if num_threads is not None:
-        opts.num_threads = int(num_threads)
+        opts.num_threads = _option_int("num_threads", num_threads)
     if ir_max_iters is not None:
-        opts.ir_max_iters = int(ir_max_iters)
+        opts.ir_max_iters = _option_int("ir_max_iters", ir_max_iters)
     if supernode_relax is not None:
-        opts.supernode_relax = int(supernode_relax)
+        opts.supernode_relax = _option_int("supernode_relax", supernode_relax)
     if btf_small_block_limit is not None:
-        opts.btf_small_block_limit = int(btf_small_block_limit)
+        opts.btf_small_block_limit = _option_int("btf_small_block_limit", btf_small_block_limit)
     if use_gmres_ir is not None:
         opts.use_gmres_ir = 1 if use_gmres_ir else 0
     if pivot_tol is not None:
@@ -637,7 +648,7 @@ def stats_c_to_dict(s: NativeLuStatsC) -> NativeLuStats:
 
 
 def as_float64_ptr(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]:
-    """Return `(keepalive_ref, double*, len)` with zero copy for contiguous float64 ndarrays."""
+    """Return `(keepalive_ref, double*, len)` without copying aligned contiguous float64 arrays."""
     if _np is not None:
         arr = _np.require(seq, dtype=_np.float64, requirements=["C", "A"])
         if arr.ndim != 1:
@@ -659,22 +670,45 @@ def as_float64_ptr(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]
     return buf, ptr, n
 
 
+def _signed_index(value: Any) -> int:
+    message = "CSC indices must be integers representable in signed 64 bits"
+    try:
+        index = int(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(message) from error
+    if value != index or not -(1 << 63) <= index < 1 << 63:
+        raise ValueError(message)
+    return index
+
+
+def _index_array(values: Any) -> Any:
+    arr = _np.asarray(values)
+    if arr.dtype.kind == "c":
+        raise ValueError("CSC indices cannot be complex")
+    if arr.size and arr.dtype.kind not in "biu":
+        # Preserve integral Python sequences while rejecting fractional offsets.
+        return _np.fromiter((_signed_index(x) for x in arr.flat), dtype=_np.int64, count=arr.size)
+    if arr.size and arr.dtype.kind == "u" and arr.itemsize == 8 and int(arr.max()) >= 1 << 63:
+        raise ValueError("CSC index exceeds the signed 64-bit range")
+    return arr
+
+
 def as_index_ptrs(
     col_ptr: Any, row_idx: Any
 ) -> Tuple[bool, Any, Any, Any, Any, int, int]:
     """Return `(use_i64, cp_keep, cp_ptr, ri_keep, ri_ptr, cp_len, ri_len)`.
 
-    Preserves zero-copy `int32` pointers when both arrays are C-contiguous `int32`
-    (SciPy default), or zero-copy `int64` pointers when either uses `int64`.
+    Preserves aligned contiguous signed 32-bit and 64-bit arrays when
+    possible. Unsigned 32-bit and 64-bit arrays use the wider entry point.
     """
     if _np is not None:
-        cp_arr = _np.asarray(col_ptr)
-        ri_arr = _np.asarray(row_idx)
+        cp_arr = _index_array(col_ptr)
+        ri_arr = _index_array(row_idx)
         use_i64 = (
-            cp_arr.dtype == _np.int64
-            or ri_arr.dtype == _np.int64
-            or cp_arr.size > 2_147_483_647
-            or ri_arr.size > 2_147_483_647
+            cp_arr.itemsize > 4 or ri_arr.itemsize > 4
+            or (cp_arr.dtype.kind == "u" and cp_arr.itemsize == 4)
+            or (ri_arr.dtype.kind == "u" and ri_arr.itemsize == 4)
+            or cp_arr.size > 2_147_483_647 or ri_arr.size > 2_147_483_647
         )
         if use_i64:
             cp_c = _np.require(cp_arr, dtype=_np.int64, requirements=["C", "A"]).ravel()
@@ -697,21 +731,61 @@ def as_index_ptrs(
         )
         return False, cp_c, cp_p, ri_c, ri_p, int(cp_c.size), int(ri_c.size)
 
-    cp_list = [int(v) for v in col_ptr]
-    ri_list = [int(v) for v in row_idx]
-    cp_buf = (ctypes.c_int32 * len(cp_list))(*cp_list)
-    ri_buf = (ctypes.c_int32 * len(ri_list))(*ri_list)
-    cp_p = ctypes.cast(cp_buf, ctypes.POINTER(ctypes.c_int32))
-    ri_p = (
-        ctypes.cast(ri_buf, ctypes.POINTER(ctypes.c_int32))
-        if ri_list
-        else ctypes.POINTER(ctypes.c_int32)()
+    cp_list = [_signed_index(v) for v in col_ptr]
+    ri_list = [_signed_index(v) for v in row_idx]
+    wide = any(
+        len(seq) > 2_147_483_647 or any(v < -(1 << 31) or v >= 1 << 31 for v in seq)
+        for seq in (cp_list, ri_list)
     )
-    return False, cp_buf, cp_p, ri_buf, ri_p, len(cp_list), len(ri_list)
+    index_type = ctypes.c_int64 if wide else ctypes.c_int32
+    pointer = ctypes.POINTER(index_type)
+    cp_buf = (index_type * len(cp_list))(*cp_list)
+    ri_buf = (index_type * len(ri_list))(*ri_list)
+    cp_p = ctypes.cast(cp_buf, pointer)
+    ri_p = ctypes.cast(ri_buf, pointer) if ri_list else pointer()
+    return wide, cp_buf, cp_p, ri_buf, ri_p, len(cp_list), len(ri_list)
 
 
-class NativeLuSolver:
-    """Direct zero-copy Python wrapper around an opaque `NativeLuHandle`."""
+class _HandleOwner:
+    """A native solver has one Python owner and one operation in flight."""
+
+    def __init__(self) -> None:
+        if hasattr(self, "_operation_lock"):
+            raise RuntimeError("native solver instances cannot be reinitialized in place")
+        self._operation_lock = threading.RLock()
+        self._in_call = False
+
+    def __copy__(self) -> Any:
+        raise TypeError("native solver handles cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("native solver handles cannot be copied")
+
+    def __reduce_ex__(self, protocol: int) -> Any:
+        raise TypeError("native solver handles cannot be pickled")
+
+
+def _serialized(method: Any) -> Any:
+    # ctypes releases the GIL. Keep each complete operation (including a
+    # dimensions query followed by extraction) exclusive with free or swap.
+    # An RLock lets us *reject* recursive use from e.g. __array__ callbacks
+    # instead of deadlocking or allowing the callback to free the handle.
+    @wraps(method)
+    def guarded(self: _HandleOwner, *args: Any, **kwargs: Any) -> Any:
+        with self._operation_lock:
+            if self._in_call:
+                raise RuntimeError("reentrant use of the same solver")
+            self._in_call = True
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._in_call = False
+
+    return guarded
+
+
+class NativeLuSolver(_HandleOwner):
+    """Own a native solver. Operations on one instance are serialized."""
 
     def __init__(
         self,
@@ -730,6 +804,11 @@ class NativeLuSolver:
         ir_tol: Optional[float] = None,
         lib_path: Optional[Union[str, os.PathLike[str]]] = None,
     ) -> None:
+        super().__init__()
+        self._is_complex = False
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._n: int = 0
+        self._nnz: int = 0
         self._lib = load_library(lib_path)
         self._opts = build_c_options(
             self._lib,
@@ -746,14 +825,16 @@ class NativeLuSolver:
             small_pivot_tol=small_pivot_tol,
             ir_tol=ir_tol,
         )
-        self.is_complex = False
-        self._handle: Optional[ctypes.c_void_p] = None
-        self._n: int = 0
-        self._nnz: int = 0
+
+    @property
+    def is_complex(self) -> bool:
+        """Whether the current handle uses the complex native ABI."""
+        return self._is_complex
 
     @property
     def closed(self) -> bool:
-        return self._handle is None or not bool(self._handle.value)
+        handle = self._handle
+        return handle is None or not bool(handle.value)
 
     @property
     def n(self) -> int:
@@ -768,8 +849,12 @@ class NativeLuSolver:
             raise RuntimeError("NativeLuSolver has no active handle (not analyzed or closed)")
         return self._handle
 
+    @_serialized
     def close(self) -> None:
         """Release the underlying native handle (idempotent)."""
+        self._close()
+
+    def _close(self) -> None:
         if self._handle is not None and self._handle.value:
             h = self._handle
             self._handle = None
@@ -798,12 +883,16 @@ class NativeLuSolver:
         return _np.complex128 if self.is_complex else _np.float64
 
     def _values(self, values: Any, z: bool) -> Any:
+        if _np is not None:
+            values = _np.asarray(values)
         if not z:
             if _np is not None and _np.iscomplexobj(values):
                 raise TypeError("complex values require complex analysis")
             return as_float64_ptr(values)
         buf = _np.require(values, dtype=_np.complex128, requirements=["C", "A"]).ravel()
-        return buf, buf.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double)), buf.size
+        ptr = (buf.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+               if buf.size else ctypes.POINTER(ctypes.c_double)())
+        return buf, ptr, buf.size
 
     def analyze(self, n: int, col_ptr: Any, row_idx: Any,
                 values: Optional[Any] = None) -> NativeLuStats:
@@ -814,11 +903,15 @@ class NativeLuSolver:
         """Swap the handle only after both analysis and factorization succeed."""
         return self._analyze(n, col_ptr, row_idx, values, True)
 
+    @_serialized
     def _analyze(self, n: int, col_ptr: Any, row_idx: Any, values: Any,
                  factor: bool) -> NativeLuStats:
+        n = operator.index(n)
         wide, _cp, cp, _ri, ri, count, nnz = as_index_ptrs(col_ptr, row_idx)
         if count != n + 1:
             raise ValueError(f"col_ptr length {count} != n + 1 ({n + 1})")
+        if values is not None and _np is not None:
+            values = _np.asarray(values)
         z = bool(_np is not None and _np.iscomplexobj(values))
         ptr = None
         if values is not None:
@@ -827,19 +920,23 @@ class NativeLuSolver:
                 raise ValueError(f"values length {size} != row_idx length {nnz}")
         handle = ctypes.c_void_p()
         name = "analyze_i64" if wide else "analyze"
-        rc = self._fn(name, z)(n, nnz, cp, ri, ptr, ctypes.byref(self._opts), ctypes.byref(handle))
-        check_status(rc, name, self._lib)
-        if factor:
-            try:
+        try:
+            rc = self._fn(name, z)(n, nnz, cp, ri, ptr, ctypes.byref(self._opts), ctypes.byref(handle))
+            check_status(rc, name, self._lib)
+            if factor:
                 check_status(self._fn("factor", z)(handle, ptr), "factor", self._lib)
-            except BaseException:
+            self._close()
+            # Publish the pointer last. An interruption must never leave a live
+            # handle paired with the previous ABI or buffer lengths.
+            self._is_complex, self._n, self._nnz = z, n, nnz
+            self._handle = handle
+        except BaseException:
+            if handle.value and self._handle is not handle:
                 self._fn("free", z)(handle)
-                raise
-        self.close()
-        self._handle, self.is_complex = handle, z
-        self._n, self._nnz = int(n), nnz
-        return self.stats()
+            raise
+        return self._stats()
 
+    @_serialized
     def factor(self, values: Any) -> NativeLuStats:
         """Perform full numerical LU factorization with pivoting."""
         h = self._require_handle()
@@ -847,8 +944,9 @@ class NativeLuSolver:
         if v_len != self._nnz:
             raise ValueError(f"values length {v_len} != analyzed nnz ({self._nnz})")
         check_status(self._fn("factor")(h, v_ptr), "native_lu_factor", self._lib)
-        return self.stats()
+        return self._stats()
 
+    @_serialized
     def refactor(self, values: Any) -> NativeLuStats:
         """Numerical refactorization reusing the symbolic plan."""
         h = self._require_handle()
@@ -858,20 +956,30 @@ class NativeLuSolver:
         check_status(
             self._fn("refactor")(h, v_ptr), "native_lu_refactor", self._lib
         )
-        return self.stats()
+        return self._stats()
 
+    @_serialized
     def solve_vec_into(
         self, rhs: Any, out: Any, *, transpose: bool = False, adjoint: bool = False
     ) -> None:
         """Solve directly into a contiguous output of the factor dtype."""
+        self._solve_vec_into(rhs, out, transpose=transpose, adjoint=adjoint)
+
+    def _solve_vec_into(
+        self, rhs: Any, out: Any, *, transpose: bool = False, adjoint: bool = False
+    ) -> None:
         if _np is None:
             raise RuntimeError("solve_vec_into requires NumPy")
         h = self._require_handle()
+        if not isinstance(out, _np.ndarray):
+            raise TypeError("out must be a NumPy array")
+        out = _np.asarray(out)
+        rhs = _np.asarray(rhs)
         if not self.is_complex and _np.iscomplexobj(rhs):
             raise TypeError("complex RHS needs a complex output")
+        if rhs.size != self._n:
+            raise ValueError(f"rhs length {rhs.size} != matrix dimension {self._n}")
         rhs_arr = _np.require(rhs, dtype=self.dtype, requirements=["A", "C"]).ravel()
-        if rhs_arr.size != self._n:
-            raise ValueError(f"rhs length {rhs_arr.size} != matrix dimension {self._n}")
         if out.size != self._n:
             raise ValueError(f"out length {out.size} != matrix dimension {self._n}")
         if out.dtype != self.dtype or not (out.flags.c_contiguous and out.flags.writeable and out.flags.aligned):
@@ -888,14 +996,28 @@ class NativeLuSolver:
             rc = self._fn("solve")(h, rhs_ptr, out_ptr)
             check_status(rc, "native_lu_solve", self._lib)
 
+    @_serialized
     def solve_multi_into(self, rhs_f: Any, out_f: Any, *, trans: int = 0) -> None:
-        """Zero-copy multi-RHS solve on Fortran-ordered (n, nrhs) float64 arrays."""
+        """Solve into an aligned Fortran-ordered array of the factor dtype."""
+        self._solve_multi_into(rhs_f, out_f, trans=trans)
+
+    def _solve_multi_into(
+        self, rhs_f: Any, out_f: Any, *, trans: int, private: bool = False
+    ) -> None:
         if _np is None:
             raise RuntimeError("solve_multi_into requires NumPy")
         h = self._require_handle()
+        if not isinstance(rhs_f, _np.ndarray) or not isinstance(out_f, _np.ndarray):
+            raise TypeError("rhs_f and out_f must be NumPy arrays")
+        rhs_f, out_f = _np.asarray(rhs_f), _np.asarray(out_f)
+        trans = operator.index(trans)
+        if trans not in (0, 1, 2):
+            raise ValueError("trans must be 0, 1 or 2")
         if rhs_f.ndim != 2 or out_f.ndim != 2:
             raise ValueError("rhs_f and out_f must be 2-D arrays")
         n, nrhs = rhs_f.shape
+        if nrhs > 2_147_483_647:
+            raise ValueError("nrhs exceeds the signed 32-bit ABI limit")
         if n != self._n or out_f.shape != (n, nrhs):
             raise ValueError(
                 f"shape mismatch: rhs={rhs_f.shape}, out={out_f.shape}, n={self._n}"
@@ -908,50 +1030,50 @@ class NativeLuSolver:
             and rhs_f.flags.aligned and out_f.flags.aligned
         ):
             raise ValueError("rhs_f and out_f must be aligned Fortran arrays of the solver dtype with writable output")
-        if nrhs == 0:
-            return
-        b_ptr = rhs_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        x_ptr = out_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        # An empty batch must still check that the handle is factored.
+        b_ptr = rhs_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrhs else None
+        x_ptr = out_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrhs else None
         if self.is_complex:
             rc = self._fn("solve_multi")(h, nrhs, trans, b_ptr, x_ptr)
-        elif trans:
+        elif trans and nrhs:
+            # The real ABI has a single-column transpose call. Stage a public
+            # batch so shifted overlap is safe and failure leaves output intact.
+            dest = out_f if private or nrhs == 1 else _np.empty_like(out_f, order="F")
             for j in range(nrhs):
-                self.solve_vec_into(rhs_f[:, j], out_f[:, j], transpose=True)
+                self._solve_vec_into(rhs_f[:, j], dest[:, j], transpose=True)
+            if dest is not out_f:
+                out_f[...] = dest
             return
         else:
             rc = self._fn("solve_multi")(h, nrhs, b_ptr, x_ptr)
         check_status(rc, "native_lu_solve_multi", self._lib)
 
+    @_serialized
     def solve(self, rhs: Any, *, transpose: bool = False, adjoint: bool = False) -> Any:
-        """Solve `A x = rhs` (or `A^T x = rhs`) for 1-D `(n,)` or 2-D `(n, nrhs)` RHS."""
+        """Solve the normal, transpose or adjoint system for one or more RHS."""
+        return self._solve(rhs, transpose=transpose, adjoint=adjoint)
+
+    def _solve(self, rhs: Any, *, transpose: bool = False, adjoint: bool = False) -> Any:
         h = self._require_handle()
         if _np is not None:
-            if not self.is_complex and _np.iscomplexobj(rhs):
-                z = _np.asarray(rhs)
-                return self.solve(z.real, transpose=transpose or adjoint) + 1j * self.solve(
-                    z.imag, transpose=transpose or adjoint)
-            b = _np.asarray(rhs, dtype=self.dtype)
-            if b.ndim == 1:
-                if b.shape[0] != self._n:
-                    raise ValueError(
-                        f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
-                    )
+            raw = _np.asarray(rhs)
+            if raw.ndim not in (1, 2):
+                raise ValueError(f"rhs must be 1-D or 2-D, got shape {raw.shape}")
+            if raw.shape[0] != self._n:
+                raise ValueError(f"rhs shape {raw.shape} incompatible with matrix dimension {self._n}")
+            if raw.ndim == 2 and raw.shape[1] > 2_147_483_647:
+                raise ValueError("nrhs exceeds the signed 32-bit ABI limit")
+            if not self.is_complex and _np.iscomplexobj(raw):
+                return self._solve(raw.real, transpose=transpose or adjoint) + 1j * self._solve(
+                    raw.imag, transpose=transpose or adjoint)
+            if raw.ndim == 1:
                 out = _np.empty(self._n, dtype=self.dtype)
-                self.solve_vec_into(b, out, transpose=transpose, adjoint=adjoint)
+                self._solve_vec_into(raw, out, transpose=transpose, adjoint=adjoint)
                 return out
-            if b.ndim == 2:
-                n, nrhs = int(b.shape[0]), int(b.shape[1])
-                if n != self._n:
-                    raise ValueError(
-                        f"rhs shape {b.shape} incompatible with matrix dimension {self._n}"
-                    )
-                if nrhs == 0:
-                    return _np.empty((n, 0), dtype=self.dtype)
-                b_f = _np.require(b, dtype=self.dtype, requirements=["F", "A"])
-                out_f = _np.empty((n, nrhs), dtype=self.dtype, order="F")
-                self.solve_multi_into(b_f, out_f, trans=2 if adjoint else int(transpose))
-                return out_f
-            raise ValueError(f"rhs must be 1-D or 2-D, got shape {b.shape}")
+            b_f = _np.require(raw, dtype=self.dtype, requirements=["F", "A"])
+            out_f = _np.empty(raw.shape, dtype=self.dtype, order="F")
+            self._solve_multi_into(b_f, out_f, trans=2 if adjoint else int(transpose), private=True)
+            return out_f
 
         # Pure-Python fallback for 1-D sequences
         _b_k, b_ptr, n = as_float64_ptr(rhs)
@@ -959,7 +1081,7 @@ class NativeLuSolver:
             raise ValueError(f"rhs length {n} != matrix dimension {self._n}")
         sol_buf = (ctypes.c_double * n)()
         sol_ptr = ctypes.cast(sol_buf, ctypes.POINTER(ctypes.c_double))
-        if transpose:
+        if transpose or adjoint:
             rc = self._fn("solve_transpose")(h, b_ptr, sol_ptr)
             check_status(rc, "native_lu_solve_transpose", self._lib)
         else:
@@ -967,6 +1089,7 @@ class NativeLuSolver:
             check_status(rc, "native_lu_solve", self._lib)
         return [float(sol_buf[i]) for i in range(n)]
 
+    @_serialized
     def extract_lu_csc(self) -> Tuple[Any, Any, Any, Any, Any, Any, int]:
         """Extract explicit `(l_cp, l_ri, l_val, u_cp, u_ri, u_val, n)` NumPy CSC arrays."""
         if _np is None:
@@ -1011,8 +1134,12 @@ class NativeLuSolver:
         check_status(rc, "native_lu_extract_lu_csc", self._lib)
         return l_cp, l_ri, l_val, u_cp, u_ri, u_val, n
 
+    @_serialized
     def stats(self) -> NativeLuStats:
         """Return latest solver statistics as a `NativeLuStats` dict."""
+        return self._stats()
+
+    def _stats(self) -> NativeLuStats:
         h = self._require_handle()
         st = NativeLuStatsC()
         check_status(
