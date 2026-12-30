@@ -6,7 +6,7 @@ No Intel MKL, BLAS, LAPACK, METIS, or SuiteSparse required. Native LU compiles w
 
 - **Faster than Intel oneMKL PARDISO on Intel Xeon (AVX-512 verified):** 1.32x cold / 1.33x T10 geomean across SuiteSparse Core 116 (113/116 GOLD `<= 1e-12`), and 1.36x cold / 1.29x T10 on Validation 48 (46/46 nonsingular GOLD). On AMD EPYC Turin: 1.53x cold / 1.71x T10.
 - **6x to 18x faster than SciPy SuperLU in Python refactor loops:** `lu.refactor(new_vals)` reuses symbolic analysis, BTF structure, and workspaces across changing-value solves (6.9x to 8.4x geomean, 9.5x to 17.7x total wall time).
-- **Complex and ARM64 native:** 1.54x (Xeon) / 1.91x (EPYC) geomean faster than MKL PARDISO on complex SuiteSparse systems; 3.29x faster than `faer` and 5.38x faster than SuperLU on ARM64 Neoverse-V2.
+- **Complex, ARM64 & differentiable solves:** 1.54x (Xeon) / 1.91x (EPYC) geomean faster than MKL PARDISO on complex SuiteSparse systems; 3.29x faster than `faer` and 5.38x faster than SuperLU on ARM64 Neoverse-V2; reverse-mode `backward()` computes exact sparse `dL/dA` and `dL/db` reusing cached LU factors for real FP64 and complex128 across Rust, C, and Python.
 
 [Python](#quickstart-python-scipy-drop-in) · [Benchmarks](#benchmarks) · [Rust, C & Julia](#rust-c-and-julia) · [C ABI](docs/c-abi.md) · [Design](DESIGN.md) · [Paper](paper/main.pdf) · [License](LICENSE)
 
@@ -46,7 +46,7 @@ with splu(A) as lu:
 x_direct = spsolve(A, b)
 ```
 
-Complex matrices (`complex128`, or `complex64` promoted automatically) use the same `splu` / `refactor` API; see [examples/refactor.py](examples/refactor.py) and [examples/complex_refactor.py](examples/complex_refactor.py). Pass `precision="fp32"` for opt-in mixed-precision preconditioning with FP64 GMRES-IR (`lu.stats["precision_used"]` reports `"fp32"` or `"fp64_fallback"`).
+Complex matrices (`complex128`, or `complex64` promoted automatically) use the same `splu` / `refactor` API; see [examples/refactor.py](examples/refactor.py) and [examples/complex_refactor.py](examples/complex_refactor.py). Call `lu.backward(x, grad_x)` for exact reverse-mode sparse gradients `dL/dA` and `dL/db` reusing the cached LU factors (real FP64 and complex128 across Rust, C, and Python). Pass `precision="fp32"` for opt-in mixed-precision preconditioning with FP64 GMRES-IR (`lu.stats["precision_used"]` reports `"fp32"` or `"fp64_fallback"`).
 
 ## Benchmarks
 
