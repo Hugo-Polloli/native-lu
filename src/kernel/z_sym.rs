@@ -59,20 +59,20 @@ fn finish<T: SymmetricScalar, const ADJOINT: bool>(
     assert!(k <= MAX_SYM_BLOCK);
     let mut d = [T::default(); MAX_SYM_BLOCK];
     for j in 0..k {
-        d[j] = left[(start + j) * (ld + 1)];
+        d[j] = left[(start + j) * ld + (start + j)];
     }
     let fill = |off: usize, part: &mut [T]| {
         for (i, col) in part.chunks_mut(ld).enumerate() {
             let row = end + off / ld + i;
             for j in 0..k {
                 let z = left[(start + j) * ld + row];
-                col[start + j] = if ADJOINT { z.conjugate() } else { z }.product(d[j]);
+                col[start + j] = if ADJOINT { z.conjugate() } else { z }.form_u(d[j]);
             }
         }
     };
     if k * n >= 16384 && pool.num_threads() > 1 {
         let w = n.div_ceil(pool.num_threads()).clamp(32, 128);
-        crate::parallel::for_chunks_mut(pool, right, w * ld, fill);
+        crate::parallel::for_chunks_mut(pool, right, w.saturating_mul(ld), fill);
     } else {
         fill(0, right);
     }
@@ -82,7 +82,9 @@ fn finish<T: SymmetricScalar, const ADJOINT: bool>(
 }
 
 pub(crate) trait SymmetricScalar: PivotScalar + Send + Sync {
-    fn product(self, b: Self) -> Self;
+    // Form a stored upper entry from a stored (possibly conjugated)
+    // multiplier and diagonal. The product includes the multiplier scale.
+    fn form_u(self, b: Self) -> Self;
     fn conjugate(self) -> Self;
     fn real_part(self) -> Self;
     fn update_column(a: &[Self], ld: usize, weights: &[Self], dst: &mut [Self]);
@@ -91,7 +93,7 @@ pub(crate) trait SymmetricScalar: PivotScalar + Send + Sync {
 
 impl SymmetricScalar for Z {
     #[inline]
-    fn product(self, b: Self) -> Self {
+    fn form_u(self, b: Self) -> Self {
         self * b
     }
     fn conjugate(self) -> Self {
@@ -101,7 +103,7 @@ impl SymmetricScalar for Z {
         Z::from(self.re)
     }
     fn update_column(a: &[Self], ld: usize, weights: &[Self], dst: &mut [Self]) {
-        zvec::sub_many(a, ld, weights, dst);
+        zvec::sub_many(super::Coefficients::plain(a), ld, weights, dst);
     }
     fn lower_update(n: usize, k: usize, a: &[Self], ld: usize, b: &mut [Self], pool: &DagPool) {
         super::check(n, k, a, ld);
@@ -166,7 +168,7 @@ pub(crate) fn symmetric_panel<T: SymmetricScalar, const ADJOINT: bool>(
             col[k..].copy_from_slice(&f[k * ld + k..k * ld + m]);
             for j in start..k {
                 let z = f[j * ld + k];
-                weights[j - start] = if ADJOINT { z.conjugate() } else { z }.product(f[j * ld + j]);
+                weights[j - start] = if ADJOINT { z.conjugate() } else { z }.form_u(f[j * ld + j]);
             }
             T::update_column(
                 &f[start * ld + k..],
@@ -186,7 +188,7 @@ pub(crate) fn symmetric_panel<T: SymmetricScalar, const ADJOINT: bool>(
             if col[k].wide() == Z::ZERO || pivot < opts.pivot_tol * max {
                 break;
             }
-            let d = col[k].protected(scale[cols[k]], opts, tiny)?;
+            let d = col[k].protected(scale[cols[k]], opts, tiny)?.upper();
             col[k] = d;
             T::divide(&mut col[k + 1..], d);
             f[k * ld + k..k * ld + m].copy_from_slice(&col[k..]);
@@ -197,7 +199,7 @@ pub(crate) fn symmetric_panel<T: SymmetricScalar, const ADJOINT: bool>(
             // A Hermitian Schur complement has a real diagonal. Strip
             // only roundoff after checking both components for overflow.
             for j in k..m {
-                let d = &mut f[j * (ld + 1)];
+                let d = &mut f[j * ld + j];
                 if !d.wide().is_finite() {
                     return Err(LuError::NumericalBreakdown(
                         "nonfinite Hermitian diagonal".into(),
@@ -217,7 +219,7 @@ pub(crate) fn symmetric_panel<T: SymmetricScalar, const ADJOINT: bool>(
                             value = value.conjugate();
                         }
                         f[i * ld + j] = if j < k {
-                            value.product(f[j * ld + j])
+                            value.form_u(f[j * ld + j])
                         } else {
                             value
                         };

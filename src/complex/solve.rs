@@ -554,46 +554,40 @@ impl ComplexLuSolver {
             return Err(LuError::InvalidOption("not factored".into()));
         }
         let start = Instant::now();
-        let mixed = self.stats.precision_used == crate::ActualPrecision::Fp32;
-        let mut opts = self.opts.clone();
-        if mixed {
-            opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
-        }
-        let guarded = mixed
-            || matches!(
-                self.factors.as_ref(),
+        // A single-precision factor may fail solely from rounding.
+        // Retain an exact transpose or Hermitian structure for the
+        // double attempt. A failed double Hermitian or approximate
+        // symmetry check still has general LU as its last resort.
+        let result = loop {
+            let mixed = self.stats.precision_used == crate::ActualPrecision::Fp32;
+            let kind = match self.factors.as_ref() {
                 Some(Factors::Panels {
-                    symmetric_input: Symmetry::Roundoff | Symmetry::HermitianBlocks,
-                    ..
-                })
-            );
-        let mut result = self.solve_attempt(b, nrhs, op, out, &opts);
-        if guarded
-            && (matches!(result, Err(LuError::NumericalBreakdown(_)))
-                || result.is_ok() && self.stats.backward_err > opts.ir_tol)
-        {
-            self.mixed_solve_failed |= mixed;
-            // A single-precision exact LDL^T may still be stable in
-            // double. Approximate symmetry and partial Hermitian attempts
-            // already used their guard, so retry those with general LU.
-            let exact = matches!(
-                self.factors.as_ref(),
-                Some(Factors::Panels {
-                    symmetric_input: Symmetry::Exact,
-                    ..
-                })
-            );
-            let retry = if mixed && exact {
-                FactorPath::Double
-            } else {
-                FactorPath::General
+                    symmetric_input, ..
+                }) => *symmetric_input,
+                _ => Symmetry::General,
             };
-            // The stricter mixed acceptance target ends with that attempt.
-            opts.ir_tol = self.opts.ir_tol;
-            result = self
-                .factor_stored(Instant::now(), retry)
-                .and_then(|()| self.solve_attempt(b, nrhs, op, out, &opts));
-        }
+            let mut opts = self.opts.clone();
+            if mixed {
+                opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
+            }
+            let attempt = self.solve_attempt(b, nrhs, op, out, &opts);
+            if !(matches!(attempt, Err(LuError::NumericalBreakdown(_)))
+                || attempt.is_ok() && self.stats.backward_err > opts.ir_tol)
+            {
+                break attempt;
+            }
+            let retry = match (mixed, kind) {
+                (true, Symmetry::Exact | Symmetry::HermitianBlocks) => FactorPath::Double,
+                (true, _) | (false, Symmetry::Roundoff | Symmetry::HermitianBlocks) => {
+                    FactorPath::General
+                }
+                _ => break attempt,
+            };
+            self.mixed_solve_failed |= mixed;
+            if let Err(e) = self.factor_stored(Instant::now(), retry) {
+                break Err(e);
+            }
+        };
         if result.is_ok() {
             self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
         } else {

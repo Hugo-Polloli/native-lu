@@ -1,10 +1,13 @@
 //! Interleaved column updates for complex panels and triangular solves.
-use super::{SimdLevel, active_simd_level};
+use super::{
+    SimdLevel, active_simd_level,
+    z::{Coefficients as View, Stored},
+};
 use crate::C64 as Z;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn sub_wide(x: &[Z], y: &mut [Z], alpha: Z) {
+unsafe fn sub_wide<T: Stored>(x: View<'_, T>, y: &mut [Z], alpha: Z) {
     use std::arch::x86_64::*;
     let a = _mm512_set1_pd(alpha.re);
     let b = _mm512_set_pd(
@@ -15,17 +18,17 @@ unsafe fn sub_wide(x: &[Z], y: &mut [Z], alpha: Z) {
     for i in 0..x.len() / 4 {
         unsafe {
             let p = y.as_mut_ptr().add(4 * i).cast::<f64>();
-            let u = _mm512_loadu_pd(x.as_ptr().add(4 * i).cast());
+            let u = x.four(4 * i);
             let v = _mm512_fnmadd_pd(u, a, _mm512_loadu_pd(p));
             _mm512_storeu_pd(p, _mm512_fmadd_pd(_mm512_permute_pd::<0x55>(u), b, v));
         }
     }
     let i = x.len() / 4 * 4;
-    scalar(&x[i..], &mut y[i..], alpha);
+    scalar(x.slice(i..), &mut y[i..], alpha);
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn sub_avx2(x: &[Z], y: &mut [Z], alpha: Z) {
+unsafe fn sub_avx2<T: Stored>(x: View<'_, T>, y: &mut [Z], alpha: Z) {
     use std::arch::x86_64::*;
     let a = _mm256_set1_pd(alpha.re);
     let b = _mm256_set_pd(-alpha.im, alpha.im, -alpha.im, alpha.im);
@@ -33,25 +36,25 @@ unsafe fn sub_avx2(x: &[Z], y: &mut [Z], alpha: Z) {
         // SAFETY: as for sub_wide, in groups of two complex entries.
         unsafe {
             let p = y.as_mut_ptr().add(2 * i).cast::<f64>();
-            let u = _mm256_loadu_pd(x.as_ptr().add(2 * i).cast());
+            let u = x.pair(2 * i);
             let v = _mm256_fnmadd_pd(u, a, _mm256_loadu_pd(p));
             _mm256_storeu_pd(p, _mm256_fmadd_pd(_mm256_permute_pd::<5>(u), b, v));
         }
     }
     if x.len() % 2 != 0 {
         let i = x.len() - 1;
-        y[i] -= x[i] * alpha;
+        y[i] -= x.at(i) * alpha;
     }
 }
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn sub_neon(x: &[Z], y: &mut [Z], alpha: Z) {
+unsafe fn sub_neon<T: Stored>(x: View<'_, T>, y: &mut [Z], alpha: Z) {
     use std::arch::aarch64::*;
     for i in 0..x.len() / 2 {
         // SAFETY: vld2q/vst2q consume two consecutive repr(C) pairs.
         unsafe {
             let p = y.as_mut_ptr().add(2 * i).cast::<f64>();
-            let u = vld2q_f64(x.as_ptr().add(2 * i).cast());
+            let u = x.pair(2 * i);
             let v = vld2q_f64(p);
             let re = vfmaq_n_f64(vfmsq_n_f64(v.0, u.0, alpha.re), u.1, alpha.im);
             let im = vfmsq_n_f64(vfmsq_n_f64(v.1, u.1, alpha.re), u.0, alpha.im);
@@ -60,19 +63,23 @@ unsafe fn sub_neon(x: &[Z], y: &mut [Z], alpha: Z) {
     }
     if x.len() % 2 != 0 {
         let i = x.len() - 1;
-        y[i] -= x[i] * alpha;
+        y[i] -= x.at(i) * alpha;
     }
 }
 
 #[inline]
-fn scalar(x: &[Z], y: &mut [Z], alpha: Z) {
-    for (a, b) in x.iter().zip(y) {
-        *b -= *a * alpha
+fn scalar<T: Stored>(x: View<'_, T>, y: &mut [Z], alpha: Z) {
+    for (&a, b) in x.data.iter().zip(y) {
+        *b -= x.expand(a) * alpha
     }
 }
 
 #[inline]
 pub(super) fn sub(x: &[Z], y: &mut [Z], alpha: Z) {
+    sub_column(View::plain(x), y, alpha)
+}
+#[inline]
+pub(super) fn sub_column<T: Stored>(x: View<'_, T>, y: &mut [Z], alpha: Z) {
     assert_eq!(x.len(), y.len());
     if x.len() >= 8 {
         // SAFETY: active_simd_level checks all required CPU features.
@@ -93,7 +100,7 @@ pub(super) fn sub(x: &[Z], y: &mut [Z], alpha: Z) {
 // four columns. The lane order and rounding match consecutive sub_wide calls.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn panel_wide(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
+unsafe fn panel_wide<T: Stored>(a: View<'_, T>, ld: usize, x: &[Z], y: &mut [Z]) {
     use std::arch::x86_64::*;
     const K: usize = 4;
     const R: usize = 4;
@@ -116,7 +123,7 @@ unsafe fn panel_wide(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
             }
             for j in 0..K {
                 for r in 0..R {
-                    let u = _mm512_loadu_pd(a.as_ptr().add(j * ld + i + 4 * r).cast());
+                    let u = a.four(j * ld + i + 4 * r);
                     let v = _mm512_fnmadd_pd(u, re[j], acc[r]);
                     acc[r] = _mm512_fmadd_pd(_mm512_permute_pd::<0x55>(u), im[j], v);
                 }
@@ -131,18 +138,18 @@ unsafe fn panel_wide(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
         for j in 0..K {
             // SAFETY: the tail has the same length in both checked slices.
             unsafe {
-                sub_wide(&a[j * ld + i..j * ld + y.len()], &mut y[i..], x[j]);
+                sub_wide(a.slice(j * ld + i..j * ld + y.len()), &mut y[i..], x[j]);
             }
         }
     }
 }
 
 #[inline]
-pub(super) fn sub_many(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
+pub(super) fn sub_many<T: Stored>(a: View<'_, T>, ld: usize, x: &[Z], y: &mut [Z]) {
     if y.is_empty() || x.is_empty() {
         return;
     }
-    super::z::check(y.len(), x.len(), a, ld);
+    super::z::check(y.len(), x.len(), a.data, ld);
     let mut off = 0;
     #[cfg(target_arch = "x86_64")]
     if x.len() >= 4 && y.len() >= 16 && active_simd_level() == SimdLevel::Avx512 {
@@ -150,13 +157,13 @@ pub(super) fn sub_many(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
             // SAFETY: features selected above. The next four source columns
             // and weights are in range and cannot alias the destination.
             unsafe {
-                panel_wide(&a[off * ld..], ld, &x[off..], y);
+                panel_wide(a.slice(off * ld..), ld, &x[off..], y);
             }
             off += 4;
         }
     }
     while off < x.len() {
-        sub(&a[off * ld..off * ld + y.len()], y, x[off]);
+        sub_column(a.slice(off * ld..off * ld + y.len()), y, x[off]);
         off += 1;
     }
 }
@@ -166,7 +173,7 @@ pub(super) fn sub_many(a: &[Z], ld: usize, x: &[Z], y: &mut [Z]) {
 // walking the packed factor with a full leading-dimension stride.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn dot_wide(x: &[Z], y: &[Z]) -> Z {
+unsafe fn dot_wide<T: Stored>(x: View<'_, T>, y: &[Z]) -> Z {
     use std::arch::x86_64::*;
     let mut r = [_mm512_setzero_pd(); 2];
     let mut i = r;
@@ -176,7 +183,7 @@ unsafe fn dot_wide(x: &[Z], y: &[Z]) -> Z {
             // SAFETY: the two complete four-pair loads are in both slices.
             let (a, b) = unsafe {
                 (
-                    _mm512_loadu_pd(x.as_ptr().add(off + j * 4).cast()),
+                    x.four(off + j * 4),
                     _mm512_loadu_pd(y.as_ptr().add(off + j * 4).cast()),
                 )
             };
@@ -187,15 +194,18 @@ unsafe fn dot_wide(x: &[Z], y: &[Z]) -> Z {
     let re = _mm512_add_pd(r[0], r[1]);
     let im = _mm512_add_pd(i[0], i[1]);
     let re = _mm512_mask_sub_pd(re, 0xaa, _mm512_setzero_pd(), re);
-    Z::new(_mm512_reduce_add_pd(re), _mm512_reduce_add_pd(im)) + dot_scalar(&x[n..], &y[n..])
+    Z::new(_mm512_reduce_add_pd(re), _mm512_reduce_add_pd(im)) + dot_scalar(x.slice(n..), &y[n..])
 }
 #[inline]
-fn dot_scalar(x: &[Z], y: &[Z]) -> Z {
-    x.iter().zip(y).fold(Z::ZERO, |z, (&a, &b)| z + a * b)
+fn dot_scalar<T: Stored>(x: View<'_, T>, y: &[Z]) -> Z {
+    x.data
+        .iter()
+        .zip(y)
+        .fold(Z::ZERO, |z, (&a, &b)| z + x.expand(a) * b)
 }
 
 #[inline]
-pub(super) fn dot(x: &[Z], y: &[Z]) -> Z {
+pub(super) fn dot<T: Stored>(x: View<'_, T>, y: &[Z]) -> Z {
     assert_eq!(x.len(), y.len());
     #[cfg(target_arch = "x86_64")]
     if x.len() >= 16 && active_simd_level() == SimdLevel::Avx512 {
@@ -235,6 +245,78 @@ pub(super) fn divide(col: &mut [Z], pivot: Z) {
 mod tests {
     use super::*;
     #[test]
+    fn extreme_binary_scales_match_explicit_widening() {
+        use super::super::z::C32;
+        fn check<T: Stored>(a: &[T], exponent: i32) {
+            let scale = 2f64.powi(exponent);
+            let d = View::new(a, scale);
+            let wide: Vec<_> = a.iter().map(|&v| v.wide() * scale).collect();
+            let expected = View::plain(&wide);
+            let input: Vec<_> = (0..a.len()).map(|i| Z::new(1. + i as f64, 0.5)).collect();
+            let b = Z::new(1.25, -0.75);
+            let mut x = vec![Z::ZERO; a.len()];
+            let mut y = x.clone();
+            sub_column(d, &mut x, b);
+            sub_column(expected, &mut y, b);
+            assert_eq!(x, y);
+            assert_eq!(dot(d, &input), dot(expected, &input));
+            assert_eq!(dot_scalar(d, &input), dot_scalar(expected, &input));
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                x.fill(Z::ZERO);
+                y.fill(Z::ZERO);
+                // SAFETY: checked AVX2 and FMA. x and y span the entire view.
+                unsafe {
+                    sub_avx2(d, &mut x, b);
+                    sub_avx2(expected, &mut y, b);
+                }
+                assert_eq!(x, y);
+            }
+        }
+        let edge = [
+            -0.0,
+            f32::from_bits(1),
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            -0.3125,
+        ];
+        let r: [f32; 19] = std::array::from_fn(|i| edge[i % 5]);
+        let z = r.map(|v| C32::narrow(Z::new(v as f64, -v as f64)));
+        for exp in [-768, 768] {
+            check(&r, exp);
+            check(&z, exp + 44);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn compact_avx2_pairs_include_the_unpadded_tail() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        fn run<T: Stored>(a: &[T], scale: f64) {
+            let view = View::new(a, scale);
+            let wide: Vec<_> = a.iter().map(|&v| view.expand(v)).collect();
+            let b = Z::new(1.25, -0.75);
+            let mut x = vec![Z::new(0.125, 0.0625); a.len()];
+            let mut y = x.clone();
+            // SAFETY: checked AVX2 and FMA, all slices have equal length.
+            unsafe {
+                sub_avx2(view, &mut x, b);
+                sub_avx2(View::plain(&wide), &mut y, b);
+            }
+            assert_eq!(x, y);
+        }
+        let a = [0.25f32, 1., -2., -4.5, 8., -10.5, 1.25];
+        let z = a.map(|v| super::super::z::C32::narrow(Z::new(v as f64, -2. * v as f64)));
+        for len in [6, 7] {
+            run(&a[..len], 2f64.powi(20));
+            run(&a.map(f64::from)[..len], 1.);
+            run(&z[..len], 2f64.powi(-12));
+        }
+    }
+
+    #[test]
     fn fused_updates_match_individual_columns_on_exact_footprints() {
         let sample = |i: usize| Z::new((i as f64 + 0.1).sin(), (i as f64 * 0.75).cos());
         for rows in [1, 3, 7, 8, 15, 16, 17, 25, 32, 63, 130, 513] {
@@ -247,7 +329,7 @@ mod tests {
                 for j in 0..cols {
                     sub(&a[j * ld..j * ld + rows], &mut expected, x[j]);
                 }
-                sub_many(&a, ld, &x, &mut actual);
+                sub_many(View::plain(&a), ld, &x, &mut actual);
                 assert_eq!(expected, actual, "{rows} x {cols}");
             }
         }

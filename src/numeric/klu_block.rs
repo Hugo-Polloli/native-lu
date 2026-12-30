@@ -16,13 +16,13 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::matrix::CscMatrix;
 use crate::numeric::gp_lu::{
-    GpFactors, GpPivotPolicy, GpWorkspace, RefactorOutcome, gp_factor_into, refactor_same_pivots,
-    strict_singular_rel_tol,
+    GpFactors, GpPivotPolicy, GpWorkspace, RefactorOutcome, default_refactor_tol, gp_factor_into,
+    refactor_with_policy, strict_singular_rel_tol,
 };
 use crate::ordering::btf::{BtfBlock, BtfExtractedBlocks};
 use crate::ordering::compute_ordering;
@@ -373,31 +373,26 @@ pub fn klu_plan_blocks(
     let mut non_singleton_ids = Vec::new();
     let mut non_singleton_weights = Vec::new();
     let mut task_dense_meta = Vec::new();
-    let mut total_dense_lu = 0usize;
-    let mut total_dense_ipiv = 0usize;
+    let mut layout = BlockLayout::default();
     let mut total_non_singleton_work = 0.0f64;
     let mut max_gp_block_dim = 0usize;
     let mut ord_tasks: Vec<usize> = Vec::new();
     let mut ord_weights: Vec<f64> = Vec::new();
 
-    for blk in &extracted.blocks {
-        if let BtfBlock::Block {
-            block_id, matrix, ..
-        } = blk
-        {
+    for (block_id, blk) in extracted.blocks.iter().enumerate() {
+        if let BtfBlock::Block { matrix, .. } = blk {
             let dim = matrix.n_cols;
             let task_idx = non_singleton_ids.len();
             let w = estimate_block_weight(matrix, small_limit);
-            non_singleton_ids.push(*block_id);
+            non_singleton_ids.push(block_id);
             non_singleton_weights.push(w);
             total_non_singleton_work += w;
             if dim <= small_limit {
                 task_dense_meta.push(Some(DenseTaskMeta {
-                    lu_offset: total_dense_lu,
-                    ipiv_offset: total_dense_ipiv,
+                    lu_offset: layout.lu,
+                    ipiv_offset: layout.piv,
                 }));
-                total_dense_lu += dim * dim;
-                total_dense_ipiv += dim;
+                layout.reserve(dim).expect("BTF dense layout overflow");
             } else {
                 task_dense_meta.push(None);
                 if dim > max_gp_block_dim {
@@ -452,8 +447,8 @@ pub fn klu_plan_blocks(
         non_singleton_ids,
         non_singleton_weights,
         total_non_singleton_work,
-        total_dense_lu,
-        total_dense_ipiv,
+        total_dense_lu: layout.lu,
+        total_dense_ipiv: layout.piv,
         max_gp_block_dim,
     }
 }
@@ -555,6 +550,58 @@ pub fn scatter_csc_to_dense_col_major(mat: &CscMatrix, dst: &mut [f64]) -> f64 {
     max_a
 }
 
+#[inline]
+fn replace_tiny(v: f64, floor: f64, count: &mut usize) -> f64 {
+    if v.abs() < floor {
+        *count += 1;
+        floor.copysign(v)
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn singleton(
+    value: f64,
+    block_id: usize,
+    floor: f64,
+    count: &mut usize,
+) -> Result<BlockFactor, LuError> {
+    if !value.is_finite() {
+        return Err(LuError::NumericalBreakdown(format!(
+            "non-finite 1x1 BTF singleton block {block_id}: {value}"
+        )));
+    }
+    let val = replace_tiny(value, floor, count);
+    let inv = 1. / val;
+    if val == 0. || !inv.is_finite() {
+        return Err(LuError::Singular(format!(
+            "singular 1x1 BTF singleton block {block_id}: {val:e}"
+        )));
+    }
+    Ok(BlockFactor::Singleton { val, inv })
+}
+
+fn singleton_threshold(blocks: &[BtfBlock], opts: &LuOptions) -> Result<f64, LuError> {
+    opts.validate()?;
+    // Avoid reading every non-singleton value twice in strict mode.
+    if opts.small_pivot_tol == 0. {
+        return Ok(0.);
+    }
+    let mut peak = 0.0_f64;
+    for block in blocks {
+        match block {
+            BtfBlock::Singleton { value, .. } => peak = peak.max(value.abs()),
+            BtfBlock::Block { matrix, .. } => {
+                for &v in &matrix.values {
+                    peak = peak.max(v.abs());
+                }
+            }
+        }
+    }
+    super::perturbation_floor(opts.small_pivot_tol, peak)
+}
+
 /// In-place col-major partial-pivoting LU factorization (`P * B = L * U`) for a dense
 /// `dim x dim` block (`dim >= 1`).
 ///
@@ -572,7 +619,7 @@ pub fn factor_dense_col_major(
     debug_assert_eq!(lu.len(), dim * dim);
     debug_assert_eq!(ipiv.len(), dim);
 
-    let tiny_thresh = small_pivot_tol * max_a_abs;
+    let tiny_thresh = super::perturbation_floor(small_pivot_tol, max_a_abs)?;
     let strict_rel_tol = if small_pivot_tol == 0.0 {
         strict_singular_rel_tol(dim)
     } else {
@@ -583,13 +630,17 @@ pub fn factor_dense_col_major(
         return Ok((0, 0.0));
     }
     if dim == 1 {
-        let v = lu[0];
+        let mut tiny = 0;
+        let v = replace_tiny(lu[0], tiny_thresh, &mut tiny);
+        lu[0] = v;
         let inv = 1.0 / v;
         if !v.is_finite() || !inv.is_finite() || v == 0.0 {
-            return Err(LuError::Singular(format!("singular 1x1 dense block: {v:e}")));
+            return Err(LuError::Singular(format!(
+                "singular 1x1 dense block: {v:e}"
+            )));
         }
         ipiv[0] = 0;
-        return Ok((usize::from(v.abs() < tiny_thresh), 1.0));
+        return Ok((tiny, 1.0));
     }
     if dim == 2 {
         // Unrolled 2x2 col-major partial-pivoting LU:
@@ -613,21 +664,19 @@ pub fn factor_dense_col_major(
             ipiv[0] = 0;
         }
         ipiv[1] = 1;
-        let u00 = lu[0];
+        let u00 = replace_tiny(lu[0], tiny_thresh, &mut tiny);
+        lu[0] = u00;
         let inv0 = 1.0 / u00;
         if u00 == 0.0 || !inv0.is_finite() {
             return Err(LuError::Singular(format!(
                 "singular 2x2 dense block (piv 0 = {u00:e})"
             )));
         }
-        if u00.abs() < tiny_thresh {
-            tiny += 1;
-        }
         let l10 = lu[1] * inv0;
         lu[1] = l10;
         let prod = l10 * lu[2];
         let u11_mag = lu[3].abs().max(prod.abs());
-        let u11 = lu[3] - prod;
+        let u11 = replace_tiny(lu[3] - prod, tiny_thresh, &mut tiny);
         lu[3] = u11;
         let inv1 = 1.0 / u11;
         if !u11.is_finite() {
@@ -640,9 +689,6 @@ pub fn factor_dense_col_major(
             return Err(LuError::Singular(format!(
                 "singular 2x2 dense block (piv 1 = {u11:e})"
             )));
-        }
-        if u11.abs() < tiny_thresh {
-            tiny += 1;
         }
         return Ok((tiny, 4.0));
     }
@@ -696,7 +742,8 @@ pub fn factor_dense_col_major(
             }
         }
 
-        let piv = lu[col_k_base + piv_row];
+        let piv = replace_tiny(lu[col_k_base + piv_row], tiny_thresh, &mut tiny_pivots);
+        lu[col_k_base + piv_row] = piv;
         let inv_piv = 1.0 / piv;
         let piv_cancelled =
             strict_rel_tol > 0.0 && max_val <= strict_rel_tol * entry_mag[col_k_base + piv_row];
@@ -704,9 +751,6 @@ pub fn factor_dense_col_major(
             return Err(LuError::Singular(format!(
                 "singular dense block ({dim}x{dim}) at pivot {k}: {piv:e}"
             )));
-        }
-        if max_val < tiny_thresh {
-            tiny_pivots += 1;
         }
 
         ipiv[k] = piv_row as u16;
@@ -868,6 +912,12 @@ pub fn equilibrate_and_factor_dense_col_major(
         let rm = row_scale[i];
         let inv = 1.0 / rm;
         if rm == 0.0 || !inv.is_finite() {
+            if small_pivot_tol > 0. {
+                // A zero row has no natural scale. Leave it unscaled and
+                // let the dense kernel perturb and count the pivot once.
+                row_scale[i] = if rm == 0. { 1. } else { f64::MAX };
+                continue;
+            }
             return Err(LuError::Singular(format!(
                 "zero or non-invertible row {i} in dense block ({dim}x{dim}): row_max={rm:e}"
             )));
@@ -1020,7 +1070,7 @@ impl<'a, T> DisjointSlice<'a, T> {
     /// Caller must ensure `[offset..offset + count]` does not alias any other active borrow.
     #[inline]
     unsafe fn range_mut(&self, offset: usize, count: usize) -> &mut [T] {
-        debug_assert!(offset + count <= self.len);
+        assert!(offset <= self.len && count <= self.len - offset);
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), count) }
     }
 
@@ -1028,7 +1078,7 @@ impl<'a, T> DisjointSlice<'a, T> {
     /// Caller must ensure no other thread concurrently accesses `idx`.
     #[inline]
     unsafe fn get_mut(&self, idx: usize) -> &mut T {
-        debug_assert!(idx < self.len);
+        assert!(idx < self.len);
         unsafe { &mut *self.ptr.add(idx) }
     }
 }
@@ -1063,6 +1113,66 @@ impl<T> DisjointSlots<T> {
 // ============================================================================
 // BTF Block Factorization Orchestrator
 // ============================================================================
+
+#[cold]
+fn invalid_tasks() -> LuError {
+    LuError::InvalidMatrix(
+        "BTF block tasks or dense arena offsets do not match the extracted blocks".into(),
+    )
+}
+
+// Plans, extracted blocks and dense descriptors are publicly editable.
+// Verify the task order and exact arena partition in the singleton pass,
+// before any raw pointers are shared with workers.
+#[derive(Default)]
+struct BlockLayout {
+    next: usize,
+    lu: usize,
+    piv: usize,
+}
+impl BlockLayout {
+    fn consume(
+        &mut self,
+        ids: &[usize],
+        id: usize,
+        matrix: &CscMatrix,
+        dense: Option<DenseBlockRef>,
+    ) -> Result<(), LuError> {
+        let dim = matrix.n_cols;
+        if ids.get(self.next) != Some(&id) || dim < 2 || dim != matrix.n_rows {
+            return Err(invalid_tasks());
+        }
+        self.next += 1;
+        if let Some(d) = dense {
+            if d.dim != dim
+                || dim > u16::MAX as usize
+                || d.lu_offset != self.lu
+                || d.ipiv_offset != self.piv
+            {
+                return Err(invalid_tasks());
+            }
+            self.reserve(dim)?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, dim: usize) -> Result<(), LuError> {
+        self.lu = self
+            .lu
+            .checked_add(dim.checked_mul(dim).ok_or_else(invalid_tasks)?)
+            .ok_or_else(invalid_tasks)?;
+        self.piv = self.piv.checked_add(dim).ok_or_else(invalid_tasks)?;
+        Ok(())
+    }
+
+    fn finish(self, tasks: usize, lu: usize, piv: usize) -> Result<(), LuError> {
+        if self.next == tasks && self.lu == lu && self.piv == piv {
+            Ok(())
+        } else {
+            Err(invalid_tasks())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct DenseTaskMeta {
@@ -1215,27 +1325,7 @@ pub fn klu_factor_blocks(
         max_block_size: extracted.max_block_size,
     };
 
-    // Global max |entry| for consistent tiny-pivot accounting across singletons and blocks.
-    let mut global_max_a = 0.0f64;
-    for blk in &extracted.blocks {
-        match blk {
-            BtfBlock::Singleton { value, .. } => {
-                let av = value.abs();
-                if av > global_max_a {
-                    global_max_a = av;
-                }
-            }
-            BtfBlock::Block { matrix, .. } => {
-                for &v in &matrix.values {
-                    let av = v.abs();
-                    if av > global_max_a {
-                        global_max_a = av;
-                    }
-                }
-            }
-        }
-    }
-    let tiny_thresh = opts.small_pivot_tol * global_max_a;
+    let tiny_thresh = singleton_threshold(&extracted.blocks, opts)?;
 
     // Pass 1: Classify blocks, factor all 1x1 singletons in one tight pass, and pre-size
     // the flat dense LU arena so zero per-block heap allocations occur during factorization.
@@ -1243,50 +1333,44 @@ pub fn klu_factor_blocks(
     let mut non_singleton_ids: Vec<usize> = Vec::new();
     let mut dense_meta: Vec<Option<DenseTaskMeta>> = Vec::new();
     let mut weights: Vec<f64> = Vec::new();
-    let mut total_dense_lu = 0usize;
-    let mut total_dense_ipiv = 0usize;
+    let mut layout = BlockLayout::default();
     let mut total_non_singleton_work = 0.0f64;
     let mut singleton_tiny = 0usize;
     let mut singleton_count = 0usize;
 
-    for blk in &extracted.blocks {
+    for (id, blk) in extracted.blocks.iter().enumerate() {
+        if blk.block_id() != id {
+            return Err(invalid_tasks());
+        }
         match blk {
             BtfBlock::Singleton {
                 block_id, value, ..
             } => {
-                let v = *value;
-                let inv = 1.0 / v;
-                if !v.is_finite() {
-                    return Err(LuError::NumericalBreakdown(format!(
-                        "non-finite 1x1 BTF singleton block {block_id}: {v}"
-                    )));
-                }
-                if v == 0.0 || !inv.is_finite() {
-                    return Err(LuError::Singular(format!(
-                        "singular 1x1 BTF singleton block {block_id}: {v:e}"
-                    )));
-                }
-                if v.abs() < tiny_thresh {
-                    singleton_tiny += 1;
-                }
-                block_slots[*block_id] = Some(BlockFactor::Singleton { val: v, inv });
+                block_slots[*block_id] = Some(singleton(
+                    *value,
+                    *block_id,
+                    tiny_thresh,
+                    &mut singleton_tiny,
+                )?);
                 singleton_count += 1;
             }
             BtfBlock::Block {
                 block_id, matrix, ..
             } => {
                 let dim = matrix.n_cols;
+                if dim < 2 || dim != matrix.n_rows {
+                    return Err(invalid_tasks());
+                }
                 let w = estimate_block_weight(matrix, small_limit);
                 non_singleton_ids.push(*block_id);
                 weights.push(w);
                 total_non_singleton_work += w;
                 if dim <= small_limit {
                     dense_meta.push(Some(DenseTaskMeta {
-                        lu_offset: total_dense_lu,
-                        ipiv_offset: total_dense_ipiv,
+                        lu_offset: layout.lu,
+                        ipiv_offset: layout.piv,
                     }));
-                    total_dense_lu += dim * dim;
-                    total_dense_ipiv += dim;
+                    layout.reserve(dim)?;
                 } else {
                     dense_meta.push(None);
                 }
@@ -1294,9 +1378,9 @@ pub fn klu_factor_blocks(
         }
     }
 
-    let mut dense_lu_arena = vec![0.0f64; total_dense_lu];
-    let mut dense_ipiv_arena = vec![0u16; total_dense_ipiv];
-    let mut dense_row_scale_arena = vec![1.0f64; total_dense_ipiv];
+    let mut dense_lu_arena = vec![0.0f64; layout.lu];
+    let mut dense_ipiv_arena = vec![0u16; layout.piv];
+    let mut dense_row_scale_arena = vec![1.0f64; layout.piv];
 
     // Pass 2: Factor all non-singleton blocks in parallel via DagPool::parallel_for_weighted.
     ws.ensure_threads(pool.num_threads());
@@ -1388,7 +1472,7 @@ pub fn klu_factor_blocks(
                         matrix,
                         col_perm.as_deref(),
                         opts,
-                        GpPivotPolicy::Strict,
+                        GpPivotPolicy::configured(opts),
                         &mut gp_ws,
                         &mut gp_factors,
                     )
@@ -1562,58 +1646,55 @@ pub fn klu_factor_with_plan(
     };
 
     let num_blocks = extracted.blocks.len();
-    let mut global_max_a = 0.0f64;
-    for blk in &extracted.blocks {
-        match blk {
-            BtfBlock::Singleton { value, .. } => {
-                let av = value.abs();
-                if av > global_max_a {
-                    global_max_a = av;
-                }
-            }
-            BtfBlock::Block { matrix, .. } => {
-                for &v in &matrix.values {
-                    let av = v.abs();
-                    if av > global_max_a {
-                        global_max_a = av;
-                    }
-                }
-            }
-        }
-    }
-    let tiny_thresh = opts.small_pivot_tol * global_max_a;
+    let tiny_thresh = singleton_threshold(&extracted.blocks, opts)?;
 
     // Pass 1: Factor singletons in one tight pass directly into the final `blocks` vector;
     // non-singleton slots hold a cheap placeholder until pass 2 overwrites them.
     let mut blocks: Vec<BlockFactor> = Vec::with_capacity(num_blocks);
     let mut singleton_tiny = 0usize;
     let mut singleton_count = 0usize;
-    for blk in &extracted.blocks {
+    let count = plan.non_singleton_ids.len();
+    if plan.task_dense_meta.len() != count
+        || plan.task_col_perms.len() != count
+        || plan.non_singleton_weights.len() != count
+        || plan.task_mf_est_flops.len() != count
+    {
+        return Err(invalid_tasks());
+    }
+    let mut layout = BlockLayout::default();
+    for (id, blk) in extracted.blocks.iter().enumerate() {
+        if blk.block_id() != id {
+            return Err(invalid_tasks());
+        }
         match blk {
             BtfBlock::Singleton {
                 block_id, value, ..
             } => {
-                let v = *value;
-                let inv = 1.0 / v;
-                if !v.is_finite() {
-                    return Err(LuError::NumericalBreakdown(format!(
-                        "non-finite 1x1 BTF singleton block {block_id}: {v}"
-                    )));
-                }
-                if v == 0.0 || !inv.is_finite() {
-                    return Err(LuError::Singular(format!(
-                        "singular 1x1 BTF singleton block {block_id}: {v:e}"
-                    )));
-                }
-                if v.abs() < tiny_thresh {
-                    singleton_tiny += 1;
-                }
-                blocks.push(BlockFactor::Singleton { val: v, inv });
+                blocks.push(singleton(
+                    *value,
+                    *block_id,
+                    tiny_thresh,
+                    &mut singleton_tiny,
+                )?);
                 singleton_count += 1;
             }
-            BtfBlock::Block { .. } => blocks.push(BlockFactor::Singleton { val: 0.0, inv: 0.0 }),
+            BtfBlock::Block { matrix, .. } => {
+                let dref = plan
+                    .task_dense_meta
+                    .get(layout.next)
+                    .ok_or_else(invalid_tasks)?
+                    .map(|m| DenseBlockRef {
+                        dim: matrix.n_cols,
+                        lu_offset: m.lu_offset,
+                        ipiv_offset: m.ipiv_offset,
+                    });
+                layout.consume(&plan.non_singleton_ids, id, matrix, dref)?;
+                blocks.push(BlockFactor::Singleton { val: 0., inv: 0. });
+            }
         }
     }
+
+    layout.finish(count, plan.total_dense_lu, plan.total_dense_ipiv)?;
 
     // Pass 2: Factor non-singleton blocks using pre-computed dense offsets and col_perms.
     let mut dense_lu_arena = vec![0.0f64; plan.total_dense_lu];
@@ -1632,7 +1713,7 @@ pub fn klu_factor_with_plan(
         let dense_rscale_view = DisjointSlice::new(&mut dense_row_scale_arena);
         let blocks_view = DisjointSlice::new(&mut blocks);
         let stats_view = DisjointSlice::new(&mut task_stats);
-        let policy = GpPivotPolicy::Strict;
+        let policy = GpPivotPolicy::configured(opts);
 
         let run_task = |task_idx: usize| {
             if aborted.load(Ordering::Acquire) {
@@ -1889,58 +1970,54 @@ impl KluBlockFactors {
         }
         self.usable = false;
 
-        let mut global_max_a = 0.0f64;
-        for blk in &self.extracted.blocks {
-            match blk {
-                BtfBlock::Singleton { value, .. } => {
-                    let av = value.abs();
-                    if av > global_max_a {
-                        global_max_a = av;
-                    }
-                }
-                BtfBlock::Block { matrix, .. } => {
-                    for &v in &matrix.values {
-                        let av = v.abs();
-                        if av > global_max_a {
-                            global_max_a = av;
-                        }
-                    }
-                }
-            }
+        if self.blocks.len() != self.extracted.blocks.len()
+            || self.dense_ipiv_arena.len() != self.dense_row_scale_arena.len()
+        {
+            return Err(invalid_tasks());
         }
-        let tiny_thresh = opts.small_pivot_tol * global_max_a;
+        let mut layout = BlockLayout::default();
+        let tiny_thresh = singleton_threshold(&self.extracted.blocks, opts)?;
 
         // Pass 1: Re-factor singletons inline (zero allocations).
         let mut singletons_refactored = 0usize;
         let mut singleton_tiny = 0usize;
 
         for (block_id, blk) in self.extracted.blocks.iter().enumerate() {
-            if let BtfBlock::Singleton { value, .. } = blk {
-                let v = *value;
-                let inv = 1.0 / v;
-                if !v.is_finite() {
-                    return Err(LuError::NumericalBreakdown(format!(
-                        "non-finite 1x1 BTF singleton block {block_id} on refactor: {v}"
-                    )));
-                }
-                if v == 0.0 || !inv.is_finite() {
-                    return Err(LuError::Singular(format!(
-                        "singular 1x1 BTF singleton block {block_id} on refactor: {v:e}"
-                    )));
-                }
-                if v.abs() < tiny_thresh {
-                    singleton_tiny += 1;
-                }
-                self.blocks[block_id] = BlockFactor::Singleton { val: v, inv };
+            if blk.block_id() != block_id {
+                return Err(invalid_tasks());
+            }
+            if let BtfBlock::Block { matrix, .. } = blk {
+                let dref = match &self.blocks[block_id] {
+                    BlockFactor::Dense(d) => Some(*d),
+                    BlockFactor::Singleton { .. } => return Err(invalid_tasks()),
+                    _ => None,
+                };
+                layout.consume(&self.non_singleton_ids, block_id, matrix, dref)?;
+            } else if let BtfBlock::Singleton { value, .. } = blk {
+                self.blocks[block_id] =
+                    singleton(*value, block_id, tiny_thresh, &mut singleton_tiny)?;
                 singletons_refactored += 1;
             }
         }
+
+        layout.finish(
+            self.non_singleton_ids.len(),
+            self.dense_lu_arena.len(),
+            self.dense_ipiv_arena.len(),
+        )?;
 
         // Pass 2: Parallel in-place refactorization of all non-singleton blocks (zero allocations).
         ws.ensure_threads(pool.num_threads());
         let num_tasks = self.non_singleton_ids.len();
         let non_singleton_ids = &self.non_singleton_ids;
         let weights = &self.non_singleton_weights;
+        let mf_eligible: Vec<bool> = non_singleton_ids
+            .iter()
+            .map(|&id| match &self.blocks[id] {
+                BlockFactor::Multifrontal(mf) => mf_can_use_workers(mf.symbolic_est_flops()),
+                _ => false,
+            })
+            .collect();
         let block_slots = DisjointSlice::new(&mut self.blocks);
         let dense_lu_view = DisjointSlice::new(&mut self.dense_lu_arena);
         let dense_ipiv_view = DisjointSlice::new(&mut self.dense_ipiv_arena);
@@ -1996,7 +2073,14 @@ impl KluBlockFactors {
                     let mut gp_ws = ws.gp_workspaces[tid]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    match refactor_same_pivots(matrix, gp, opts, &mut gp_ws) {
+                    match refactor_with_policy(
+                        matrix,
+                        gp,
+                        opts,
+                        default_refactor_tol(opts),
+                        GpPivotPolicy::configured(opts),
+                        &mut gp_ws,
+                    ) {
                         Ok(RefactorOutcome::ReusedPivots) => {
                             gp_reused.fetch_add(1, Ordering::Relaxed);
                             Ok(())
@@ -2027,18 +2111,6 @@ impl KluBlockFactors {
                 }
             }
         };
-
-        // Precompute MF eligibility before mutable `block_slots` borrow is used in `run_task`.
-        let mf_eligible: Vec<bool> = (0..num_tasks)
-            .map(|task_idx| {
-                let block_id = non_singleton_ids[task_idx];
-                // SAFETY: `self.blocks` is not mutated until `dispatch_btf_tasks` invokes `run_task`.
-                match unsafe { &*block_slots.get_mut(block_id) } {
-                    BlockFactor::Multifrontal(mf) => mf_can_use_workers(mf.symbolic_est_flops()),
-                    _ => false,
-                }
-            })
-            .collect();
 
         dispatch_btf_tasks(
             num_tasks,
@@ -2337,6 +2409,155 @@ mod tests {
                 "dense dim={dim} transpose berr={:e}",
                 at.backward_error(&xt, &bt)
             );
+        }
+    }
+
+    #[test]
+    fn edited_block_plans_cannot_overlap_parallel_outputs() {
+        let a = CscMatrix::from_triplets(
+            4,
+            4,
+            &[0, 1, 0, 1, 2, 3, 2, 3],
+            &[0, 0, 1, 1, 2, 2, 3, 3],
+            &[4., 1., 1., 3., 5., 1., 2., 6.],
+        )
+        .unwrap();
+        let opts = LuOptions {
+            btf_small_block_limit: 8,
+            num_threads: 2,
+            ..Default::default()
+        };
+        let btf = btf_decompose(&a, None).unwrap();
+        let pool = DagPool::new(2);
+        let mut ws = KluWorkspace::with_threads(2);
+        let extract = || extract_btf_blocks_scaled(&a, &btf, &[1.; 4], &[1.; 4], 8).unwrap();
+        let mut plan = klu_plan_blocks(extract(), &opts, &pool, None);
+        assert_eq!(plan.non_singleton_ids, [0, 1]);
+        let mut run = |p: &KluBlockPlan| {
+            klu_factor_with_plan(p, None, vec![], vec![], &opts, &pool, None, &mut ws)
+        };
+        plan.non_singleton_ids[1] = 0;
+        assert!(run(&plan).is_err());
+        plan.non_singleton_ids[1] = 1;
+        plan.total_dense_lu -= 1;
+        assert!(run(&plan).is_err());
+        plan.total_dense_lu += 1;
+        let mut factors = run(&plan).unwrap();
+        let BlockFactor::Dense(second) = &mut factors.blocks[1] else {
+            panic!()
+        };
+        let old = *second;
+        second.ipiv_offset = 0;
+        assert!(
+            factors
+                .refactor_values(&a.values, &opts, &pool, &mut ws)
+                .is_err()
+        );
+        assert!(factors.check_factored().is_err());
+        factors.blocks[1] = BlockFactor::Dense(old);
+        factors
+            .refactor_values(&a.values, &opts, &pool, &mut ws)
+            .unwrap();
+        assert!(factors.check_factored().is_ok());
+
+        let mut malformed = extract();
+        let BtfBlock::Block { block_id, .. } = &mut malformed.blocks[1] else {
+            panic!()
+        };
+        *block_id = 0;
+        let hooks = KluFactorHooks {
+            col_order: None,
+            large_block: None,
+        };
+        assert!(
+            klu_factor_blocks(malformed, vec![], vec![], &opts, &pool, &hooks, &mut ws).is_err()
+        );
+    }
+
+    #[test]
+    fn perturbation_reaches_singletons_dense_and_sparse_blocks() {
+        // Four independent blocks. The singleton is nonzero but tiny.
+        // Each cycle I - P has exactly one null direction.
+        let mut r = vec![0];
+        let mut c = vec![0];
+        let mut v = vec![1e-14];
+        let mut off = 1;
+        for size in [2, 3, 70] {
+            for j in 0..size {
+                r.extend([off + j, off + (j + 1) % size]);
+                c.extend([off + j; 2]);
+                v.extend([1., -1.]);
+            }
+            off += size;
+        }
+        let a = CscMatrix::from_triplets(off, off, &r, &c, &v).unwrap();
+        let opts = LuOptions {
+            small_pivot_tol: 1e-8,
+            btf_small_block_limit: 8,
+            num_threads: 2,
+            ..Default::default()
+        };
+        let btf = btf_decompose(&a, None).unwrap();
+        assert_eq!(btf.num_blocks, 4);
+        let pool = DagPool::new(2);
+        let mut ws = KluWorkspace::with_threads(2);
+        let scales = vec![1.; off];
+        let extract = || {
+            extract_btf_blocks_scaled(&a, &btf, &scales, &scales, opts.btf_small_block_limit)
+                .unwrap()
+        };
+        let plan = klu_plan_blocks(extract(), &opts, &pool, None);
+        let hooks = KluFactorHooks {
+            col_order: None,
+            large_block: None,
+        };
+        let direct = klu_factor_blocks(
+            extract(),
+            scales.clone(),
+            scales.clone(),
+            &opts,
+            &pool,
+            &hooks,
+            &mut ws,
+        )
+        .unwrap();
+        let planned = klu_factor_with_plan(
+            &plan,
+            None,
+            scales.clone(),
+            scales.clone(),
+            &opts,
+            &pool,
+            None,
+            &mut ws,
+        )
+        .unwrap();
+        for mut f in [direct, planned] {
+            for step in 0..2 {
+                if step != 0 {
+                    f.refactor_values(&a.values, &opts, &pool, &mut ws).unwrap();
+                }
+                assert_eq!(f.stats.tiny_pivots, 4);
+                assert!(f.blocks.iter().any(|b|matches!(b,BlockFactor::Singleton{val,..} if val.abs()==opts.small_pivot_tol)));
+                assert!(
+                    f.blocks
+                        .iter()
+                        .any(|b| matches!(b,BlockFactor::SparseGp(gp) if gp.tiny_pivots==1))
+                );
+                assert!(f.dense_lu_arena.iter().all(|v| v.is_finite()));
+            }
+            assert!(matches!(
+                f.refactor_values(
+                    &a.values,
+                    &LuOptions {
+                        small_pivot_tol: 0.,
+                        ..opts.clone()
+                    },
+                    &pool,
+                    &mut ws
+                ),
+                Err(LuError::Singular(_))
+            ));
         }
     }
 

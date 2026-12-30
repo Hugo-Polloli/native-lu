@@ -113,7 +113,9 @@ fn eliminate_interval(
     idx: &[usize],
     limit: usize,
     range: std::ops::Range<usize>,
-) -> (Components, Vec<usize>) {
+    graph: &mut Components,
+    prefix: &mut Vec<usize>,
+) {
     let n = ptr.len() - 1;
     let degree = |v: usize| ptr[v + 1] - ptr[v];
     let mut bucket = [0; MAX_DEGREE + 1];
@@ -137,13 +139,6 @@ fn eliminate_interval(
             bucket[d] += 1;
         }
     }
-    let mut graph = Components::new(
-        range.start,
-        range.len(),
-        n,
-        ptr[range.end] - ptr[range.start],
-    );
-    let mut prefix = Vec::with_capacity(order.len());
     for j in order {
         let u = j as usize;
         let ns = &idx[ptr[u]..ptr[u + 1]];
@@ -159,10 +154,53 @@ fn eliminate_interval(
             prefix.push(u);
         }
     }
-    if range.len() < n {
-        graph.mark = Vec::new();
+}
+
+// The interior pass leaves one end of each cut edge active. Once the
+// intervals are joined these vertices can be eliminated against the
+// exact component boundaries, including boundaries from other workers.
+// A large remainder benefits from recomputing the current degrees. On
+// a small remainder the original degree suffices for ordering the queue.
+// In both cases the live degree is checked at the time of elimination.
+fn finish_boundary(
+    ptr: &[usize],
+    idx: &[usize],
+    limit: usize,
+    graph: &mut Components,
+    prefix: &mut Vec<usize>,
+) {
+    let n = ptr.len() - 1;
+    let live_degree = n - prefix.len() > n / 16;
+    let mut buckets: [Vec<u32>; MAX_DEGREE + 1] = std::array::from_fn(|_| Vec::new());
+    graph.mark.fill(0);
+    for u in 0..n {
+        if graph.parent[u] != EMPTY_U32 {
+            continue;
+        }
+        let ns = &idx[ptr[u]..ptr[u + 1]];
+        if ns.len() > MAX_DEGREE {
+            continue;
+        }
+        let degree = if live_degree {
+            if !graph.gather::<false>(u, ns, limit) {
+                continue;
+            }
+            graph.adjacent.len()
+        } else {
+            ns.len()
+        };
+        buckets[degree].push(u as u32);
     }
-    (graph, prefix)
+    if live_degree {
+        graph.mark.fill(0);
+    }
+    for u in buckets.into_iter().flatten() {
+        let u = u as usize;
+        if graph.gather::<true>(u, &idx[ptr[u]..ptr[u + 1]], limit) {
+            graph.eliminate(u);
+            prefix.push(u);
+        }
+    }
 }
 
 fn reduce(
@@ -178,41 +216,53 @@ fn reduce(
     }
     let width = n.div_ceil(intervals);
     let count = n.div_ceil(width);
-    let (mut graph, prefix) = if count == 1 {
-        eliminate_interval(ptr, idx, limit, 0..n)
-    } else {
-        let mut parts: Vec<_> = (0..count).map(|_| None).collect();
-        let process = |i: usize| {
-            let lo = i * width;
-            eliminate_interval(ptr, idx, limit, lo..(lo + width).min(n))
-        };
-        if let Some(pool) = pool {
-            for_chunks_mut(pool, &mut parts, 1, |i, part| part[0] = Some(process(i)));
-        } else {
-            for (i, p) in parts.iter_mut().enumerate() {
-                *p = Some(process(i));
-            }
-        }
-        let mut prefix = Vec::with_capacity(n);
-        let mut graph = Components::new(0, 0, n, 0);
-        graph.parent.reserve_exact(n);
-        graph.offset.reserve_exact(n);
-        graph
-            .edges
-            .reserve_exact(parts.iter().flatten().map(|(p, _)| p.edges.len()).sum());
-        for (mut part, order) in parts.into_iter().flatten() {
-            let start = graph.edges.len();
-            graph.parent.append(&mut part.parent);
+    let range = |i: usize| i * width..((i + 1) * width).min(n);
+    let (mut graph, mut prefix) =
+        if let Some(pool) = pool.filter(|p| count > 1 && p.num_threads() > 1) {
+            let mut parts: Vec<_> = (0..count).map(|_| None).collect();
+            for_chunks_mut(pool, &mut parts, 1, |i, part| {
+                let span = range(i);
+                let mut graph =
+                    Components::new(span.start, span.len(), n, ptr[span.end] - ptr[span.start]);
+                let mut order = Vec::with_capacity(span.len());
+                eliminate_interval(ptr, idx, limit, span, &mut graph, &mut order);
+                graph.mark = Vec::new();
+                part[0] = Some((graph, order));
+            });
+            let mut prefix = Vec::with_capacity(n);
+            let mut graph = Components::new(0, 0, n, 0);
+            graph.parent.reserve_exact(n);
+            graph.offset.reserve_exact(n);
             graph
-                .offset
-                .extend(part.offset.into_iter().map(|offset| start + offset));
-            graph.edges.append(&mut part.edges);
-            prefix.extend(order);
-        }
-        (graph, prefix)
-    };
+                .edges
+                .reserve_exact(parts.iter().flatten().map(|(p, _)| p.edges.len()).sum());
+            for (mut part, order) in parts.into_iter().flatten() {
+                let start = graph.edges.len();
+                graph.parent.append(&mut part.parent);
+                graph
+                    .offset
+                    .extend(part.offset.into_iter().map(|offset| start + offset));
+                graph.edges.append(&mut part.edges);
+                prefix.extend(order);
+            }
+            (graph, prefix)
+        } else {
+            // Interiors never touch one another. The degree/ID rule above
+            // leaves both endpoints of any path between them separated by a
+            // live vertex. One worker can keep a single parent array and arena
+            // without changing the order, boundaries or active graph.
+            let mut graph = Components::new(0, n, n, idx.len());
+            let mut prefix = Vec::with_capacity(n);
+            for i in 0..count {
+                eliminate_interval(ptr, idx, limit, range(i), &mut graph, &mut prefix);
+            }
+            (graph, prefix)
+        };
     if prefix.len() < n / 2 {
         return None;
+    }
+    if count > 1 {
+        finish_boundary(ptr, idx, limit, &mut graph, &mut prefix);
     }
     let active: Vec<_> = (0..n).filter(|&u| graph.parent[u] == EMPTY_U32).collect();
     // Inactive offsets still address component boundaries. The others
@@ -339,6 +389,36 @@ mod tests {
         for u in 0..CORE {
             let actual = &reduced.idx[reduced.ptr[u]..reduced.ptr[u + 1]];
             assert_eq!(actual, graph[u].iter().copied().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn released_cut_edges_can_eliminate_the_entire_core() {
+        // Each edge crosses the cut. In the first pass only its lower
+        // endpoint can be eliminated. Both sparse and dense remainders
+        // have degree zero after the two interiors are joined.
+        let pool = DagPool::new(2);
+        for pairs in [4usize, 128] {
+            let half = 128;
+            let n = 2 * half;
+            let mut p = vec![0];
+            let mut rows = vec![];
+            for u in 0..n {
+                if u % half < pairs {
+                    rows.push((u + half) % n);
+                }
+                p.push(rows.len());
+            }
+            let serial = reduce(&p, &rows, 1, None, 2).unwrap();
+            let par = reduce(&p, &rows, 1, Some(&pool), 2).unwrap();
+            assert_eq!(serial.prefix, par.prefix);
+            assert!(par.active.is_empty());
+            assert_eq!(par.ptr, [0]);
+            assert!(par.idx.is_empty());
+            let mut perm = par.prefix;
+            let core = SymbolicEnvelope::from_graph(&par.ptr, &par.idx, &[], 1.);
+            let joined = core.join_prefix(&p, &rows, &mut perm, &par.active, &par.boundaries);
+            joined.check_against(&SymbolicEnvelope::from_graph(&p, &rows, &perm, 1.));
         }
     }
 

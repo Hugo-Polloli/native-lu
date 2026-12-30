@@ -180,8 +180,8 @@ unsafe fn real_product(
     let nb = n.div_ceil(NR);
     let tasks = pool.map_or(1, DagPool::num_threads).min(na.max(nb));
     let compute = |ws: &mut PackWorkspaceF64| {
-        let pa = SyncMutPtr(ws.ensure_a(na * ROWS * k));
-        let pb = SyncMutPtr(ws.ensure_b(nb * NR * k));
+        let pa = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(na, ROWS, k)));
+        let pb = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(nb, NR, k)));
         let tiles = &mut ws.tiles;
         tiles.clear();
         for j in (0..nb).step_by(6) {
@@ -194,7 +194,8 @@ unsafe fn real_product(
             // SAFETY: strip offsets are in the leased buffers. Each
             // strip belongs to exactly one worker, including its padding.
             unsafe {
-                for s in t * na / tasks..(t + 1) * na / tasks {
+                let (a0, a1) = crate::parallel::split_range(t, na, tasks);
+                for s in a0..a1 {
                     let rows = (m - s * ROWS).min(ROWS);
                     for p in 0..k {
                         let src = a.ptr().add(p * la + s * ROWS);
@@ -216,7 +217,8 @@ unsafe fn real_product(
                         }
                     }
                 }
-                for s in t * nb / tasks..(t + 1) * nb / tasks {
+                let (b0, b1) = crate::parallel::split_range(t, nb, tasks);
+                for s in b0..b1 {
                     let cols = (n - s * NR).min(NR);
                     for p in 0..k {
                         let dst = pb.ptr().add((s * k + p) * NR);
@@ -325,8 +327,8 @@ pub(in crate::kernel) unsafe fn product(
     let (a, b, c) = (SyncConstPtr(a), SyncConstPtr(b), SyncMutPtr(c));
     let (mc, nc) = choose_tiles_avx512(2 * m, n, 2 * k.min(KC), if par.is_some() { nt } else { 1 });
     let compute = |ws: &mut PackWorkspaceF64| {
-        let pa = SyncMutPtr(ws.ensure_a(na * 48 * k.min(KC)));
-        let pb = SyncMutPtr(ws.ensure_b(nb * 16 * k.min(KC)));
+        let pa = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(na, 48, k.min(KC))));
+        let pb = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(nb, 16, k.min(KC))));
         let strips = if lower { (nc / NR).min(6) } else { nc / NR };
         let tiles = &mut ws.tiles;
         tiles.clear();
@@ -342,11 +344,11 @@ pub(in crate::kernel) unsafe fn product(
             // SAFETY: Each task owns complete, disjoint packed strips. Both
             // buffers are leased until all output tiles have been joined.
             let pack = |t: usize| unsafe {
-                let (i, end) = (t * na / tasks, (t + 1) * na / tasks);
+                let (i, end) = crate::parallel::split_range(t, na, tasks);
                 if i < end {
                     pack_a(m, i, end, kc, a.ptr().add(pc * la), la, pa.ptr())
                 }
-                let (j, end) = (t * nb / tasks, (t + 1) * nb / tasks);
+                let (j, end) = crate::parallel::split_range(t, nb, tasks);
                 if j < end {
                     pack_b_nn_8(n, j, end, 2 * kc, b.ptr().add(pc).cast(), 2 * lb, pb.ptr())
                 }

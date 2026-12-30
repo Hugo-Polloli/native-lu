@@ -34,6 +34,29 @@ use crate::matrix::CscMatrix;
 const EMPTY_PE: i32 = -1;
 const HASH_MIX: u32 = 0x9E37_79B1;
 
+// Negative Core::pe values encode parent vertices. Every live list must
+// fit below the signed limit, including lists appended after compression.
+// Only spare capacity can be clipped, never the requested write range.
+fn iw_capacity(required: usize, preferred: usize) -> usize {
+    const LIMIT: usize = i32::MAX as usize;
+    assert!(
+        required <= LIMIT,
+        "AMD workspace exceeds 32-bit offset limit"
+    );
+    preferred.clamp(required, LIMIT)
+}
+
+fn initial_iw_len(entries: usize, n: usize) -> usize {
+    let spare = (entries / 2).saturating_add(2 * n).saturating_add(64);
+    iw_capacity(entries, entries.saturating_add(spare))
+}
+
+#[cold]
+fn grow_iw<V: VertexIdx>(iw: &mut Vec<V>, required: usize, n: usize) {
+    let preferred = (2 * iw.len()).max(required.saturating_add(n).saturating_add(64));
+    iw.resize(iw_capacity(required, preferred), V::NONE);
+}
+
 #[inline(always)]
 fn flip(x: usize) -> i32 {
     -(x as i32) - 2
@@ -390,9 +413,8 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
     let mut dense_cand: Vec<usize> = Vec::new();
     if max_col_len > dense_threshold_usize {
         for j in 0..n {
-            let len_j = (unsafe { *col_ptr.get_unchecked(j + 1) }
-                - unsafe { *col_ptr.get_unchecked(j) }) as u32;
-            if len_j > dense_threshold {
+            let len_j = col_ptr[j + 1] - col_ptr[j];
+            if len_j > dense_threshold_usize {
                 dense_cand.push(j);
             }
         }
@@ -430,8 +452,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
         ];
         elim_order = Vec::with_capacity(n);
 
-        let iw_cap = nnz_upper + (nnz_upper >> 1) + 2 * n + 64;
-        iw = V::alloc_zeroed_vec(iw_cap);
+        iw = V::alloc_zeroed_vec(initial_iw_len(nnz_upper, n));
 
         let mut last_seen: Vec<u32> = Vec::new();
 
@@ -671,8 +692,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
         ];
         elim_order = Vec::with_capacity(n_active);
 
-        let iw_cap = nnz_active + (nnz_active >> 1) + 2 * n + 64;
-        iw = V::alloc_zeroed_vec(iw_cap);
+        iw = V::alloc_zeroed_vec(initial_iw_len(nnz_active, n));
 
         if dirty {
             last_seen.fill(u32::MAX);
@@ -908,11 +928,8 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
             let max_lme = deg_me.min(n_rem as usize);
             if pfree + max_lme > iw.len() {
                 compress_iw(&mut iw, &mut core, &mut pfree);
-                if pfree + max_lme > iw.len() || pfree * 4 > iw.len() * 3 {
-                    let new_cap = (iw.len() * 2)
-                        .max(pfree + max_lme + n + 64)
-                        .min(i32::MAX as usize);
-                    iw.resize(new_cap, V::NONE);
+                if pfree + max_lme > iw.len() || pfree > iw.len() - iw.len().div_ceil(4) {
+                    grow_iw(&mut iw, pfree + max_lme, n);
                 }
             }
             let pme = unsafe { core.get_unchecked(me).pe } as usize;
@@ -927,12 +944,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                     let es = ec.pe as usize;
                     let el = ec.len.to_usize();
                     if pme2 + el > iw.len() {
-                        iw.resize(
-                            (iw.len() * 2)
-                                .max(pme2 + el + n + 64)
-                                .min(i32::MAX as usize),
-                            V::NONE,
-                        );
+                        grow_iw(&mut iw, pme2 + el, n);
                     }
                     for q in es..(es + el) {
                         let iv = unsafe { *iw.get_unchecked(q) };
@@ -961,12 +973,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
 
             let var_rem = ln - eln;
             if pme2 + var_rem > iw.len() {
-                iw.resize(
-                    (iw.len() * 2)
-                        .max(pme2 + var_rem + n + 64)
-                        .min(i32::MAX as usize),
-                    V::NONE,
-                );
+                grow_iw(&mut iw, pme2 + var_rem, n);
             }
             for p in (pme + eln)..(pme + ln) {
                 let iv = unsafe { *iw.get_unchecked(p) };
@@ -1161,12 +1168,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                         return None;
                     }
                     if pfree + new_len > iw.len() {
-                        iw.resize(
-                            (iw.len() * 2)
-                                .max(pfree + new_len + n + 64)
-                                .min(i32::MAX as usize),
-                            V::NONE,
-                        );
+                        grow_iw(&mut iw, pfree + new_len, n);
                     }
                     let new_pi = pfree;
                     iw[new_pi] = me_v;
@@ -1303,12 +1305,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                         return None;
                     }
                     if pfree + new_len > iw.len() {
-                        iw.resize(
-                            (iw.len() * 2)
-                                .max(pfree + new_len + n + 64)
-                                .min(i32::MAX as usize),
-                            V::NONE,
-                        );
+                        grow_iw(&mut iw, pfree + new_len, n);
                     }
                     let new_pi = pfree;
                     for off in 0..new_eln {
@@ -1624,6 +1621,11 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
     //    Reuses L2-hot `iw[0..2n]` as `(child_head, child_next)` and `head` as
     //    `merged_head` (zero extra n-allocations!).
     // -------------------------------------------------------------------------
+    // The lists have expired. Postorder uses usize offsets and can
+    // require more than the clipped spare space for more than 2^30 vertices.
+    if iw.len() < 2 * n {
+        iw.resize(2 * n, V::NONE);
+    }
     let (child_head, rest) = iw.split_at_mut(n);
     let child_next = &mut rest[..n];
     child_head.fill(V::NONE);
@@ -1705,6 +1707,21 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_clips_only_spare_capacity() {
+        let limit = i32::MAX as usize;
+        assert_eq!(initial_iw_len(10, 7), 93);
+        assert_eq!(initial_iw_len(limit - 2, 8), limit);
+        assert_eq!(iw_capacity(limit, usize::MAX), limit);
+        assert!(std::panic::catch_unwind(|| initial_iw_len(limit + 1, 8)).is_err());
+        let mut iw = vec![1u32; 4];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            grow_iw(&mut iw, limit + 1, 8)
+        }));
+        assert!(result.is_err());
+        assert_eq!(iw, [1; 4]);
+    }
 
     /// Build full symmetric CSC adjacency without diagonal from undirected edge list.
     fn build_adj(n: usize, edges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {

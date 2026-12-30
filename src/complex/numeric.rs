@@ -1,9 +1,10 @@
 use crate::kernel::z::{
-    SymmetricScalar, extend_add, gemv_par, guard, panel, panel_from, panel32,
+    C32, Coefficients, Stored, SymmetricScalar, extend_add, gemv_par, guard, panel, panel_from,
     rhs::{self, Row},
     symmetric_panel, trsv_par,
 };
 use crate::numeric::{
+    assembly,
     multifrontal::{HybridAnalysis, HybridPlan, MapSeg, RelMapPlan, hybrid_analyze_canonical},
     workspace::{
         ACTIVE_CB_POOL_MAX_BYTES, AlignedFrontBuffer, DEFAULT_MAX_FRONT_BYTES, LargeFrontPool,
@@ -18,6 +19,7 @@ use crate::{
     LuStats, PrecisionMode,
 };
 use std::{
+    any::TypeId,
     cmp::Reverse,
     collections::BinaryHeap,
     sync::{Mutex, OnceLock},
@@ -304,6 +306,10 @@ impl ComplexLuSolver {
             && path == FactorPath::Requested
             && self.opts.ir_max_iters > 0
             && self.opts.small_pivot_tol == 0.
+            // When U is stored scaled down, one subnormal rounding
+            // error is 2^-150. Allow margin for two components and a
+            // multiplier no larger than sqrt(2)/pivot_tol.
+            && self.opts.pivot_tol >= 1. / ((1u64<<22) as f64)
             && matches!(&h.plan, HybridPlan::Multifrontal { .. });
         stats.precision_used = if use_single {
             ActualPrecision::Fp32
@@ -343,7 +349,6 @@ impl ComplexLuSolver {
                 let adjoint = if kind == Symmetry::General
                     && path != FactorPath::General
                     && pr == pc
-                    && !use_single
                     && self.opts.small_pivot_tol == 0.
                 {
                     // Ruiz scales may differ by a few ulps between the two
@@ -503,6 +508,14 @@ impl ComplexLuSolver {
             }
         };
         stats.factor_ms = now.elapsed().as_secs_f64() * 1000.;
+        if crate::symbolic::profile_enabled() {
+            let mut s = PanelStorage::default();
+            fac.panel_footprint(&mut s);
+            eprintln!(
+                "[native-lu complex] stored_entries={} panel_bytes={} capacity_bytes={} precision={:?}",
+                s.entries, s.bytes, s.capacity, stats.precision_used
+            );
+        }
         self.stats = stats;
         self.factors = Some(fac);
         Ok(())
@@ -537,18 +550,205 @@ enum Upper {
     Adjoint,   // U = D L^H with real D
 }
 
+// Each front owns both panels in its native format. The strict lower
+// part of the first panel stores S L. Its other entries and the second
+// panel store q/S times U or D. S is a compile-time constant for each
+// scalar. The binary multiplier S/q follows the current factorization.
+struct PanelPair<T> {
+    l: Vec<T>,
+    u: Vec<T>,
+    upper_factor: f64,
+}
+impl<T: Stored> PanelPair<T> {
+    fn triangular(&self, lower: bool) -> Coefficients<'_, T> {
+        Coefficients::new(
+            &self.l,
+            if lower {
+                1. / T::L_SCALE
+            } else {
+                self.upper_factor
+            },
+        )
+    }
+    fn rectangle(&self) -> Coefficients<'_, T> {
+        Coefficients::new(&self.u, self.upper_factor)
+    }
+    fn apply<R: RightHandSide>(
+        &self,
+        head: &mut [R],
+        tail: &mut [R],
+        ld: usize,
+        t: bool,
+        first: bool,
+        diag: bool,
+        pool: Option<&DagPool>,
+    ) {
+        let lower = first != t;
+        let tri = self.triangular(lower);
+        if diag {
+            let d = self.triangular(false);
+            for (j, h) in head.iter_mut().enumerate() {
+                h.divide(d.at(j * (ld + 1)));
+            }
+        }
+        let (off, stride) = if lower {
+            (tri.slice(head.len()..), ld)
+        } else {
+            (self.rectangle(), head.len())
+        };
+        if first {
+            R::triangular(tri, ld, head, lower, t, pool);
+            R::update(off, stride, head, tail, t, pool);
+        } else {
+            R::update(off, stride, tail, head, t, pool);
+            R::triangular(tri, ld, head, lower, t, pool);
+        }
+    }
+}
+
+enum Saved {
+    Packed(PanelPair<Z>),
+    Real(PanelPair<f64>),
+    Single(PanelPair<C32>),
+    SingleReal(PanelPair<f32>),
+}
+
+macro_rules! with_panel {
+    ($saved:expr,$p:ident,$f:expr) => {
+        match $saved {
+            Saved::Packed($p) => $f,
+            Saved::Real($p) => $f,
+            Saved::Single($p) => $f,
+            Saved::SingleReal($p) => $f,
+        }
+    };
+}
+impl Saved {
+    fn complex(l: Vec<Z>, u: Vec<Z>) -> Self {
+        Self::Packed(PanelPair {
+            l,
+            u,
+            upper_factor: 1.,
+        })
+    }
+    fn entry(&self, i: usize, lower: bool) -> Z {
+        with_panel!(self, p, p.triangular(lower).at(i))
+    }
+    fn upper(&self, i: usize) -> Z {
+        with_panel!(self, p, p.rectangle().at(i))
+    }
+    #[cfg(test)]
+    fn weaken_pivot(&mut self) {
+        fn weaken<T: Entry>(p: &mut PanelPair<T>) {
+            p.l[0] = T::from_entry(p.l[0].wide() * 0.25);
+        }
+        with_panel!(self, p, weaken(p))
+    }
+}
+
+// Both the vector and short row-panel solves share the same gather,
+// scatter and conjugation, independent of the stored coefficient type.
+trait RightHandSide: Copy + Default + std::ops::AddAssign {
+    fn conjugate(self) -> Self;
+    fn divide(&mut self, d: Z);
+    fn triangular<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &mut [Self],
+        lower: bool,
+        t: bool,
+        pool: Option<&DagPool>,
+    );
+    fn update<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &[Self],
+        y: &mut [Self],
+        t: bool,
+        pool: Option<&DagPool>,
+    );
+}
+impl RightHandSide for Z {
+    fn conjugate(self) -> Self {
+        self.conj()
+    }
+    fn divide(&mut self, d: Z) {
+        *self /= d;
+    }
+    fn triangular<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &mut [Self],
+        lower: bool,
+        t: bool,
+        pool: Option<&DagPool>,
+    ) {
+        trsv_par(
+            x.len(),
+            a,
+            ld,
+            x,
+            lower,
+            if t { ComplexOp::T } else { ComplexOp::N },
+            pool,
+        )
+    }
+    fn update<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &[Self],
+        y: &mut [Self],
+        t: bool,
+        pool: Option<&DagPool>,
+    ) {
+        let (m, n, op) = if t {
+            (x.len(), y.len(), ComplexOp::T)
+        } else {
+            (y.len(), x.len(), ComplexOp::N)
+        };
+        gemv_par(m, n, a, ld, x, y, op, pool)
+    }
+}
+impl<const W: usize> RightHandSide for Row<W> {
+    fn conjugate(self) -> Self {
+        Row(self.0.map(Z::conj))
+    }
+    fn divide(&mut self, d: Z) {
+        Row::divide(self, d);
+    }
+    fn triangular<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &mut [Self],
+        lower: bool,
+        t: bool,
+        pool: Option<&DagPool>,
+    ) {
+        rhs::triangular(a, ld, x, lower, t, pool)
+    }
+    fn update<T: Stored>(
+        a: Coefficients<'_, T>,
+        ld: usize,
+        x: &[Self],
+        y: &mut [Self],
+        t: bool,
+        pool: Option<&DagPool>,
+    ) {
+        rhs::update(a, ld, x, y, t, pool)
+    }
+}
+
 pub(super) struct Front {
     rows: Vec<usize>,
     cols: Vec<usize>,
     k: usize,
     upper: Upper,
     real: bool,
-    l: Vec<Z>,
-    u: Vec<Z>,
+    saved: Saved,
 }
 impl Front {
     fn record(&self, s: &mut LuStats) {
-        s.nnz_l += self.l.len() - self.k * (self.k.saturating_sub(1)) / 2;
+        s.nnz_l += self.k * self.rows.len() - self.k * (self.k.saturating_sub(1)) / 2;
         s.nnz_u += self.k * (self.cols.len() - self.k) + self.k * (self.k + 1) / 2;
         for j in 0..self.k {
             let m = self.rows.len() - j - 1;
@@ -563,11 +763,11 @@ impl Front {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn step(
+    fn step<R: RightHandSide>(
         &self,
-        y: &mut [Z],
-        x: &mut [Z],
-        scratch: &mut [Z],
+        y: &mut [R],
+        x: &mut [R],
+        scratch: &mut [R],
         trans: bool,
         first: bool,
         maps: Option<(&[u32], &[u32])>,
@@ -581,7 +781,7 @@ impl Front {
         // solve. A transpose instead conjugates the first one. Apply
         // conjugation at the gather/scatter boundaries, never to L.
         let conjugate = self.upper == Upper::Adjoint && trans == first;
-        let convert = |v: Z| if conjugate { v.conj() } else { v };
+        let convert = |v: R| if conjugate { v.conjugate() } else { v };
         let trans = if self.upper != Upper::Stored {
             !first
         } else {
@@ -594,106 +794,32 @@ impl Front {
         };
         let source = |j: usize| maps.map_or(src[j], |(rows, _)| rows[src[j]] as usize);
         let destination = |j: usize| maps.map_or(dst[j], |(_, cols)| cols[dst[j]] as usize);
-        let (head, tail) = scratch.split_at_mut(k);
-        for j in 0..k {
-            head[j] = if self.upper != Upper::Stored && !first {
-                convert(y[source(j)]) / self.l[j * (m + 1)]
-            } else {
-                convert(y[source(j)])
-            }
-        }
-        let op = if trans { ComplexOp::T } else { ComplexOp::N };
-        if first {
-            trsv_par(k, &self.l, m, head, !trans, op, pool);
-            tail[..src.len() - k].fill(Z::ZERO);
-            if trans {
-                gemv_par(k, src.len() - k, &self.u, k, head, tail, op, pool)
-            } else {
-                gemv_par(m - k, k, &self.l[k..], m, head, tail, op, pool)
-            }
-            for j in 0..k {
-                y[source(j)] = convert(head[j])
-            }
-            for j in k..src.len() {
-                y[source(j)] += convert(tail[j - k])
-            }
-        } else {
-            for j in k..dst.len() {
-                tail[j - k] = convert(x[destination(j)])
-            }
-            if trans {
-                gemv_par(m - k, k, &self.l[k..], m, tail, head, op, pool)
-            } else {
-                gemv_par(k, dst.len() - k, &self.u, k, tail, head, op, pool)
-            }
-            trsv_par(k, &self.l, m, head, trans, op, pool);
-            for j in 0..k {
-                x[destination(j)] = convert(head[j])
-            }
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn step_rows<const W: usize>(
-        &self,
-        y: &mut [Row<W>],
-        x: &mut [Row<W>],
-        scratch: &mut [Row<W>],
-        trans: bool,
-        first: bool,
-        maps: Option<(&[u32], &[u32])>,
-        pool: Option<&DagPool>,
-    ) {
-        let (m, k) = (self.rows.len(), self.k);
-        if k == 0 {
-            return;
-        }
-        let conjugate = self.upper == Upper::Adjoint && trans == first;
-        let convert = |r: Row<W>| if conjugate { Row(r.0.map(Z::conj)) } else { r };
-        let t = if self.upper != Upper::Stored {
-            !first
-        } else {
-            trans
-        };
-        let (src, dst) = if t {
-            (&self.cols, &self.rows)
-        } else {
-            (&self.rows, &self.cols)
-        };
-        let source = |j: usize| maps.map_or(src[j], |(rows, _)| rows[src[j]] as usize);
-        let destination = |j: usize| maps.map_or(dst[j], |(_, cols)| cols[dst[j]] as usize);
-        let (head, tail) = scratch.split_at_mut(k);
+        let n = if first { src.len() } else { dst.len() };
+        let (head, tail) = scratch[..n].split_at_mut(k);
         for j in 0..k {
             head[j] = convert(y[source(j)]);
-            if self.upper != Upper::Stored && !first {
-                head[j].divide(self.l[j * (m + 1)]);
-            }
         }
         if first {
-            rhs::triangular(&self.l, m, head, !t, t, pool);
-            let tail = &mut tail[..src.len() - k];
-            tail.fill(Row::default());
-            if t {
-                rhs::update(&self.u, k, head, tail, true, pool);
-            } else {
-                rhs::update(&self.l[k..], m, head, tail, false, pool);
+            tail.fill(R::default());
+        } else {
+            for j in k..n {
+                tail[j - k] = convert(x[destination(j)]);
             }
+        }
+        let diag = self.upper != Upper::Stored && !first;
+        with_panel!(
+            &self.saved,
+            p,
+            p.apply(head, tail, m, trans, first, diag, pool)
+        );
+        if first {
             for j in 0..k {
                 y[source(j)] = convert(head[j]);
             }
-            for j in k..src.len() {
+            for j in k..n {
                 y[source(j)] += convert(tail[j - k]);
             }
         } else {
-            let tail = &mut tail[..dst.len() - k];
-            for j in k..dst.len() {
-                tail[j - k] = convert(x[destination(j)]);
-            }
-            if t {
-                rhs::update(&self.l[k..], m, tail, head, true, pool);
-            } else {
-                rhs::update(&self.u, k, tail, head, false, pool);
-            }
-            rhs::triangular(&self.l, m, head, t, t, pool);
             for j in 0..k {
                 x[destination(j)] = convert(head[j]);
             }
@@ -701,7 +827,39 @@ impl Front {
     }
 }
 
+// Panel payload and retained capacity exclude indices, workspace,
+// off-diagonal BTF entries and standalone singleton pivots.
+#[derive(Default)]
+struct PanelStorage {
+    entries: usize,
+    bytes: usize,
+    capacity: usize,
+}
+impl PanelStorage {
+    fn record<T>(&mut self, p: &PanelPair<T>) {
+        let n = p.l.len() + p.u.len();
+        self.entries += n;
+        self.bytes += n * size_of::<T>();
+        self.capacity += (p.l.capacity() + p.u.capacity()) * size_of::<T>();
+    }
+}
+
 impl Factors {
+    fn panel_footprint(&self, usage: &mut PanelStorage) {
+        match self {
+            Self::One(_) => {}
+            Self::Btf { blocks, .. } => {
+                for b in blocks {
+                    b.panel_footprint(usage);
+                }
+            }
+            Self::Panels { fronts, .. } => {
+                for f in fronts {
+                    with_panel!(&f.saved, p, usage.record(p));
+                }
+            }
+        }
+    }
     pub(super) fn is_symmetric(&self) -> bool {
         matches!(
             self,
@@ -754,14 +912,14 @@ impl Factors {
                 &mut scratch,
                 t,
                 pool,
-                Front::step_rows::<W>,
+                Front::step::<Row<W>>,
             );
         } else {
             for f in fronts {
-                f.step_rows(&mut y, &mut x, &mut scratch, t, true, None, Some(pool));
+                f.step(&mut y, &mut x, &mut scratch, t, true, None, Some(pool));
             }
             for f in fronts.iter().rev() {
-                f.step_rows(&mut y, &mut x, &mut scratch, t, false, None, Some(pool));
+                f.step(&mut y, &mut x, &mut scratch, t, false, None, Some(pool));
             }
         }
         // Keep writes disjoint even for nontrivial row and column pivot maps.
@@ -912,10 +1070,10 @@ impl Factors {
                 let c = col[f.cols[j]];
                 push(&mut l, c, c, Z::ONE);
                 if f.upper != Upper::Stored {
-                    let d = f.l[j * (f.rows.len() + 1)];
+                    let d = f.saved.entry(j * (f.rows.len() + 1), false);
                     push(&mut u, c, c, d);
                     for i in j + 1..f.rows.len() {
-                        let z = f.l[j * f.rows.len() + i];
+                        let z = f.saved.entry(j * f.rows.len() + i, i > j);
                         if z != Z::ZERO {
                             push(&mut l, row[f.rows[i]], c, z);
                             push(
@@ -933,13 +1091,13 @@ impl Factors {
                     continue;
                 }
                 for i in 0..f.rows.len() {
-                    let z = f.l[j * f.rows.len() + i];
+                    let z = f.saved.entry(j * f.rows.len() + i, i > j);
                     if z != Z::ZERO {
                         push(if i > j { &mut l } else { &mut u }, row[f.rows[i]], c, z)
                     }
                 }
                 for i in f.k..f.cols.len() {
-                    let z = f.u[(i - f.k) * f.k + j];
+                    let z = f.saved.upper((i - f.k) * f.k + j);
                     if z != Z::ZERO {
                         push(&mut u, c, col[f.cols[i]], z)
                     }
@@ -999,8 +1157,7 @@ fn dense(
         k: n,
         upper: Upper::Stored,
         real: false,
-        l: a,
-        u: vec![],
+        saved: Saved::complex(a, vec![]),
     };
     f.record(stats);
     Ok(Factors::Panels {
@@ -1075,8 +1232,11 @@ fn gp(
                 return Err(breakdown());
             }
             f.cols.push(j);
-            f.u.push(val);
-            for (&i, &a) in f.rows[1..].iter().zip(&f.l[1..]) {
+            let Saved::Packed(p) = &mut f.saved else {
+                unreachable!("GP uses complex double panels")
+            };
+            p.u.push(val);
+            for (&i, &a) in f.rows[1..].iter().zip(&p.l[1..]) {
                 touch!(i);
                 x[i] -= a * val
             }
@@ -1133,8 +1293,7 @@ fn gp(
             k: 1,
             upper: Upper::Stored,
             real: false,
-            l,
-            u: vec![],
+            saved: Saved::complex(l, vec![]),
         });
     }
     for f in &fronts {
@@ -1156,16 +1315,25 @@ fn gp(
 fn unscaled_rows(opts: &LuOptions, n: usize) -> Option<Vec<f64>> {
     (opts.scaling == crate::ScalingMode::None && opts.small_pivot_tol == 0.).then(|| vec![0.; n])
 }
-fn front_stride(n: usize) -> usize {
-    let ld = n.next_multiple_of(4);
-    if ld % 256 == 0 { ld + 4 } else { ld }
+fn front_stride<T: Entry>(n: usize) -> usize {
+    let line = 64 / size_of::<T>();
+    let ld = n.next_multiple_of(line);
+    if ld % (64 * line) == 0 { ld + line } else { ld }
 }
 #[test]
 fn front_strides_avoid_page_aliases() {
-    for n in 1..=1024 {
-        let ld = front_stride(n);
-        assert!(ld >= n && ld <= n + 7 && ld % 4 == 0 && ld % 256 != 0);
+    fn check<T: Entry>() {
+        for n in 1..=1024 {
+            let ld = front_stride::<T>(n);
+            let bytes = ld * size_of::<T>();
+            assert!(ld >= n && ld < n + 128 / size_of::<T>());
+            assert!(bytes % 64 == 0 && bytes % 4096 != 0);
+        }
     }
+    check::<Z>();
+    check::<f64>();
+    check::<C32>();
+    check::<f32>();
 }
 fn front_len<T: Entry>(ld: usize, n: usize) -> Result<usize> {
     ld.checked_mul(n)
@@ -1181,15 +1349,13 @@ fn save_panel<T: Entry>(
     rows: usize,
     cols: usize,
     lower: bool,
-    output: Option<&mut Vec<Z>>,
+    output: Option<&mut Vec<T>>,
     pool: &DagPool,
-) -> Result<()>
-where
-    Z: From<T>,
-{
-    copy_panel(a, ld, rows, cols, lower, output, pool)
+) -> Result<f64> {
+    copy_panel(a, ld, rows, cols, lower, output, pool, |x| x)
 }
-fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
+#[allow(clippy::too_many_arguments)]
+fn copy_panel<T: Entry, U: Send + Default + Copy>(
     a: &[T],
     ld: usize,
     rows: usize,
@@ -1197,18 +1363,18 @@ fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
     lower: bool,
     output: Option<&mut Vec<U>>,
     pool: &DagPool,
-) -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    convert: impl Fn(T) -> U + Sync,
+) -> Result<f64> {
     if let Some(out) = output.as_ref() {
         assert!(out.is_empty());
     }
     if rows == 0 || cols == 0 {
-        return Ok(());
+        return Ok(0.);
     }
     assert!(ld >= rows && (!lower || rows >= cols));
     assert!(a.len() >= rows && (a.len() - rows) / ld >= cols - 1);
     let len = rows * cols; // The source footprint above is at least this large.
-    let bad = AtomicBool::new(false);
+    let peak = crate::numeric::rank::Peak::default();
     let width = if len >= 131072 && pool.has_idle_workers() {
         cols.div_ceil(2 * pool.num_threads()).max(4)
     } else {
@@ -1217,17 +1383,17 @@ fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
     // Both infinities and NaNs have all exponent bits set. An unsigned
     // maximum reduction lets the compiler vectorize the copy and the
     // check in the same pass, even in a short strided column.
-    const EXP: u64 = f64::INFINITY.to_bits();
+    const ABS: u64 = u64::MAX >> 1;
     let observe = |bits: u64, v: T| {
         let z = v.wide();
-        bits.max(z.re.to_bits() & EXP).max(z.im.to_bits() & EXP)
+        bits.max(z.re.to_bits() & ABS).max(z.im.to_bits() & ABS)
     };
     if let Some(out) = output {
         out.try_reserve_exact(len)
             .map_err(|_| E::AllocationFailed("complex panel".into()))?;
         let dst = &mut out.spare_capacity_mut()[..len];
         for_chunks_mut(pool, dst, width * rows, |off, part| {
-            let mut ok = true;
+            let mut bits = 0;
             for (p, col) in part.chunks_exact_mut(rows).enumerate() {
                 let j = off / rows + p;
                 let values = &a[j * ld..j * ld + rows];
@@ -1237,14 +1403,12 @@ fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
                 }
                 let mut largest = 0;
                 for (v, &z) in col[lo..].iter_mut().zip(&values[lo..]) {
-                    v.write(U::from(z));
+                    v.write(convert(z));
                     largest = observe(largest, z);
                 }
-                ok &= largest < EXP;
+                bits = bits.max(largest);
             }
-            if !ok {
-                bad.store(true, Ordering::Relaxed);
-            }
+            peak.include(f64::from_bits(bits));
         });
         // SAFETY: width * rows and len are whole columns. Every column
         // initializes its prefix and remaining entries exactly once.
@@ -1254,18 +1418,17 @@ fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
         }
     } else {
         let check = |start: usize, end: usize| {
-            let mut ok = true;
+            let mut bits = 0;
             for j in start..end {
                 let lo = if lower { j } else { 0 };
-                ok &= a[j * ld + lo..j * ld + rows]
-                    .iter()
-                    .copied()
-                    .fold(0, observe)
-                    < EXP;
+                bits = bits.max(
+                    a[j * ld + lo..j * ld + rows]
+                        .iter()
+                        .copied()
+                        .fold(0, observe),
+                );
             }
-            if !ok {
-                bad.store(true, Ordering::Relaxed);
-            }
+            peak.include(f64::from_bits(bits));
         };
         if width == cols {
             check(0, cols)
@@ -1273,10 +1436,10 @@ fn copy_panel<T: Entry, U: From<T> + Send + Default + Copy>(
             pool.parallel_for_chunks(cols, width, check);
         }
     }
-    if bad.load(Ordering::Relaxed) {
+    if !peak.value().is_finite() {
         Err(breakdown())
     } else {
-        Ok(())
+        Ok(peak.value())
     }
 }
 
@@ -1287,9 +1450,111 @@ fn front_byte_limit_depends_on_element_width() {
     assert!(front_len::<f64>(len + 1, 1).is_err());
     assert_eq!(front_len::<Z>(len / 2, 1).unwrap(), len / 2);
     assert!(front_len::<Z>(len / 2 + 1, 1).is_err());
+    assert_eq!(front_len::<C32>(len, 1).unwrap(), len);
+    assert!(front_len::<C32>(len + 1, 1).is_err());
+    assert_eq!(front_len::<f32>(len * 2, 1).unwrap(), len * 2);
+    assert!(front_len::<f32>(len * 2 + 1, 1).is_err());
     assert!(front_len::<f64>(usize::MAX, 2).is_err());
 }
 
+#[test]
+fn compact_coefficients_match_widened_panels_in_every_solve() {
+    fn compare<R: RightHandSide + std::fmt::Debug + PartialEq>(
+        a: &Front,
+        b: &Front,
+        make: impl Fn(usize) -> R,
+        pool: &DagPool,
+    ) {
+        let n = a.rows.len().max(a.cols.len());
+        let input: Vec<_> = (0..n).map(&make).collect();
+        let initial: Vec<_> = (n..2 * n).map(&make).collect();
+        for t in [false, true] {
+            let solve = |f: &Front| {
+                let mut temp = vec![R::default(); n];
+                let (mut y, mut x) = (input.clone(), initial.clone());
+                f.step(&mut y, &mut x, &mut temp, t, true, None, Some(pool));
+                f.step(&mut y, &mut x, &mut temp, t, false, None, Some(pool));
+                (y, x)
+            };
+            assert_eq!(solve(a), solve(b));
+        }
+    }
+    fn check<T: Entry>(upper: Upper, exponent: i32, pool: &DagPool, (m, k): (usize, usize)) {
+        // A non-multiple of every vector width, with no trailing padding.
+        // Match the former widening copy, including the diagonal of LDL.
+        let explicit = upper == Upper::Stored;
+        let n = if explicit { m - 5 } else { m };
+        let u_scale = 2f64.powi(exponent);
+        let coeff = |i: usize| {
+            let x = (i as f64 + 0.1).sin() * 0.003;
+            Z::new(
+                x,
+                if T::REAL {
+                    0.
+                } else {
+                    (i as f64 + 1.9).cos() * 0.004
+                },
+            )
+        };
+        let mut l = vec![T::default(); k * m];
+        let mut lz = vec![Z::ZERO; k * m];
+        for j in 0..k {
+            for i in 0..m {
+                let p = j * m + i;
+                let scale = if i > j { 1. / T::L_SCALE } else { u_scale };
+                let v = if i == j { Z::from(2.) } else { coeff(p) };
+                l[p] = T::from_entry(v * (1. / scale));
+                lz[p] = l[p].wide() * scale;
+            }
+        }
+        let u = if explicit {
+            (0..k * (n - k))
+                .map(|p| T::from_entry(coeff(p + 3) * (1. / u_scale)))
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        let uz = u.iter().map(|z| z.wide() * u_scale).collect();
+        let make = |saved| Front {
+            rows: (0..m).collect(),
+            cols: (0..n).collect(),
+            k,
+            upper,
+            real: T::REAL,
+            saved,
+        };
+        let a = make(T::saved(PanelPair {
+            l,
+            u,
+            upper_factor: u_scale,
+        }));
+        let b = make(Saved::complex(lz, uz));
+        let z = |i: usize| Z::new((i as f64).sin(), (i as f64 * 1.1).cos());
+        compare(&a, &b, z, pool);
+        compare(
+            &a,
+            &b,
+            |i| Row::<4>(std::array::from_fn(|j| z(4 * i + j))),
+            pool,
+        );
+        compare(
+            &a,
+            &b,
+            |i| Row::<8>(std::array::from_fn(|j| z(8 * i + j))),
+            pool,
+        );
+    }
+    let pool = DagPool::new(2);
+    for upper in [Upper::Stored, Upper::Transpose, Upper::Adjoint] {
+        check::<f64>(upper, 0, &pool, (327, 49));
+        check::<C32>(upper, -44, &pool, (327, 49));
+        check::<C32>(upper, 96, &pool, (327, 49));
+        check::<f32>(upper, -88, &pool, (327, 49));
+    }
+    // Both triangular and off-diagonal kernels split across workers.
+    check::<C32>(Upper::Stored, -44, &pool, (809, 645));
+    check::<f64>(Upper::Adjoint, 0, &pool, (809, 645));
+}
 #[test]
 fn parallel_panel_transfer_validates_only_the_active_triangle_and_respects_stride() {
     let n = 377;
@@ -1302,8 +1567,12 @@ fn parallel_panel_transfer_validates_only_the_active_triangle_and_respects_strid
         }
     }
     let mut out = Vec::new();
-    save_panel(&a, ld, n, n, true, Some(&mut out), &pool).unwrap();
-    save_panel(&a, ld, n, n, true, None, &pool).unwrap();
+    a[(n - 1) * ld + n - 1].im = -1024.;
+    assert_eq!(
+        save_panel(&a, ld, n, n, true, Some(&mut out), &pool).unwrap(),
+        1024.
+    );
+    assert_eq!(save_panel(&a, ld, n, n, true, None, &pool).unwrap(), 1024.);
     for j in 0..n {
         for i in 0..n {
             assert_eq!(out[j * n + i], if i < j { Z::ZERO } else { a[j * ld + i] });
@@ -1316,40 +1585,88 @@ fn parallel_panel_transfer_validates_only_the_active_triangle_and_respects_strid
     assert!(save_panel(&a, ld, n, n, true, Some(&mut out), &pool).is_err());
 }
 
-// A front is real only when all of its original entries and all descendants
-// are real. Store its updates in f64 until the first complex parent. Saved
-// factors always have the public complex layout used by solves and extraction.
-trait Entry: SymmetricScalar + std::ops::AddAssign {
-    const LANES: usize;
+// A front is real only when every original entry in its subtree is real.
+// Child updates retain their factorization precision through assembly.
+// Saved panels also keep their native type. Solves widen coefficients on load.
+trait Entry: Stored + SymmetricScalar + std::ops::AddAssign + 'static {
+    type Complex: Entry + From<Self>;
+    const REAL: bool;
+    const SINGLE: bool = size_of::<Self::Complex>() == size_of::<C32>();
     fn read(data: &[f64]) -> &[Self];
     fn write(data: &mut [f64]) -> &mut [Self];
     fn from_entry(v: Z) -> Self;
+    #[inline]
+    fn single_abs(self) -> f32 {
+        // Compare magnitude bits so an isolated NaN in either component
+        // cannot be hidden by floating-point max(NaN, finite).
+        let z = self.wide();
+        f32::from_bits(
+            (z.re as f32)
+                .abs()
+                .to_bits()
+                .max((z.im as f32).abs().to_bits()),
+        )
+    }
+    fn saved(pair: PanelPair<Self>) -> Saved;
+    fn take(panel: Saved) -> (Vec<Self>, Vec<Self>);
     fn packed(data: Vec<Self>) -> Update;
     fn unpacked(data: &Update) -> &[Self];
-    fn add(dst: &mut [Self], src: &[Self]);
+    fn add(dst: &mut [Self], src: &[Self]) {
+        assert_eq!(dst.len(), src.len());
+        for (z, &v) in dst.iter_mut().zip(src) {
+            *z += v;
+        }
+    }
+}
+
+// The shared pool counts f64 words. Cast only these four concrete
+// layouts. A spare word at the end of a recycled slab is immaterial.
+macro_rules! storage {
+    ($variant:ident, $bytes:literal) => {
+        fn read(data: &[f64]) -> &[Self] {
+            const {
+                assert!(align_of::<Self>() <= align_of::<f64>());
+                assert!(size_of::<Self>() == $bytes);
+            }
+            let len = std::mem::size_of_val(data) / $bytes;
+            // SAFETY: an initialized word slab may be read as f32, f64 or
+            // repr(C) pairs of these. No padding and all bit patterns valid.
+            // Rounding down stays inside the allocation. The borrow of the
+            // source prevents recycling the slab while this view is live.
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), len) }
+        }
+        fn write(data: &mut [f64]) -> &mut [Self] {
+            let len = std::mem::size_of_val(data) / $bytes;
+            // SAFETY: same layout as read, with a unique borrow. Any pair
+            // of f32 bit patterns also leaves a valid initialized f64.
+            unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), len) }
+        }
+        fn saved(pair: PanelPair<Self>) -> Saved {
+            Saved::$variant(pair)
+        }
+        fn take(panel: Saved) -> (Vec<Self>, Vec<Self>) {
+            match panel {
+                Saved::$variant(p) => (p.l, p.u),
+                _ => Default::default(),
+            }
+        }
+        fn packed(data: Vec<Self>) -> Update {
+            Update::$variant(data)
+        }
+        fn unpacked(data: &Update) -> &[Self] {
+            let Update::$variant(v) = data else {
+                unreachable!()
+            };
+            v
+        }
+    };
 }
 
 impl Entry for Z {
-    const LANES: usize = 2;
-    fn read(data: &[f64]) -> &[Self] {
-        // SAFETY: two initialized, equally aligned f64s form a repr(C)
-        // pair. The returned borrow cannot outlive the slab.
-        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / 2) }
-    }
-    fn write(data: &mut [f64]) -> &mut [Self] {
-        // SAFETY: as for read, with a unique borrow of the full slab.
-        unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), data.len() / 2) }
-    }
+    type Complex = Z;
+    const REAL: bool = false;
+    storage!(Packed, 16);
     fn from_entry(v: Z) -> Self {
-        v
-    }
-    fn packed(data: Vec<Self>) -> Update {
-        Update::Packed(data)
-    }
-    fn unpacked(data: &Update) -> &[Self] {
-        let Update::Packed(v) = data else {
-            unreachable!()
-        };
         v
     }
     fn add(dst: &mut [Self], src: &[Self]) {
@@ -1358,28 +1675,34 @@ impl Entry for Z {
 }
 
 impl Entry for f64 {
-    const LANES: usize = 1;
-    fn read(data: &[f64]) -> &[Self] {
-        data
-    }
-    fn write(data: &mut [f64]) -> &mut [Self] {
-        data
-    }
+    type Complex = Z;
+    const REAL: bool = true;
+    storage!(Real, 8);
     fn from_entry(v: Z) -> Self {
         assert_eq!(v.im, 0.);
         v.re
     }
-    fn packed(data: Vec<Self>) -> Update {
-        Update::Real(data)
-    }
-    fn unpacked(data: &Update) -> &[Self] {
-        let Update::Real(v) = data else {
-            unreachable!()
-        };
-        v
-    }
     fn add(dst: &mut [Self], src: &[Self]) {
         crate::kernel::z::extend_add_real(dst, src);
+    }
+}
+
+impl Entry for C32 {
+    type Complex = C32;
+    const REAL: bool = false;
+    storage!(Single, 8);
+    fn from_entry(v: Z) -> Self {
+        Self::narrow(v)
+    }
+}
+
+impl Entry for f32 {
+    type Complex = C32;
+    const REAL: bool = true;
+    storage!(SingleReal, 4);
+    fn from_entry(v: Z) -> Self {
+        assert_eq!(v.im, 0.);
+        v.re as f32
     }
 }
 
@@ -1414,7 +1737,10 @@ fn real_subtrees(sym: &SymbolicLu, map: &UnsymPermMap, v: &[Z]) -> Vec<bool> {
 enum Update {
     Packed(Vec<Z>),
     Real(Vec<f64>),
-    Direct(AlignedFrontBuffer, usize, usize, usize),
+    Single(Vec<C32>),
+    SingleReal(Vec<f32>),
+    // Width alone cannot distinguish an f64 from an interleaved C32.
+    Direct(AlignedFrontBuffer, usize, usize, TypeId),
 }
 struct Contribution {
     rows: Vec<usize>,
@@ -1443,14 +1769,18 @@ struct MappedUpdate<'a, T> {
 }
 
 impl Update {
-    fn mapped<'a, T: Entry>(&'a self, ids: &'a [usize]) -> MappedUpdate<'a, T> {
-        let (src, stride) = match self {
-            Self::Direct(slab, ld, k, lanes) => {
-                assert_eq!(*lanes, T::LANES);
+    fn parts<T: Entry>(&self, dim: usize) -> (&[T], usize) {
+        match self {
+            Self::Direct(slab, ld, k, kind) => {
+                assert_eq!(*kind, TypeId::of::<T>());
                 (&T::read(slab.as_slice())[k * (ld + 1)..], *ld)
             }
-            packed => (T::unpacked(packed), ids.len()),
-        };
+            packed => (T::unpacked(packed), dim),
+        }
+    }
+
+    fn mapped<'a, T: Entry>(&'a self, ids: &'a [usize]) -> MappedUpdate<'a, T> {
+        let (src, stride) = self.parts::<T>(ids.len());
         MappedUpdate {
             ids,
             src,
@@ -1751,6 +2081,115 @@ fn symmetry(ptr: &[usize], idx: &[usize], v: &[Z], dr: &[f64], tol: f64) -> Symm
 
 #[test]
 fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
+    check_hermitian_subtrees(PrecisionMode::Fp64);
+}
+
+#[test]
+fn harmless_upper_scale_and_invalid_magnitudes() {
+    use crate::{BtfMode, OrderingStrategy, ScalingMode};
+    assert!(f32::NAN.single_abs().is_nan());
+    for x in [Z::new(1., f64::NAN), Z::new(f64::NAN, 0.)] {
+        assert!(C32::narrow(x).single_abs().is_nan());
+    }
+    let d = Z::new(1., 0.001);
+    let a = Matrix::from_triplets(
+        2,
+        2,
+        &[0, 0, 1],
+        &[0, 1, 1],
+        &[Z::from(1e8), Z::from(1e8), d],
+    )
+    .unwrap();
+    let mut solver = ComplexLuSolver::analyze_and_factor(
+        &a,
+        LuOptions {
+            ordering: OrderingStrategy::Natural,
+            scaling: ScalingMode::None,
+            btf: BtfMode::Off,
+            precision: PrecisionMode::Fp32Ir,
+            num_threads: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+    let x = solver.solve(&[Z::from(2e8), d]).unwrap();
+    assert!(x.iter().all(|&z| (z - Z::ONE).maxabs() < 1e-10));
+}
+
+#[test]
+fn balanced_complex_factor_and_refactor_keep_the_physical_units() {
+    use crate::{BtfMode, OrderingStrategy, ScalingMode};
+    // The first symmetric pivot is accepted, the second is weak and
+    // requires an interchange. Vary only the common scale across solves.
+    let mut a = Matrix::from_triplets(
+        3,
+        3,
+        &[0, 0, 1, 1, 2, 2],
+        &[0, 1, 0, 2, 1, 2],
+        &[
+            Z::new(3., 1.),
+            Z::from(0.125),
+            Z::from(0.125),
+            Z::new(1., 0.5),
+            Z::new(1., 0.5),
+            Z::from(2.),
+        ],
+    )
+    .unwrap();
+    let orig = a.values.clone();
+    let opts = LuOptions {
+        ordering: OrderingStrategy::Natural,
+        scaling: ScalingMode::None,
+        btf: BtfMode::Off,
+        num_threads: 2,
+        precision: PrecisionMode::Fp32Ir,
+        supernode_relax: 4,
+        pivot_tol: 0.5,
+        ..Default::default()
+    };
+    let mut solver = ComplexLuSolver::analyze_and_factor(&a, opts).unwrap();
+    let expected = [Z::new(1., 0.5), Z::new(-2., 1.), Z::new(0.25, 1.)];
+    for scale in [1., 1e-200, 1e200, 1e-300, 1e300] {
+        for (z, &v) in a.values.iter_mut().zip(&orig) {
+            *z = v * scale;
+        }
+        solver.refactor_values(&a.values).unwrap();
+        let precision = if (1e-200..=1e200).contains(&scale) {
+            ActualPrecision::Fp32
+        } else {
+            ActualPrecision::Fp64Fallback
+        };
+        assert_eq!(solver.stats().precision_used, precision, "scale={scale}");
+        let mut b = [Z::ZERO; 3];
+        for (j, &v) in expected.iter().enumerate() {
+            for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                b[a.row_idx[p]] += a.values[p] * v;
+            }
+        }
+        let x = solver.solve(&b).unwrap();
+        for (&actual, want) in x.iter().zip(expected) {
+            assert!(
+                (actual - want).maxabs() < 1e-10,
+                "scale={scale}, {actual:?} vs {want:?}"
+            );
+        }
+        assert_eq!(
+            solver.stats().precision_used,
+            precision,
+            "solve scale={scale}"
+        );
+    }
+}
+
+#[test]
+fn single_real_subtree_joins_hermitian_and_general_parents() {
+    check_hermitian_subtrees(PrecisionMode::Fp32Ir);
+}
+
+#[cfg(test)]
+fn check_hermitian_subtrees(precision: PrecisionMode) {
+    let single = precision == PrecisionMode::Fp32Ir;
     use crate::{BtfMode, ComplexOp, OrderingStrategy, ScalingMode};
     let (width, base) = (27, 55);
     let n = base + 201;
@@ -1774,11 +2213,16 @@ fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
             if j == base - 1 && i != base && i != base + 2 {
                 continue;
             }
-            let z = if (i, j) == (base, 0) || (i, j) == (base + 1, width) {
+            let mut z = if (i, j) == (base, 0) || (i, j) == (base + 1, width) {
                 Z::new(0.7, 0.6)
             } else {
                 Z::new(0.0007 * ((i * 13 + j * 5) as f64).cos(), 0.0004)
             };
+            // The first leaf starts exactly real, including its
+            // coupling to the separator. Its sibling is complex.
+            if single && j < width {
+                z.im = 0.;
+            }
             add(i, j, z);
             add(j, i, z.conj());
         }
@@ -1793,7 +2237,8 @@ fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
             num_threads: 2,
             supernode_relax: 1,
             pivot_tol: 0.5,
-            ir_max_iters: 0,
+            precision,
+            ir_max_iters: if single { 5 } else { 0 },
             ..Default::default()
         },
     )
@@ -1801,9 +2246,26 @@ fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
     let x: Vec<_> = (0..13 * n)
         .map(|p| Z::new((p as f64 * 1.234).sin(), (p as f64 * 0.73).cos()))
         .collect();
+    let original = a.values.clone();
     for pass in 0..3 {
+        let factor = if single && pass == 1 {
+            2f64.powi(200)
+        } else {
+            1.
+        };
         if pass != 0 {
+            a.values.copy_from_slice(&original);
             a.values.last_mut().unwrap().im = if pass == 1 { 0.25 } else { 0. };
+            // Activate an imaginary component in the first leaf while
+            // preserving conjugate symmetry. The root becomes general.
+            if single {
+                let t = if pass == 1 { 0.0004 } else { 0. };
+                a.values[1].im = t;
+                a.values[a.col_ptr[1]].im = -t;
+                for z in &mut a.values {
+                    *z = *z * factor;
+                }
+            }
             solver.refactor_values(&a.values).unwrap();
         }
         assert!(solver.stats().delayed_pivots >= 2);
@@ -1834,6 +2296,26 @@ fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
                 .count()
                 >= 2
         );
+        if single {
+            assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+            let first = fronts
+                .iter()
+                .find(|f| f.cols[..f.k].iter().any(|&j| pc[j] == 1))
+                .unwrap();
+            assert!(matches!(
+                (&first.saved, pass),
+                (Saved::SingleReal(_), 0 | 2) | (Saved::Single(_), 1)
+            ));
+            assert_eq!(
+                first.real,
+                pass != 1,
+                "pass={pass} original columns={:?}",
+                first.cols[..first.k]
+                    .iter()
+                    .map(|&j| pc[j])
+                    .collect::<Vec<_>>()
+            );
+        }
         if pass == 1 {
             assert!(fronts.iter().any(|f| f.upper == Upper::Stored));
         }
@@ -1850,7 +2332,8 @@ fn hermitian_subtrees_delay_promote_and_recheck_after_refactor() {
         u.spmv(&px, &mut tmp);
         l.spmv(&tmp, &mut got);
         for (z, &i) in got.iter().zip(fronts.iter().flat_map(|f| &f.rows[..f.k])) {
-            assert!((*z - b[pr[i]]).norm() < 1e-10);
+            let tol = if single { 2e-5 } else { 1e-10 };
+            assert!((*z - b[pr[i]]).norm() < tol * factor);
         }
     }
 }
@@ -1985,6 +2468,68 @@ fn unscaled_symmetric_root_uses_both_pivot_scales() {
 }
 
 #[test]
+fn stalled_single_hermitian_solve_retries_hermitian_in_double() {
+    let n = 129;
+    let a = Matrix {
+        n_rows: n,
+        n_cols: n,
+        col_ptr: (0..=n).map(|i| i * n).collect(),
+        row_idx: (0..n).cycle().take(n * n).collect(),
+        values: (0..n * n)
+            .map(|p| {
+                let (i, j) = (p % n, p / n);
+                if i == j {
+                    Z::from(4.)
+                } else {
+                    Z::new(0.001, if i < j { 0.0002 } else { -0.0002 })
+                }
+            })
+            .collect(),
+    };
+    let mut solver = ComplexLuSolver::analyze_and_factor(
+        &a,
+        LuOptions {
+            num_threads: 2,
+            btf: crate::BtfMode::Off,
+            ordering: crate::OrderingStrategy::Natural,
+            scaling: crate::ScalingMode::None,
+            precision: PrecisionMode::Fp32Ir,
+            ir_max_iters: 1,
+            use_gmres_ir: false,
+            ..LuOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
+    let Some(Factors::Panels {
+        symmetric_input: Symmetry::HermitianBlocks,
+        fronts,
+        ..
+    }) = &mut solver.factors
+    else {
+        panic!("missing single-precision Hermitian factors");
+    };
+    // Corrupt the preconditioner while retaining the original matrix.
+    let f = fronts.iter_mut().find(|f| f.k > 0).unwrap();
+    f.saved.weaken_pivot();
+    let rhs = vec![Z::new(0.25, 1.); 5 * n];
+    let x = solver.solve_multi_rhs_op(&rhs, 5, ComplexOp::H).unwrap();
+    assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+    assert!(matches!(
+        solver.factors,
+        Some(Factors::Panels {
+            symmetric_input: Symmetry::HermitianBlocks,
+            ..
+        })
+    ));
+    let mut ax = vec![Z::ZERO; n];
+    for y in x.chunks_exact(n) {
+        a.spmv(y, &mut ax);
+        assert!(ax.iter().all(|&z| (z - rhs[0]).norm() <= 1e-12));
+    }
+}
+
+#[test]
 fn stalled_symmetric_correction_retries_the_original_general_system() {
     let n = 129;
     let mut a = Matrix {
@@ -2024,7 +2569,7 @@ fn stalled_symmetric_correction_retries_the_original_general_system() {
         .iter_mut()
         .find(|f| f.upper == Upper::Transpose && f.k > 0)
         .unwrap();
-    f.l[0] = f.l[0] * Z::from(0.25);
+    f.saved.weaken_pivot();
     let rhs = vec![Z::ONE; n];
     // All-zero columns converge immediately. A failing column in a
     // later block must restart the entire adjoint solve in double precision.
@@ -2128,6 +2673,9 @@ struct Frame<'a, F> {
     kids: Vec<(usize, usize, Contribution)>,
     prior: Option<Front>,
     scale: &'a [f64],
+    growth: &'a assembly::Growth,
+    panel_peak: &'a crate::numeric::rank::Peak,
+    q: f64,
     row_max: Option<&'a [f64]>,
     opts: &'a LuOptions,
     pool: &'a DagPool,
@@ -2143,13 +2691,7 @@ struct Frame<'a, F> {
 }
 
 impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
-    fn factor<T: Entry>(
-        self,
-        mixed: Option<fn(&mut [T]) -> &mut [Z]>,
-    ) -> Result<(Front, Contribution, usize, usize)>
-    where
-        Z: From<T>,
-    {
+    fn factor<T: Entry>(self) -> Result<(Front, Contribution, usize, usize)> {
         let Self {
             s,
             sym,
@@ -2160,6 +2702,9 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
             kids,
             prior,
             scale,
+            growth,
+            panel_peak,
+            q,
             row_max,
             opts,
             pool,
@@ -2184,7 +2729,25 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
         // and diagonal offset through chains of such fronts. Leave the child
         // order intact to keep the sum of siblings reproducible.
         let mut kids = kids.into_iter();
-        let inherited = extra == 0
+        let many = assembly::compensated(kids.len(), n, opts.pivot_tol)
+            || kids.len() >= 2
+                && (T::SINGLE
+                    || kids.as_slice().iter().any(|(child, _, cb)| {
+                        let ids = sym.snode_update_rows(*child);
+                        let delayed = cb.rows.len();
+                        let (data, stride) = cb.data.parts::<T>(ids.len() + delayed);
+                        assembly::update_growth(
+                            data,
+                            stride,
+                            &cb.cols,
+                            ids,
+                            symmetric,
+                            |z| z.wide().maxabs(),
+                            |j| scale[j],
+                        )
+                    }));
+        let inherited = !many
+            && extra == 0
             && kids.as_slice().first().is_some_and(|(child, _, cb)| {
                 let ids = sym.rel_map_of(*child);
                 matches!(cb.data, Update::Direct(..))
@@ -2193,19 +2756,15 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
             });
         let (mut slab, ld, origin, clear) = if inherited {
             let (_, _, cb) = kids.next().unwrap();
-            let Update::Direct(slab, ld, origin, lanes) = cb.data else {
+            let Update::Direct(slab, ld, origin, kind) = cb.data else {
                 unreachable!()
             };
-            assert_eq!(lanes, T::LANES);
+            assert_eq!(kind, TypeId::of::<T>());
             (slab, ld, origin, false)
         } else {
-            let ld = if T::LANES == 1 {
-                let ld = n.next_multiple_of(8);
-                if ld % 512 == 0 { ld + 8 } else { ld }
-            } else {
-                front_stride(n)
-            };
-            let len = T::LANES * front_len::<T>(ld, n)?;
+            let ld = front_stride::<T>(n);
+            let bytes = front_len::<T>(ld, n)? * size_of::<T>();
+            let len = bytes.div_ceil(size_of::<f64>());
             let mut slab = if len < 1024 * 1024 / size_of::<f64>() {
                 SMALL_FRONT.take()
             } else {
@@ -2273,12 +2832,52 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
         // of simultaneous segmentation plans on high-degree stars.
         let fused = n >= 192
             && extra == 0
-            && kids.len() <= 8
+            && !many
             && kids
                 .as_slice()
                 .iter()
                 .all(|(c, _, _)| sym.rel_map_of(*c).is_sorted());
-        if fused {
+        if many {
+            if n >= 384 {
+                for_chunks_mut(pool, a, 128 * ld, initialize);
+            } else {
+                initialize(0, a);
+            }
+            let blocks = kids.as_slice().iter().map(|(c, offset, cb)| {
+                let rel = sym.rel_map_of(*c);
+                let (data, stride) = cb.data.parts::<T>(rel.len() + cb.rows.len());
+                assembly::Block::new(rel, data, stride, base, extra, *offset, cb.rows.len())
+            });
+            let reflect = |v: T| if adjoint { v.conjugate() } else { v };
+            if T::REAL {
+                assembly::merge(
+                    a,
+                    ld,
+                    n,
+                    blocks,
+                    Some(pool),
+                    symmetric,
+                    reflect,
+                    |v| v.wide().re,
+                    |x| T::from_entry(Z::from(x)),
+                )
+            } else {
+                assembly::merge(
+                    a,
+                    ld,
+                    n,
+                    blocks,
+                    Some(pool),
+                    symmetric,
+                    reflect,
+                    |v| v.wide(),
+                    T::from_entry,
+                )
+            };
+            for (_, _, cb) in kids {
+                cb.data.release(buffers);
+            }
+        } else if fused {
             let blocks: Vec<_> = kids
                 .as_slice()
                 .iter()
@@ -2317,28 +2916,14 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
         }
         let mut tiny = 0;
         let real = profile_real
-            && (T::LANES == 1
+            && (T::REAL
                 || a.chunks(ld).enumerate().all(|(j, col)| {
                     col[if symmetric { j } else { 0 }..n]
                         .iter()
                         .all(|z| z.wide().im == 0.)
                 }));
         let assembled = profile.then(Instant::now);
-        let (k, implicit) = if let Some(mixed) = mixed {
-            panel32(
-                mixed(a),
-                ld,
-                &mut rows,
-                &mut cols,
-                count,
-                sym.is_root(s),
-                scale,
-                row_max,
-                opts,
-                pool,
-                symmetric,
-            )?
-        } else if adjoint {
+        let (k, implicit) = if adjoint {
             symmetric_panel::<_, true>(
                 a,
                 ld,
@@ -2385,8 +2970,13 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
                 false,
             )
         };
+        if T::SINGLE && growth.weak(a, ld, &cols, k, implicit, T::L_SCALE, T::single_abs) {
+            return Err(E::NumericalBreakdown(
+                "weak complex FP32 pivot after assembly".into(),
+            ));
+        }
         if kind == Symmetry::Roundoff
-            && (0..k).any(|j| a[j * (ld + 1)].wide().maxabs() <= 1e-9 * scale[cols[j]])
+            && (0..k).any(|j| a[j * (ld + 1)].wide().maxabs() * T::L_SCALE <= 1e-9 * scale[cols[j]])
         {
             return Err(breakdown());
         }
@@ -2404,7 +2994,7 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
             }
         }
         let factored = profile.then(Instant::now);
-        let (mut l, mut u) = prior.map(|old| (old.l, old.u)).unwrap_or_default();
+        let (mut l, mut u) = prior.map(|old| T::take(old.saved)).unwrap_or_default();
         let dim = n - k;
         for (panel, len) in [
             (&mut l, n * k),
@@ -2417,12 +3007,26 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
         }
         let direct =
             !widen && dim >= 128 && capacity <= (dim * dim).saturating_mul(3 * size_of::<T>());
-        save_panel(a, ld, n, k, implicit, Some(&mut l), pool)?;
-        if dim > 0 {
-            if !implicit {
-                save_panel(&a[k * ld..], ld, k, dim, false, Some(&mut u), pool)?;
-            }
+        let mut hi = save_panel(a, ld, n, k, implicit, Some(&mut l), pool)?.max(1.);
+        if dim > 0 && !implicit {
+            hi = hi.max(save_panel(
+                &a[k * ld..],
+                ld,
+                k,
+                dim,
+                false,
+                Some(&mut u),
+                pool,
+            )?);
         }
+        if !T::SINGLE {
+            panel_peak.include(if implicit { (hi * hi) * hi } else { hi * hi });
+        }
+        let saved = T::saved(PanelPair {
+            l,
+            u,
+            upper_factor: if T::SINGLE { T::L_SCALE / q } else { 1. },
+        });
         let tail = if dim == 0 {
             &[][..]
         } else {
@@ -2430,11 +3034,11 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
         };
         let data = if direct {
             save_panel(tail, ld, dim, dim, implicit && !promote, None, pool)?;
-            Update::Direct(slab, ld, origin + k, T::LANES)
+            Update::Direct(slab, ld, origin + k, TypeId::of::<T>())
         } else {
             let update = if widen {
                 let mut out = Vec::new();
-                save_panel(
+                copy_panel(
                     tail,
                     ld,
                     dim,
@@ -2442,8 +3046,9 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
                     implicit && !promote,
                     Some(&mut out),
                     pool,
+                    T::Complex::from,
                 )?;
-                Update::Packed(out)
+                T::Complex::packed(out)
             } else {
                 let mut out = Vec::new();
                 copy_panel(
@@ -2454,6 +3059,7 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
                     implicit && !promote,
                     Some(&mut out),
                     pool,
+                    |v| v,
                 )?;
                 T::packed(out)
             };
@@ -2481,7 +3087,7 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
                 rows,
                 cols,
                 k,
-                real: T::LANES == 1,
+                real: T::REAL,
                 upper: if !implicit {
                     Upper::Stored
                 } else if adjoint {
@@ -2489,8 +3095,7 @@ impl<F: Fn(usize, usize, usize) -> Z + Sync> Frame<'_, F> {
                 } else {
                     Upper::Transpose
                 },
-                l,
-                u,
+                saved,
             },
             cb,
             count - k,
@@ -2531,13 +3136,6 @@ fn mf(
         eprintln!("[native-lu complex] n={} symmetry={kind:?}", sym.n);
     }
     let unit = dr.iter().chain(dc).all(|&d| d == 1.);
-    let entry = |i: usize, j: usize, p: usize| {
-        if unit {
-            v[p]
-        } else {
-            v[p].scale(dr[pr[i]], dc[pc[j]])
-        }
-    };
     let mut scale = vec![0f64; sym.n];
     let mut row_max = if global_sym {
         None
@@ -2580,6 +3178,47 @@ fn mf(
     if scale.iter().any(|z| !z.is_finite()) {
         return Err(breakdown());
     }
+    // Every contribution uses q A, including subtrees that cross
+    // between real and complex arithmetic. Aim at [2^88, 2^89) so a
+    // typical factorization still has 39 bits of headroom for growth.
+    // Use a lower target for a loose pivot threshold.
+    let q = if use_single {
+        let peak = scale.iter().copied().fold(0., f64::max);
+        let exponent = (peak.to_bits() >> 52) as i32 - 1023;
+        let reserve = if opts.pivot_tol < 0.01 {
+            (0.01 / opts.pivot_tol.max(1e-12)).log2().ceil().min(20.) as i32
+        } else {
+            0
+        };
+        let shift = 88 - reserve - exponent;
+        // The entire f32 exponent range remains normal or zero in f64
+        // after undoing q and the fixed multiplier scale during the copy.
+        if !peak.is_normal() || !(-768..=768).contains(&shift) {
+            return Err(E::NumericalBreakdown(
+                "complex FP32 scale out of range".into(),
+            ));
+        }
+        let q = f64::from_bits(((1023 + shift) as u64) << 52);
+        for x in &mut scale {
+            *x *= q;
+        }
+        if let Some(values) = &mut row_max {
+            for x in values {
+                *x *= q;
+            }
+        }
+        q
+    } else {
+        1.
+    };
+    let entry = |i: usize, j: usize, p: usize| {
+        let z = if unit {
+            v[p]
+        } else {
+            v[p].scale(dr[pr[i]], dc[pc[j]])
+        };
+        if use_single { z * q } else { z }
+    };
     // A symmetric root may switch to row-pivoted LU. For the unscaled
     // exact input the row and column maxima are identical in pivot order.
     let row_max = if global_sym && opts.scaling == crate::ScalingMode::None {
@@ -2593,14 +3232,21 @@ fn mf(
             t0.elapsed().as_secs_f64() * 1000.
         );
     }
-    let real_flags = if use_single {
-        Vec::new()
-    } else {
-        real_subtrees(sym, map, v)
-    };
+    let panel_peak = crate::numeric::rank::Peak::default();
+    let growth = assembly::Growth::new(if use_single { sym.n } else { 0 });
+    let real_flags = real_subtrees(sym, map, v);
     let mut old = prior.into_iter();
     let slots: Vec<_> = (0..ns)
-        .map(|_| Mutex::new((old.next(), None::<Contribution>, 0, 0)))
+        .map(|s| {
+            // The DAG can retain all slots until a late separator is ready.
+            // Release incompatible allocations before launching the workers.
+            let real = real_flags.get(s).copied().unwrap_or(false);
+            let reuse = old.next().filter(|f| {
+                f.real == real
+                    && matches!(f.saved, Saved::Single(_) | Saved::SingleReal(_)) == use_single
+            });
+            Mutex::new((reuse, None::<Contribution>, 0, 0))
+        })
         .collect();
     drop(old);
     let error = OnceLock::new();
@@ -2647,6 +3293,9 @@ fn mf(
             kids,
             prior,
             scale: &scale,
+            growth: &growth,
+            panel_peak: &panel_peak,
+            q,
             row_max,
             opts,
             pool,
@@ -2660,10 +3309,11 @@ fn mf(
             reflect: adjoint && !sym.is_root(s) && !hermitian[sym.snode_parent[s]],
             widen: real && !sym.is_root(s) && !real_flags[sym.snode_parent[s]],
         };
-        let (front, cb, delay, tiny) = if real {
-            frame.factor::<f64>(None)?
-        } else {
-            frame.factor::<Z>(if use_single { Some(|a| a) } else { None })?
+        let (front, cb, delay, tiny) = match (use_single, real) {
+            (false, false) => frame.factor::<Z>()?,
+            (false, true) => frame.factor::<f64>()?,
+            (true, false) => frame.factor::<C32>()?,
+            (true, true) => frame.factor::<f32>()?,
         };
         *slots[s].lock().unwrap() = (Some(front), Some(cb), delay, tiny);
         Ok(())
@@ -2677,7 +3327,10 @@ fn mf(
     };
     if sym.est_flops < 1e6 || pool.num_threads() == 1 {
         for s in 0..ns {
-            run(s)?
+            task(s);
+            if error.get().is_some() {
+                break;
+            }
         }
     } else {
         pool.execute_tree_dag(
@@ -2691,6 +3344,36 @@ fn mf(
     }
     buffers.return_to_global();
     if let Some(e) = error.into_inner() {
+        let split = matches!(e, E::Singular(_))
+            && !use_single
+            && kind == Symmetry::General
+            && hermitian.is_empty()
+            && opts.small_pivot_tol == 0.
+            && opts.supernode_relax > 1
+            && ns < sym.n;
+        drop(slots);
+        if split
+            && let Some((fundamental, scatter, retry)) =
+                assembly::split_plan(sym, map, pr, pc, opts, pool)?
+        {
+            return mf(
+                &fundamental,
+                &scatter,
+                pr,
+                pc,
+                dr,
+                dc,
+                kind,
+                &[],
+                ptr,
+                idx,
+                v,
+                Vec::new(),
+                &retry,
+                pool,
+                stats,
+            );
+        }
         return Err(e);
     }
     if profile {
@@ -2712,6 +3395,7 @@ fn mf(
             );
         }
     }
+    let initial_stats = stats.clone();
     stats.num_supernodes += ns;
     let fronts: Vec<_> = slots
         .into_iter()
@@ -2724,7 +3408,62 @@ fn mf(
             f
         })
         .collect();
-    Ok(Factors::Panels {
+    let check = if !use_single && opts.small_pivot_tol == 0. {
+        let scale = &scale;
+        let diag = fronts.iter().flat_map(|f| {
+            (0..f.k).map(move |j| {
+                let (r, c) = (f.rows[j], f.cols[j]);
+                let bound = row_max.map_or(scale[c], |rm| scale[c].min(rm[r]));
+                (
+                    r,
+                    c,
+                    f.saved.entry(j * (f.rows.len() + 1), false).maxabs(),
+                    bound,
+                )
+            })
+        });
+        let least = scale.iter().copied().fold(f64::INFINITY, f64::min);
+        crate::numeric::rank::Candidates::weakest(
+            diag,
+            pr,
+            pc,
+            opts.pivot_tol,
+            panel_peak.bound(least),
+            |growth| {
+                for f in &fronts {
+                    // The strict rank pass only runs on double panels.
+                    match &f.saved {
+                        Saved::Packed(p) => crate::numeric::rank::update_growth(
+                            f.rows.len(),
+                            &f.cols,
+                            f.k,
+                            &p.l,
+                            &p.u,
+                            f.upper != Upper::Stored,
+                            |z| z.maxabs(),
+                            |j| scale[j],
+                            growth,
+                        ),
+                        Saved::Real(p) => crate::numeric::rank::update_growth(
+                            f.rows.len(),
+                            &f.cols,
+                            f.k,
+                            &p.l,
+                            &p.u,
+                            f.upper != Upper::Stored,
+                            f64::abs,
+                            |j| scale[j],
+                            growth,
+                        ),
+                        _ => unreachable!("rank check on a single panel"),
+                    }
+                }
+            },
+        )
+    } else {
+        None
+    };
+    let factors = Factors::Panels {
         symmetric_input: if hermitian.is_empty() {
             kind
         } else {
@@ -2736,5 +3475,61 @@ fn mf(
         pc: pc.to_vec(),
         dr: dr.to_vec(),
         dc: dc.to_vec(),
-    })
+    };
+    let entries = (0..sym.n).flat_map(|j| (ptr[j]..ptr[j + 1]).map(move |p| (idx[p], j, v[p])));
+    let apply = |b: &[Z], t: bool| Ok(factors.once_with_pool(b, t, Some(pool)));
+    if let Some(pivot) = check {
+        if pivot.needs_repivot(
+            sym.n,
+            None,
+            |r, c| {
+                let col = v[ptr[c]..ptr[c + 1]]
+                    .iter()
+                    .map(|z| z.maxabs())
+                    .fold(0., f64::max);
+                let mut row = 0.0f64;
+                for (p, &i) in idx.iter().enumerate() {
+                    if i == r {
+                        row = row.max(v[p].maxabs());
+                    }
+                }
+                row.min(col)
+            },
+            apply,
+            entries.clone(),
+        )? {
+            debug_assert!(opts.pivot_tol < 1.);
+            *stats = initial_stats;
+            let mut retry = opts.clone();
+            retry.pivot_tol = 1.;
+            drop(factors);
+            return mf(
+                sym,
+                map,
+                pr,
+                pc,
+                dr,
+                dc,
+                Symmetry::General,
+                &[],
+                ptr,
+                idx,
+                v,
+                Vec::new(),
+                &retry,
+                pool,
+                stats,
+            );
+        }
+    }
+    if crate::numeric::rank::probe_small_system(opts, sym.n) {
+        crate::numeric::rank::check_inverse(
+            sym.n,
+            scale.iter().copied().fold(0., f64::max) / q,
+            use_single,
+            apply,
+            entries,
+        )?;
+    }
+    Ok(factors)
 }

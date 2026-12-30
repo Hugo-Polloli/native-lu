@@ -1,7 +1,7 @@
 //! Row panels for a narrow block of complex right-hand sides. Stream the
 //! original factor in either direction and broadcast each coefficient across
 //! RHS columns. No transpose temporary or expansion into a real matrix.
-use super::{DagPool, Z, check};
+use super::{Coefficients as View, DagPool, Stored, Z, check};
 use crate::kernel::zvec;
 
 #[repr(transparent)]
@@ -28,10 +28,16 @@ impl<const W: usize> Row<W> {
 }
 
 #[inline]
-fn direct<const W: usize>(a: &[Z], ld: usize, x: &[Row<W>], y: &mut [Row<W>], t: bool) {
+fn direct<F: Stored, const W: usize>(
+    a: View<'_, F>,
+    ld: usize,
+    x: &[Row<W>],
+    y: &mut [Row<W>],
+    t: bool,
+) {
     for (i, dst) in y.iter_mut().enumerate() {
         for (p, src) in x.iter().enumerate() {
-            let alpha = a[if t { i * ld + p } else { p * ld + i }];
+            let alpha = a.at(if t { i * ld + p } else { p * ld + i });
             for j in 0..W {
                 dst.0[j] -= alpha * src.0[j];
             }
@@ -44,8 +50,8 @@ fn direct<const W: usize>(a: &[Z], ld: usize, x: &[Row<W>], y: &mut [Row<W>], t:
 // spans a cache line. For A^T, all four streams are contiguous along K.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn stripe<const W: usize, const H: usize, const T: bool>(
-    a: &[Z],
+unsafe fn stripe<F: Stored, const W: usize, const H: usize, const T: bool>(
+    a: View<'_, F>,
     ld: usize,
     x: &[Row<W>],
     y: &mut [Row<W>],
@@ -70,7 +76,10 @@ unsafe fn stripe<const W: usize, const H: usize, const T: bool>(
                 sign,
             ));
             for i in 0..H {
-                let c = unsafe { *a.get_unchecked(if T { i * ld + p } else { p * ld + i }) };
+                let c = a.expand(unsafe {
+                    *a.data
+                        .get_unchecked(if T { i * ld + p } else { p * ld + i })
+                });
                 let z = _mm512_fnmadd_pd(_mm512_set1_pd(c.re), v, acc[i][j]);
                 acc[i][j] = _mm512_fnmadd_pd(_mm512_set1_pd(c.im), r, z);
             }
@@ -88,21 +97,26 @@ unsafe fn stripe<const W: usize, const H: usize, const T: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn wide<const W: usize, const T: bool>(a: &[Z], ld: usize, x: &[Row<W>], y: &mut [Row<W>]) {
+unsafe fn wide<F: Stored, const W: usize, const T: bool>(
+    a: View<'_, F>,
+    ld: usize,
+    x: &[Row<W>],
+    y: &mut [Row<W>],
+) {
     // Limit simultaneously touched columns for non-transposed factors.
     let tile = if T { x.len() } else { 64 };
     for (u, src) in x.chunks(tile).enumerate() {
         for (v, dst) in y.chunks_mut(4).enumerate() {
             let (i, p) = (4 * v, tile * u);
-            let block = &a[if T { i * ld + p } else { p * ld + i }..];
+            let block = a.slice(if T { i * ld + p } else { p * ld + i }..);
             // SAFETY: All strips are subsets of the checked rectangular
             // matrix. Even the shortest strip has its precise row count.
             unsafe {
                 match dst.len() {
-                    4 => stripe::<W, 4, T>(block, ld, src, dst),
-                    3 => stripe::<W, 3, T>(block, ld, src, dst),
-                    2 => stripe::<W, 2, T>(block, ld, src, dst),
-                    1 => stripe::<W, 1, T>(block, ld, src, dst),
+                    4 => stripe::<F, W, 4, T>(block, ld, src, dst),
+                    3 => stripe::<F, W, 3, T>(block, ld, src, dst),
+                    2 => stripe::<F, W, 2, T>(block, ld, src, dst),
+                    1 => stripe::<F, W, 1, T>(block, ld, src, dst),
                     _ => unreachable!(),
                 }
             }
@@ -111,8 +125,8 @@ unsafe fn wide<const W: usize, const T: bool>(a: &[Z], ld: usize, x: &[Row<W>], 
 }
 
 /// Y -= op(A) X. A is column-major and both dense panels are row-major.
-pub(crate) fn update<const W: usize>(
-    a: &[Z],
+pub(crate) fn update<F: Stored, const W: usize>(
+    a: View<'_, F>,
     ld: usize,
     x: &[Row<W>],
     y: &mut [Row<W>],
@@ -124,21 +138,21 @@ pub(crate) fn update<const W: usize>(
     }
     let (m, k) = (y.len(), x.len());
     if t {
-        check(k, m, a, ld);
+        check(k, m, a.data, ld);
     } else {
-        check(m, k, a, ld);
+        check(m, k, a.data, ld);
     }
     let task = |off: usize, dst: &mut [Row<W>]| {
-        let block = &a[if t { off * ld } else { off }..];
+        let block = a.slice(if t { off * ld } else { off }..);
         #[cfg(target_arch = "x86_64")]
         if (W == 4 || W == 8) && super::active_simd_level() == super::SimdLevel::Avx512 {
             // SAFETY: level includes FMA. Each task holds exclusive full
             // output rows. The A offset is relative to the checked matrix.
             return unsafe {
                 if t {
-                    wide::<W, true>(block, ld, x, dst)
+                    wide::<F, W, true>(block, ld, x, dst)
                 } else {
-                    wide::<W, false>(block, ld, x, dst)
+                    wide::<F, W, false>(block, ld, x, dst)
                 }
             };
         }
@@ -154,8 +168,8 @@ pub(crate) fn update<const W: usize>(
 
 /// In-place triangular solve. L has unit diagonal, U is non-unit.
 /// Limit dependencies to a small diagonal block before updating the rest.
-pub(crate) fn triangular<const W: usize>(
-    a: &[Z],
+pub(crate) fn triangular<F: Stored, const W: usize>(
+    a: View<'_, F>,
     ld: usize,
     b: &mut [Row<W>],
     lower: bool,
@@ -166,7 +180,7 @@ pub(crate) fn triangular<const W: usize>(
     if n == 0 {
         return;
     }
-    check(n, n, a, ld);
+    check(n, n, a.data, ld);
     let forward = lower != t;
     let mut done = 0;
     while done < n {
@@ -178,7 +192,7 @@ pub(crate) fn triangular<const W: usize>(
             let i = if forward { j } else { k - 1 - j };
             let c = start + i;
             if !lower {
-                diag[i].divide(a[c * (ld + 1)]);
+                diag[i].divide(a.at(c * ld + c));
             }
             if j + 1 == k {
                 break;
@@ -191,7 +205,7 @@ pub(crate) fn triangular<const W: usize>(
                 (&s[..1], d, start)
             };
             let offset = if t { r * ld + c } else { c * ld + r };
-            update(&a[offset..], ld, src, dst, t, None);
+            update(a.slice(offset..), ld, src, dst, t, None);
         }
         done += k;
         if done == n {
@@ -199,7 +213,7 @@ pub(crate) fn triangular<const W: usize>(
         }
         let (dst, r) = if forward { (after, done) } else { (before, 0) };
         let offset = if t { r * ld + start } else { start * ld + r };
-        update(&a[offset..], ld, diag, dst, t, pool);
+        update(a.slice(offset..), ld, diag, dst, t, pool);
     }
 }
 
@@ -229,7 +243,7 @@ mod tests {
                 }
                 let x: Vec<_> = (0..k).map(row).collect();
                 let mut y: Vec<_> = (0..m).map(row).collect();
-                update(&a[1..], ld, &x, &mut y, t, Some(pool));
+                update(View::plain(&a[1..]), ld, &x, &mut y, t, Some(pool));
                 for (i, dst) in y.iter().enumerate() {
                     for j in 0..W {
                         let mut expected = z(i, j);
@@ -270,7 +284,7 @@ mod tests {
                         }
                     }
                 }
-                triangular(&a, ld, &mut b, lower, t, Some(pool));
+                triangular(View::plain(&a), ld, &mut b, lower, t, Some(pool));
                 for (i, dst) in b.iter().enumerate() {
                     for j in 0..W {
                         assert!((dst.0[j] - z(i, j)).norm() < 1e-12);

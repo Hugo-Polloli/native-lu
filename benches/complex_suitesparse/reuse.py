@@ -42,11 +42,35 @@ def solvers_for(name):
     return solvers
 
 
+def verify_modules(paths):
+    """Check that Windows resolved the exact files recorded for this run."""
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    get = kernel.GetModuleHandleW
+    get.argtypes, get.restype = [ct.c_wchar_p], ct.c_void_p
+    filename = kernel.GetModuleFileNameW
+    filename.argtypes = [ct.c_void_p, ct.c_wchar_p, ct.c_uint32]
+    filename.restype = ct.c_uint32
+    buf = ct.create_unicode_buffer(32768)
+    for path in paths:
+        module = get(path.name)
+        if not module or not 0 < filename(module, buf, len(buf)) < len(buf):
+            raise RuntimeError(f"cannot identify {path.name}")
+        if not path.samefile(buf.value):
+            raise RuntimeError(f"wrong loaded module for {path.name}")
+
+
 class Klu:
     """The host C compiler supplies klu_common's layout via klu_probe.c."""
 
-    def __init__(self):
-        lib = ct.CDLL("./klu_probe.so")
+    def __init__(self, path="./klu_probe.so"):
+        if os.name == "nt":
+            path = Path(path).resolve(strict=True)
+            self.search_dir = os.add_dll_directory(str(path.parent))
+        lib = ct.CDLL(str(path))
+        if os.name == "nt":
+            self.dlls = [path, *(path.with_name(f"lib{s}.dll") for s in
+                               ("klu", "amd", "colamd", "btf", "suitesparseconfig"))]
+            verify_modules(self.dlls)
         p, i = ct.c_void_p, ct.c_int32
         lib.probe_analyze.argtypes = [i, p, p]
         lib.probe_analyze.restype = p
@@ -99,19 +123,19 @@ def updated_values(mat):
     return mat.data * weight
 
 
-def worker(conn, solver, a, b, original_norm):
+def worker(conn, solver, a, b, original_norm, *, load_native=native_solver, load_mkl=mkl, load_klu=Klu):
     try:
         use_mkl = solver in ("pardiso", "pardiso_noir")
         use_klu = solver == "klu"
         if use_mkl:
-            lib = mkl()
+            lib = load_mkl()
             mat = a.tocsr()
         else:
             mat = a.copy()
             if use_klu:
-                Klu().close()
+                load_klu().close()
             else:
-                make_solver = native_solver(solver)
+                make_solver = load_native(solver)
         n = len(b)
         original = mat.data.copy() if use_mkl else a.data
         changed = updated_values(mat)
@@ -133,7 +157,7 @@ def worker(conn, solver, a, b, original_norm):
                 if solver == "pardiso_noir":
                     plan.ip[7] = 0
             else:
-                plan = Klu() if use_klu else make_solver()
+                plan = load_klu() if use_klu else make_solver()
             info = {}
             try:
                 def solve(v, dest):

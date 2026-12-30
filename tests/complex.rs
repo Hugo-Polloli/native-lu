@@ -584,9 +584,14 @@ fn complex_mixed_refinement_and_rank_guard() {
 }
 
 #[test]
-fn mixed_precision_extreme_entries_retry_without_losing_rank() {
+fn mixed_precision_balances_extreme_entries_and_retries_outside_range() {
     let a = coupled_dense(83);
-    for scale in [1e-150, 1e150] {
+    for (scale, expected) in [
+        (1e-150, ActualPrecision::Fp32),
+        (1e150, ActualPrecision::Fp32),
+        (1e-280, ActualPrecision::Fp64Fallback),
+        (1e290, ActualPrecision::Fp64Fallback),
+    ] {
         let mut scaled = a.clone();
         scaled.values.iter_mut().for_each(|z| *z = *z * scale);
         let mut solver = Solver::analyze_and_factor(
@@ -600,8 +605,9 @@ fn mixed_precision_extreme_entries_retry_without_losing_rank() {
             },
         )
         .unwrap();
-        assert_eq!(solver.stats().precision_used, ActualPrecision::Fp64Fallback);
+        assert_eq!(solver.stats().precision_used, expected);
         check(&scaled, &mut solver);
+        assert_eq!(solver.stats().precision_used, expected);
         solver.refactor_values(&a.values).unwrap();
         assert_eq!(solver.stats().precision_used, ActualPrecision::Fp32);
         check(&a, &mut solver);

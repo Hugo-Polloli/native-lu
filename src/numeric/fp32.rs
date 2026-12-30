@@ -23,8 +23,8 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::kernel::dense_lu::{
@@ -35,8 +35,10 @@ use crate::kernel::dense_lu::{
 };
 use crate::kernel::gemm_avx512::{sgemm_sub, sgemm_sub_tn};
 use crate::matrix::CscMatrix;
+use crate::numeric::assembly;
 use crate::numeric::klu_block::LargeBlockFactor;
 use crate::numeric::multifrontal::{FrontMeta, SolveSchedule, build_solve_schedule};
+use crate::numeric::parallel_solve::{Buffers, Values};
 use crate::numeric::solve::{
     GmresIrOptions, GmresIrReport, InitialSolve, LinearFactor, SolveWorkspace, check_rhs_finite,
     solve_with_gmres_ir_core,
@@ -205,28 +207,6 @@ impl SyncConstPtrF32 {
 }
 unsafe impl Send for SyncConstPtrF32 {}
 unsafe impl Sync for SyncConstPtrF32 {}
-
-#[derive(Clone, Copy)]
-struct SyncMutPtrF64(*mut f64);
-impl SyncMutPtrF64 {
-    #[inline(always)]
-    fn ptr(self) -> *mut f64 {
-        self.0
-    }
-}
-unsafe impl Send for SyncMutPtrF64 {}
-unsafe impl Sync for SyncMutPtrF64 {}
-
-#[derive(Clone, Copy)]
-struct SyncConstPtrF64(*const f64);
-impl SyncConstPtrF64 {
-    #[inline(always)]
-    fn ptr(self) -> *const f64 {
-        self.0
-    }
-}
-unsafe impl Send for SyncConstPtrF64 {}
-unsafe impl Sync for SyncConstPtrF64 {}
 
 #[derive(Debug, Default)]
 struct CbPoolF32 {
@@ -455,6 +435,19 @@ impl Fp32ScatterMap {
         row_scale: &[f64],
         col_scale: &[f64],
     ) -> Result<Self, LuError> {
+        a.validate()?;
+        super::validate::symbolic(sym)?;
+        Self::build_validated(a, sym, perm_r, perm_c, row_scale, col_scale)
+    }
+
+    fn build_validated(
+        a: &CscMatrix,
+        sym: &SymbolicLu,
+        perm_r: &[usize],
+        perm_c: &[usize],
+        row_scale: &[f64],
+        col_scale: &[f64],
+    ) -> Result<Self, LuError> {
         let n = sym.n;
         let num_sn = sym.num_supernodes;
         if a.n_rows != n || a.n_cols != n {
@@ -471,9 +464,23 @@ impl Fp32ScatterMap {
             )));
         }
 
+        if a.nnz() > u32::MAX as usize || row_scale.len() != n || col_scale.len() != n {
+            return Err(LuError::InvalidMatrix(
+                "invalid FP32 scatter dimensions".into(),
+            ));
+        }
         let mut inv_r = vec![usize::MAX; n];
         let mut inv_c = vec![usize::MAX; n];
         for i in 0..n {
+            if perm_r[i] >= n
+                || perm_c[i] >= n
+                || inv_r[perm_r[i]] != usize::MAX
+                || inv_c[perm_c[i]] != usize::MAX
+            {
+                return Err(LuError::InvalidOption(
+                    "FP32 scatter requires bijective permutations".into(),
+                ));
+            }
             inv_r[perm_r[i]] = i;
             inv_c[perm_c[i]] = i;
         }
@@ -574,6 +581,9 @@ impl Fp32ScatterMap {
 /// Complete opt-in FP32 multifrontal LU factorization with FP64 row/column equilibration scaling.
 #[derive(Clone, Debug)]
 pub struct Fp32LuFactors {
+    // Standalone scatter offsets refer to this exact public plan. The
+    // high-level solver holds its plan privately and needs no copy.
+    standalone_layout: Option<[Vec<usize>; 3]>,
     pub(crate) n: usize,
     pub(crate) fronts: Vec<FrontLuDataF32>,
     pub(crate) perm_r: Vec<usize>,
@@ -648,7 +658,8 @@ impl Fp32FactorWorkspace {
     fn ensure_threads(&mut self, num_threads: usize) {
         let count = num_threads.max(1);
         while self.worker_slabs.len() < count {
-            self.worker_slabs.push(Mutex::new(WorkerScratchF32::default()));
+            self.worker_slabs
+                .push(Mutex::new(WorkerScratchF32::default()));
         }
     }
 }
@@ -828,6 +839,15 @@ pub fn factor_multifrontal_fp32_with_ws(
     pool: &DagPool,
     ws: &mut Fp32FactorWorkspace,
 ) -> Result<Fp32LuFactors, LuError> {
+    opts.validate()?;
+    if !a.is_square() || a.n_cols != sym.n {
+        return Err(LuError::DimensionMismatch(
+            "FP32 matrix does not match the symbolic dimension".into(),
+        ));
+    }
+    a.validate()?;
+    super::validate::symbolic(sym)?;
+    super::validate::matching(sym.n, matching)?;
     factor_fp32_using_plan(a, sym, matching, opts, pool, ws, None)
 }
 
@@ -882,8 +902,16 @@ fn factor_with_layout(
     };
     let (row_scale, col_scale) = prepare_fp32_scaling(a, row, col, pool.num_threads());
 
+    let standalone_layout = cached.is_none().then(|| {
+        [
+            sym.snode_col_ptr.clone(),
+            sym.snode_row_ptr.clone(),
+            sym.snode_row_idx.clone(),
+        ]
+    });
     if n == 0 {
         return Ok(Fp32LuFactors {
+            standalone_layout,
             n: 0,
             fronts: Vec::new(),
             perm_r,
@@ -906,9 +934,10 @@ fn factor_with_layout(
     let scatter_map = if cached.is_some() {
         Fp32ScatterMap::default()
     } else {
-        Fp32ScatterMap::build(a, sym, &perm_r, &perm_c, &row_scale, &col_scale)?
+        Fp32ScatterMap::build_validated(a, sym, &perm_r, &perm_c, &row_scale, &col_scale)?
     };
     let mut factors = Fp32LuFactors {
+        standalone_layout,
         n,
         fronts: Vec::new(),
         perm_r,
@@ -967,15 +996,31 @@ pub(crate) fn refactor_fp32_using_plan(
     cached: Option<&UnsymPermMap>,
 ) -> Result<(), LuError> {
     let t0 = Instant::now();
-    if factors.n == 0 {
-        return Ok(());
+    let nnz = cached.map_or(factors.scatter_map.entries.len(), |map| map.nnz_a);
+    if cached.is_none() {
+        opts.validate()?;
+        super::validate::symbolic(sym)?;
+        let same = factors
+            .standalone_layout
+            .as_ref()
+            .is_some_and(|[cols, ptr, idx]| {
+                cols == &sym.snode_col_ptr && ptr == &sym.snode_row_ptr && idx == &sym.snode_row_idx
+            });
+        if sym.n != factors.n || factors.perm_c != sym.postorder_perm || !same {
+            return Err(LuError::InvalidMatrix(
+                "FP32 refactor changed the symbolic layout".into(),
+            ));
+        }
     }
-    if a_values.len() != factors.stats.nnz_a {
+    if a_values.len() != nnz {
         return Err(LuError::DimensionMismatch(format!(
             "refactor_multifrontal_fp32 values.len()={} != expected nnz={}",
             a_values.len(),
-            factors.stats.nnz_a
+            nnz
         )));
+    }
+    if factors.n == 0 {
+        return Ok(());
     }
     if let Err(error) =
         run_fp32_multifrontal_dag(a_values, None, sym, factors, opts, pool, ws, cached)
@@ -1063,14 +1108,12 @@ fn run_fp32_multifrontal_dag(
     // Port FP64's relaxed pivot tolerance on large equilibrated fronts when GMRES-IR is active
     // instead of forcing `>= 0.1`, while keeping `1e-2`..`1e-3` baseline stability for `f32`
     // dynamic range (anti-bloat relaxes further to `1e-5` if child delays exceed 64).
-    let base_pivot_tol_f32 = if opts.ir_max_iters > 0
-        && opts.pivot_tol <= 0.15
-        && sym.max_front_dim >= 512
-    {
-        opts.pivot_tol.min(1.0e-2)
-    } else {
-        opts.pivot_tol
-    };
+    let base_pivot_tol_f32 =
+        if opts.ir_max_iters > 0 && opts.pivot_tol <= 0.15 && sym.max_front_dim >= 512 {
+            opts.pivot_tol.min(1.0e-2)
+        } else {
+            opts.pivot_tol
+        };
     let small_tol_f32 = (opts.small_pivot_tol as f32).max(1.0e-15_f32);
     let max_bloat_dim = sym.max_front_dim.saturating_mul(2).max(2048);
     let nthreads = pool.num_threads();
@@ -1117,6 +1160,7 @@ fn run_fp32_multifrontal_dag(
         }
     };
 
+    let growth = assembly::Growth::new(if opts.small_pivot_tol == 0. { sym.n } else { 0 });
     let factor_snode = |s: usize, top_level: bool| {
         if aborted.load(Ordering::Acquire) {
             return;
@@ -1316,6 +1360,37 @@ fn run_fp32_multifrontal_dag(
                 }
             }
         }
+        if child_cbs.len() >= 2 {
+            let mut first = own_k;
+            let blocks = child_cbs.iter().map(|(c, cb)| {
+                let (offset, stride) = cb.direct.unwrap_or((0, cb.dim));
+                let block = assembly::Block::new(
+                    sym.rel_map_of(*c),
+                    &cb.data[offset..],
+                    stride,
+                    own_k,
+                    total_del,
+                    first,
+                    cb.n_delayed,
+                );
+                first += cb.n_delayed;
+                block
+            });
+            assembly::merge(
+                front_slice,
+                ld,
+                n_f,
+                blocks,
+                allow_par.then_some(pool),
+                false,
+                |v| v,
+                f64::from,
+                |v| v as f32,
+            );
+            for (_, cb) in child_cbs.drain(..) {
+                cb.recycle(cb_pool, large_front_pool);
+            }
+        }
         let f_ptr = front_slice.as_mut_ptr();
 
         // 6. Extend-add child contribution blocks using RLE contiguous AVX-512 slice adds + CB recycling.
@@ -1324,7 +1399,7 @@ fn run_fp32_multifrontal_dag(
             let rel = sym.rel_map_of(c);
             let u_c = rel.len();
             let cb_dim = cb.dim;
-            debug_assert_eq!(cb_dim, cb.n_delayed + u_c);
+            assert_eq!(cb_dim, cb.n_delayed + u_c);
             let (offset, stride) = cb.direct.unwrap_or((0, cb_dim));
             let src = &cb.data[offset..];
             assert!(cb_dim > 0 && stride >= cb_dim && (cb_dim - 1) * stride + cb_dim <= src.len());
@@ -1510,6 +1585,23 @@ fn run_fp32_multifrontal_dag(
             }
         }
 
+        if growth.weak(
+            front_ref,
+            ld,
+            &fdata.front_cols,
+            k_elim,
+            false,
+            1.,
+            f32::abs,
+        ) {
+            if let Some(lb) = large_buf {
+                large_front_pool.release(lb);
+            }
+            set_err(LuError::NumericalBreakdown(format!(
+                "weak FP32 pivot after assembly at supernode {s}"
+            )));
+            return;
+        }
         // A cancellation-sized pivot in a normalized front cannot certify
         // rank in single precision. A stateful factorization can confirm it
         // immediately in FP64, before the error reaches ancestor fronts.
@@ -1794,6 +1886,23 @@ fn run_fp32_multifrontal_dag(
         );
     }
 
+    // Probe the scaled factors directly. A large solution in original
+    // coordinates can be entirely due to the choice of physical units.
+    if super::rank::probe_small_system(opts, factors.n) {
+        let n = factors.n;
+        let mut probe = SolveWorkspace::new();
+        let b = super::rank::probe_rhs(n, 1.);
+        let mut x = vec![0.; n];
+        solve_fp32_once_ws(factors, &b, &mut x, false, &mut probe)?;
+        if probe.z_f32[..n].iter().any(|&v| {
+            !v.is_finite() || (v.abs() as f64) * max_abs_pivot * 32. * (f32::EPSILON as f64) >= 1.
+        }) {
+            return Err(LuError::NumericalBreakdown(
+                "large FP32 inverse response".into(),
+            ));
+        }
+    }
+
     // Under strict singularity detection (`small_pivot_tol == 0.0`), FP32 cancellation noise
     // (`O(f32::EPSILON)`) on exact rank-deficient matrices can leave a tiny nonzero `f32` pivot.
     // For `n <= 4096`, immediately escalate to strict FP64 confirmation. For `n > 4096`, run a
@@ -1813,9 +1922,7 @@ fn run_fp32_multifrontal_dag(
         }
 
         let n = factors.n;
-        let b_probe: Vec<f64> = (0..n)
-            .map(|i| 1.0 + 0.5 * ((i as f64) * 0.7 + 1.0).sin())
-            .collect();
+        let b_probe = super::rank::probe_rhs(n, 1.);
         let mut x_probe = vec![0.0_f64; n];
         let mut probe_ws = SolveWorkspace::new();
         if let Some(a) = a_mat {
@@ -1856,7 +1963,11 @@ fn run_fp32_multifrontal_dag(
                 }
             }
             let a_inf = a.inf_norm();
-            let rel_res = if b_inf > 0.0 { res_inf / b_inf } else { res_inf };
+            let rel_res = if b_inf > 0.0 {
+                res_inf / b_inf
+            } else {
+                res_inf
+            };
             let sol_ratio = if b_inf > 0.0 {
                 (a_inf * x_inf) / b_inf
             } else {
@@ -2139,6 +2250,7 @@ pub fn solve_fp32_once_par_ws(
 
     let max_f = factors.max_front_m.max(factors.max_front_n);
     let n_threads = pool.num_threads();
+    sched.check_shape(n, factors.fronts.len())?;
     let num_p = sched.p_orig_row.len();
     ws.ensure_fp32_single(n, max_f);
 
@@ -2177,29 +2289,28 @@ pub fn solve_fp32_once_par_ws(
 
     let inv_scale = 1.0 / rhs_scale;
     if n >= 262_144 && inv_scale.is_finite() {
-        let y_ro = SyncConstPtrF64(ws.y.as_ptr());
-        let yf_p = SyncMutPtrF32(ws.y_f32.as_mut_ptr());
-        let chunk = (n.div_ceil(n_threads)).max(4096);
-        pool.parallel_for_chunks(n, chunk, |i0, i1| unsafe {
-            let y64 = y_ro.ptr();
-            let y32 = yf_p.ptr();
-            for i in i0..i1 {
-                *y32.add(i) = (*y64.add(i) * inv_scale) as f32;
-            }
-        });
+        let src = &ws.y[..n];
+        crate::parallel::for_chunks_mut(
+            pool,
+            &mut ws.y_f32[..n],
+            n.div_ceil(n_threads).max(4096),
+            |i0, dst| {
+                for (v, &y) in dst.iter_mut().zip(&src[i0..]) {
+                    *v = (y * inv_scale) as f32;
+                }
+            },
+        );
     } else {
         normalize_rhs(&ws.y[..n], rhs_scale, &mut ws.y_f32[..n])?;
     }
 
     // 2. Phase F1: Parallel independent leaf subtrees (forward L solve).
     if !sched.leaf_ranges.is_empty() {
-        ws.ensure_par_solve_f32(n_threads, num_p, max_f);
-        ws.par_p_acc_f32[..n_threads * num_p].fill(0.0);
+        ws.par32.prepare(n_threads, num_p, max_f);
+        ws.par32.clear(n_threads, num_p);
 
-        let y_p = SyncMutPtrF32(ws.y_f32.as_mut_ptr());
-        let p_acc_p = SyncMutPtrF32(ws.par_p_acc_f32.as_mut_ptr());
-        let fa_p = SyncMutPtrF32(ws.par_front_f32_a.as_mut_ptr());
-        let fb_p = SyncMutPtrF32(ws.par_front_f32_b.as_mut_ptr());
+        let yp = Values::single(&mut ws.y_f32[..n]);
+        let scratch = &ws.par32;
         let fronts = &factors.fronts;
         let leaf_ranges = &sched.leaf_ranges;
         let p_row_id = &sched.p_row_id;
@@ -2207,14 +2318,12 @@ pub fn solve_fp32_once_par_ws(
         pool.parallel_for_weighted(&sched.leaf_weights, |leaf_idx| {
             let tid = current_worker_id().min(n_threads - 1);
             let (lo, hi) = leaf_ranges[leaf_idx];
-            let yp = y_p.ptr();
-            let my_p_acc = unsafe { p_acc_p.ptr().add(tid * num_p) };
-            let my_fa = unsafe {
-                std::slice::from_raw_parts_mut(fa_p.ptr().add(tid * max_f), max_f)
-            };
-            let my_fb = unsafe {
-                std::slice::from_raw_parts_mut(fb_p.ptr().add(tid * max_f), max_f)
-            };
+            let mut slot = scratch.worker(tid);
+            let Buffers {
+                a: my_fa,
+                b: my_fb,
+                acc: my_p_acc,
+            } = &mut *slot;
 
             for f in &fronts[lo..hi] {
                 let k = f.k_elim;
@@ -2225,7 +2334,7 @@ pub fn solve_fp32_once_par_ws(
                 let m2 = m_f - k;
 
                 if k == 1 {
-                    let y0 = unsafe { *yp.add(f.front_rows[0]) };
+                    let y0 = yp.read(f.front_rows[0]);
                     if m2 > 0 && y0 != 0.0 {
                         let l21 = &f.lu_panel[1..m_f];
                         for i in 0..m2 {
@@ -2233,18 +2342,18 @@ pub fn solve_fp32_once_par_ws(
                             let delta = -(l21[i] * y0);
                             let pid = p_row_id[r];
                             if pid == u32::MAX {
-                                unsafe { *yp.add(r) += delta; }
+                                yp.add(r, delta);
                             } else {
-                                unsafe { *my_p_acc.add(pid as usize) += delta; }
+                                my_p_acc[pid as usize] += delta;
                             }
                         }
                     }
                     continue;
                 }
                 if k == 2 {
-                    let y0 = unsafe { *yp.add(f.front_rows[0]) };
-                    let y1 = unsafe { *yp.add(f.front_rows[1]) } - f.lu_panel[1] * y0;
-                    unsafe { *yp.add(f.front_rows[1]) = y1; }
+                    let y0 = yp.read(f.front_rows[0]);
+                    let y1 = yp.read(f.front_rows[1]) - f.lu_panel[1] * y0;
+                    yp.write(f.front_rows[1], y1);
                     if m2 > 0 {
                         let c0 = &f.lu_panel[2..m_f];
                         let c1 = &f.lu_panel[m_f + 2..2 * m_f];
@@ -2253,9 +2362,9 @@ pub fn solve_fp32_once_par_ws(
                             let delta = -(c0[i] * y0 + c1[i] * y1);
                             let pid = p_row_id[r];
                             if pid == u32::MAX {
-                                unsafe { *yp.add(r) += delta; }
+                                yp.add(r, delta);
                             } else {
-                                unsafe { *my_p_acc.add(pid as usize) += delta; }
+                                my_p_acc[pid as usize] += delta;
                             }
                         }
                     }
@@ -2264,11 +2373,11 @@ pub fn solve_fp32_once_par_ws(
 
                 let y1 = &mut my_fa[..k];
                 for r in 0..k {
-                    y1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                    y1[r] = yp.read(f.front_rows[r]);
                 }
                 strsv_lower_unit(k, &f.lu_panel, m_f, y1);
                 for r in 0..k {
-                    unsafe { *yp.add(f.front_rows[r]) = y1[r]; }
+                    yp.write(f.front_rows[r], y1[r]);
                 }
 
                 if m2 > 0 {
@@ -2279,9 +2388,9 @@ pub fn solve_fp32_once_par_ws(
                         let r = f.front_rows[k + i];
                         let pid = p_row_id[r];
                         if pid == u32::MAX {
-                            unsafe { *yp.add(r) += upd[i]; }
+                            yp.add(r, upd[i]);
                         } else {
-                            unsafe { *my_p_acc.add(pid as usize) += upd[i]; }
+                            my_p_acc[pid as usize] += upd[i];
                         }
                     }
                 }
@@ -2289,7 +2398,7 @@ pub fn solve_fp32_once_par_ws(
         });
 
         for t in 0..n_threads {
-            let acc = &ws.par_p_acc_f32[t * num_p..(t + 1) * num_p];
+            let acc = &ws.par32.local(t).acc[..num_p];
             for pid in 0..num_p {
                 let v = acc[pid];
                 if v != 0.0 {
@@ -2301,7 +2410,7 @@ pub fn solve_fp32_once_par_ws(
 
     // 3. Phase F2: Top-tree forward substitution with depth-level parallel waves + parallel BLAS-2.
     if !sched.top_levels.is_empty() {
-        ws.ensure_par_solve_f32(n_threads, num_p, max_f);
+        ws.par32.prepare(n_threads, num_p, max_f);
         let p_row_id = &sched.p_row_id;
         for d in (0..sched.top_levels.len()).rev() {
             let level = &sched.top_levels[d];
@@ -2314,12 +2423,10 @@ pub fn solve_fp32_once_par_ws(
 
             if level.len() >= 2 && level_work >= 131_072.0 {
                 if prefix_d > 0 {
-                    ws.par_p_acc_f32[..n_threads * prefix_d].fill(0.0);
+                    ws.par32.clear(n_threads, prefix_d);
                 }
-                let y_p = SyncMutPtrF32(ws.y_f32.as_mut_ptr());
-                let p_acc_p = SyncMutPtrF32(ws.par_p_acc_f32.as_mut_ptr());
-                let fa_p = SyncMutPtrF32(ws.par_front_f32_a.as_mut_ptr());
-                let fb_p = SyncMutPtrF32(ws.par_front_f32_b.as_mut_ptr());
+                let yp = Values::single(&mut ws.y_f32[..n]);
+                let scratch = &ws.par32;
                 let fronts = &factors.fronts;
 
                 pool.parallel_for_weighted(weights, |li| {
@@ -2332,22 +2439,20 @@ pub fn solve_fp32_once_par_ws(
                     let m_f = f.m_f;
                     let m2 = m_f - k;
                     let tid = current_worker_id().min(n_threads - 1);
-                    let yp = y_p.ptr();
-                    let my_p_acc = unsafe { p_acc_p.ptr().add(tid * prefix_d) };
-                    let my_fa = unsafe {
-                        std::slice::from_raw_parts_mut(fa_p.ptr().add(tid * max_f), max_f)
-                    };
-                    let my_fb = unsafe {
-                        std::slice::from_raw_parts_mut(fb_p.ptr().add(tid * max_f), max_f)
-                    };
+                    let mut slot = scratch.worker(tid);
+                    let Buffers {
+                        a: my_fa,
+                        b: my_fb,
+                        acc: my_p_acc,
+                    } = &mut *slot;
 
                     let y1 = &mut my_fa[..k];
                     for r in 0..k {
-                        y1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                        y1[r] = yp.read(f.front_rows[r]);
                     }
                     strsv_lower_unit(k, &f.lu_panel, m_f, y1);
                     for r in 0..k {
-                        unsafe { *yp.add(f.front_rows[r]) = y1[r]; }
+                        yp.write(f.front_rows[r], y1[r]);
                     }
                     if m2 > 0 {
                         let upd = &mut my_fb[..m2];
@@ -2355,14 +2460,14 @@ pub fn solve_fp32_once_par_ws(
                         sgemv_n_sub(m2, k, &f.lu_panel[k..], m_f, y1, upd);
                         for i in 0..m2 {
                             let pid = p_row_id[f.front_rows[k + i]] as usize;
-                            unsafe { *my_p_acc.add(pid) += upd[i]; }
+                            my_p_acc[pid] += upd[i];
                         }
                     }
                 });
 
                 if prefix_d > 0 {
                     for t in 0..n_threads {
-                        let acc = &ws.par_p_acc_f32[t * prefix_d..(t + 1) * prefix_d];
+                        let acc = &ws.par32.local(t).acc[..prefix_d];
                         for pid in 0..prefix_d {
                             let v = acc[pid];
                             if v != 0.0 {
@@ -2484,10 +2589,9 @@ pub fn solve_fp32_once_par_ws(
             let level_work: f64 = weights.iter().sum();
 
             if level.len() >= 2 && level_work >= 131_072.0 {
-                let y_ro = SyncConstPtrF32(ws.y_f32.as_ptr());
-                let z_p = SyncMutPtrF32(ws.z_f32.as_mut_ptr());
-                let fa_p = SyncMutPtrF32(ws.par_front_f32_a.as_mut_ptr());
-                let fb_p = SyncMutPtrF32(ws.par_front_f32_b.as_mut_ptr());
+                let y = &ws.y_f32[..n];
+                let zp = Values::single(&mut ws.z_f32[..n]);
+                let scratch = &ws.par32;
                 let fronts = &factors.fronts;
 
                 pool.parallel_for_weighted(weights, |li| {
@@ -2500,29 +2604,25 @@ pub fn solve_fp32_once_par_ws(
                     let m_f = f.m_f;
                     let n2 = f.n_f - k;
                     let tid = current_worker_id().min(n_threads - 1);
-                    let yp = y_ro.ptr();
-                    let zp = z_p.ptr();
-                    let my_fa = unsafe {
-                        std::slice::from_raw_parts_mut(fa_p.ptr().add(tid * max_f), max_f)
-                    };
-                    let my_fb = unsafe {
-                        std::slice::from_raw_parts_mut(fb_p.ptr().add(tid * max_f), max_f)
-                    };
+                    let mut slot = scratch.worker(tid);
+                    let Buffers {
+                        a: my_fa, b: my_fb, ..
+                    } = &mut *slot;
 
                     let w1 = &mut my_fa[..k];
                     for r in 0..k {
-                        w1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                        w1[r] = y[f.front_rows[r]];
                     }
                     if n2 > 0 {
                         let z2 = &mut my_fb[..n2];
                         for j in 0..n2 {
-                            z2[j] = unsafe { *zp.add(f.front_cols[k + j]) };
+                            z2[j] = zp.read(f.front_cols[k + j]);
                         }
                         sgemv_n_sub(k, n2, &f.u12, k, z2, w1);
                     }
                     strsv_upper(k, &f.lu_panel, m_f, w1);
                     for r in 0..k {
-                        unsafe { *zp.add(f.front_cols[r]) = w1[r]; }
+                        zp.write(f.front_cols[r], w1[r]);
                     }
                 });
             } else {
@@ -2625,24 +2725,19 @@ pub fn solve_fp32_once_par_ws(
 
     // 5. Phase B2: Parallel independent leaf subtrees (backward U solve).
     if !sched.leaf_ranges.is_empty() {
-        let y_ro = SyncConstPtrF32(ws.y_f32.as_ptr());
-        let z_p = SyncMutPtrF32(ws.z_f32.as_mut_ptr());
-        let fa_p = SyncMutPtrF32(ws.par_front_f32_a.as_mut_ptr());
-        let fb_p = SyncMutPtrF32(ws.par_front_f32_b.as_mut_ptr());
+        let y = &ws.y_f32[..n];
+        let zp = Values::single(&mut ws.z_f32[..n]);
+        let scratch = &ws.par32;
         let fronts = &factors.fronts;
         let leaf_ranges = &sched.leaf_ranges;
 
         pool.parallel_for_weighted(&sched.leaf_weights, |leaf_idx| {
             let tid = current_worker_id().min(n_threads - 1);
             let (lo, hi) = leaf_ranges[leaf_idx];
-            let yp = y_ro.ptr();
-            let zp = z_p.ptr();
-            let my_fa = unsafe {
-                std::slice::from_raw_parts_mut(fa_p.ptr().add(tid * max_f), max_f)
-            };
-            let my_fb = unsafe {
-                std::slice::from_raw_parts_mut(fb_p.ptr().add(tid * max_f), max_f)
-            };
+            let mut slot = scratch.worker(tid);
+            let Buffers {
+                a: my_fa, b: my_fb, ..
+            } = &mut *slot;
 
             for f in fronts[lo..hi].iter().rev() {
                 let k = f.k_elim;
@@ -2653,44 +2748,42 @@ pub fn solve_fp32_once_par_ws(
                 let n2 = f.n_f - k;
 
                 if k == 1 {
-                    let mut w0 = unsafe { *yp.add(f.front_rows[0]) };
+                    let mut w0 = y[f.front_rows[0]];
                     for j in 0..n2 {
-                        w0 -= f.u12[j] * unsafe { *zp.add(f.front_cols[1 + j]) };
+                        w0 -= f.u12[j] * zp.read(f.front_cols[1 + j]);
                     }
-                    unsafe { *zp.add(f.front_cols[0]) = w0 / f.lu_panel[0]; }
+                    zp.write(f.front_cols[0], w0 / f.lu_panel[0]);
                     continue;
                 }
                 if k == 2 {
-                    let mut w0 = unsafe { *yp.add(f.front_rows[0]) };
-                    let mut w1 = unsafe { *yp.add(f.front_rows[1]) };
+                    let mut w0 = y[f.front_rows[0]];
+                    let mut w1 = y[f.front_rows[1]];
                     for j in 0..n2 {
-                        let zj = unsafe { *zp.add(f.front_cols[2 + j]) };
+                        let zj = zp.read(f.front_cols[2 + j]);
                         w0 -= f.u12[2 * j] * zj;
                         w1 -= f.u12[2 * j + 1] * zj;
                     }
                     let z1 = w1 / f.lu_panel[m_f + 1];
                     let z0 = (w0 - f.lu_panel[m_f] * z1) / f.lu_panel[0];
-                    unsafe {
-                        *zp.add(f.front_cols[0]) = z0;
-                        *zp.add(f.front_cols[1]) = z1;
-                    }
+                    zp.write(f.front_cols[0], z0);
+                    zp.write(f.front_cols[1], z1);
                     continue;
                 }
 
                 let w1 = &mut my_fa[..k];
                 for r in 0..k {
-                    w1[r] = unsafe { *yp.add(f.front_rows[r]) };
+                    w1[r] = y[f.front_rows[r]];
                 }
                 if n2 > 0 {
                     let z2 = &mut my_fb[..n2];
                     for j in 0..n2 {
-                        z2[j] = unsafe { *zp.add(f.front_cols[k + j]) };
+                        z2[j] = zp.read(f.front_cols[k + j]);
                     }
                     sgemv_n_sub(k, n2, &f.u12, k, z2, w1);
                 }
                 strsv_upper(k, &f.lu_panel, m_f, w1);
                 for r in 0..k {
-                    unsafe { *zp.add(f.front_cols[r]) = w1[r]; }
+                    zp.write(f.front_cols[r], w1[r]);
                 }
             }
         });
@@ -2699,23 +2792,15 @@ pub fn solve_fp32_once_par_ws(
     // 6. Unpermute via perm_c, undo rhs_scale, and apply column scaling D_c in f64.
     let use_cs = factors.col_scale.len() == n;
     if n >= 262_144 {
-        let z_ro = SyncConstPtrF32(ws.z_f32.as_ptr());
-        let x_p = SyncMutPtrF64(x.as_mut_ptr());
-        let perm_c = &factors.perm_c;
-        let col_scale = &factors.col_scale;
-        let chunk = (n.div_ceil(n_threads)).max(4096);
-        pool.parallel_for_chunks(n, chunk, |j0, j1| unsafe {
-            let zp = z_ro.ptr();
-            let xp = x_p.ptr();
-            if use_cs {
-                for j in j0..j1 {
-                    let orig = *perm_c.get_unchecked(j);
-                    *xp.add(orig) = *col_scale.get_unchecked(orig) * ((*zp.add(j) as f64) * rhs_scale);
-                }
-            } else {
-                for j in j0..j1 {
-                    *xp.add(*perm_c.get_unchecked(j)) = (*zp.add(j) as f64) * rhs_scale;
-                }
+        let dst = Values::double(x);
+        let z = &ws.z_f32[..n];
+        let perm = &factors.perm_c;
+        let scale = &factors.col_scale;
+        pool.parallel_for_chunks(n, n.div_ceil(n_threads).max(4096), |j0, j1| {
+            for j in j0..j1 {
+                let orig = perm[j];
+                let val = f64::from(z[j]) * rhs_scale;
+                dst.write(orig, if use_cs { scale[orig] * val } else { val });
             }
         });
     } else if use_cs {
@@ -3290,7 +3375,10 @@ impl BlockPlan for SymbolicLu {
         (self, None)
     }
 }
-type SharedPlan = (Arc<SymbolicLu>, Arc<UnsymPermMap>);
+// A type alias for a tuple would let callers select the private
+// fast path by supplying their own pair of independently edited Arcs.
+#[derive(Debug)]
+pub(crate) struct SharedPlan(Arc<SymbolicLu>, Arc<UnsymPermMap>);
 impl BlockPlan for SharedPlan {
     fn parts(&self) -> (&SymbolicLu, Option<&UnsymPermMap>) {
         (&self.0, Some(&self.1))
@@ -3315,7 +3403,7 @@ pub(crate) fn factor_dominant_block(
         Some(&pre.perm_map),
     )?;
     Ok(Box::new(Fp32BlockFactor {
-        symbolic: (Arc::clone(&pre.symbolic), Arc::clone(&pre.perm_map)),
+        symbolic: SharedPlan(Arc::clone(&pre.symbolic), Arc::clone(&pre.perm_map)),
         factors,
         workspace,
     }))
@@ -3418,10 +3506,21 @@ pub fn solve_fp32_with_gmres_ir_par(
     x: &mut [f64],
     opts: &LuOptions,
     pool: Option<&DagPool>,
-    cached_a_inf: Option<f64>,
+    mut cached_a_inf: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    solve_mixed_ir(a, factors, b, x, opts, false, pool, cached_a_inf, ws, false)
+    solve_mixed_ir(
+        a,
+        factors,
+        b,
+        x,
+        opts,
+        false,
+        pool,
+        &mut cached_a_inf,
+        ws,
+        false,
+    )
 }
 
 /// Refine in the original coordinates, including off-diagonal entries
@@ -3435,7 +3534,7 @@ pub(crate) fn solve_mixed_ir(
     opts: &LuOptions,
     transpose: bool,
     pool: Option<&DagPool>,
-    cached_norm: Option<f64>,
+    cached_norm: &mut Option<f64>,
     ws: &mut SolveWorkspace,
     short_cycle: bool,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
@@ -3499,10 +3598,21 @@ pub fn solve_fp32_transpose_with_gmres_ir_par(
     x: &mut [f64],
     opts: &LuOptions,
     pool: Option<&DagPool>,
-    cached_a_one: Option<f64>,
+    mut cached_a_one: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    solve_mixed_ir(a, factors, b, x, opts, true, pool, cached_a_one, ws, false)
+    solve_mixed_ir(
+        a,
+        factors,
+        b,
+        x,
+        opts,
+        true,
+        pool,
+        &mut cached_a_one,
+        ws,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -3890,7 +4000,10 @@ mod tests {
         let (iters, berr, _rep) =
             solve_fp32_with_gmres_ir(&a, &factors, &b, &mut x, &opts, &mut ws_solve).unwrap();
         assert!(iters >= 1, "FP32 factor requires IR to reach f64 precision");
-        assert!(berr <= opts.ir_tol, "expected berr <= 1e-12, got {berr:.3e}");
+        assert!(
+            berr <= opts.ir_tol,
+            "expected berr <= 1e-12, got {berr:.3e}"
+        );
 
         let mut b_t = vec![0.0; n];
         a.spmv_t(&x_true, &mut b_t);

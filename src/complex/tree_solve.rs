@@ -249,8 +249,7 @@ mod tests {
                 } else {
                     super::super::Upper::Stored
                 },
-                l,
-                u,
+                saved: super::super::Saved::complex(l, u),
             });
         }
         let tree = TreeSolve::build(n, &fronts, &[4, 4, 4, 4, usize::MAX], 2).unwrap();
@@ -294,7 +293,7 @@ mod tests {
                     &mut tmp,
                     trans,
                     pool,
-                    Front::step_rows::<W>,
+                    Front::step::<Row<W>>,
                 );
                 for (p, row) in x.into_iter().enumerate() {
                     for (j, got) in row.0.into_iter().enumerate() {

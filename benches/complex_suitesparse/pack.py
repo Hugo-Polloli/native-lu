@@ -32,12 +32,12 @@ DRIVER_FILES = ("run.py", "manifest.json", "challenges.json", "matrix_hashes.jso
 def archived_sources(revision, include_driver):
     commit = sp.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
-        cwd=ROOT, text=True,
+        cwd=ROOT, text=True, timeout=30,
     ).strip()
     paths = ["Cargo.toml", "Cargo.lock", "src", "python"]
     if include_driver:
         paths.extend(f"{BENCH}/{name}" for name in DRIVER_FILES)
-    archive = sp.check_output(["git", "archive", commit, *paths], cwd=ROOT)
+    archive = sp.check_output(["git", "archive", commit, *paths], cwd=ROOT, timeout=60)
     with tarfile.open(fileobj=io.BytesIO(archive)) as files:
         for entry in files:
             if not entry.isfile():

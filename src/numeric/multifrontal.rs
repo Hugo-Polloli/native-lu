@@ -15,8 +15,10 @@ use crate::kernel::dense_lu::{
 use crate::kernel::gemm_avx512::dgemm_sub;
 use crate::kernel::{SimdLevel, active_simd_level};
 use crate::matrix::{CscMatrix, TripletMatrix};
+use crate::numeric::assembly;
 use crate::numeric::gp_lu::{
-    GpFactors, GpPivotPolicy, GpWorkspace, gp_factor_into, refactor_same_pivots,
+    GpFactors, GpPivotPolicy, GpWorkspace, default_refactor_tol, gp_factor_into,
+    refactor_with_policy,
 };
 use crate::numeric::klu_block::{
     KluBlockFactors, KluBlockPlan, KluSolveWorkspace, KluWorkspace, LargeBlockFactor,
@@ -28,9 +30,7 @@ use crate::numeric::workspace::{
     ContributionData, DisjointVec, FactorWorkspace, FrontWorkspace, LargeFrontPool,
     LocalFrontStats, SyncConstPtr, SyncMutPtr, TLS_FRONT_WS, UnsymPermMap,
 };
-use crate::ordering::btf::{
-    BtfBlock, btf_decompose, extract_btf_blocks_with_limit, should_use_btf_for_mode,
-};
+use crate::ordering::btf::{BtfBlock, extract_btf_blocks_with_limit, matched_split};
 use crate::ordering::compute_ordering_for_analysis;
 #[cfg(test)]
 use crate::ordering::compute_ordering_with_matching;
@@ -139,7 +139,7 @@ impl FrontLuData {
 
 /// Precomputed two-level parallel solve schedule for `LuFactors`:
 /// - `leaf_ranges`: independent contiguous postorder supernode ranges `[lo..hi)` whose eliminated
-///   rows and columns are strictly disjoint across all ranges (executed in parallel with zero atomics).
+///   rows and columns are strictly disjoint across all ranges (executed in parallel).
 /// - `top_nodes`: upper-closed ancestor supernodes in ascending postorder (executed bottom-up in
 ///   forward solve and top-down in backward solve with intra-front parallel GEMV/TRSV).
 /// - `p_row_id[r]` / `p_orig_row`: compact mapping `0..p_orig_row.len()` for rows eliminated in
@@ -486,16 +486,17 @@ impl LuFactors {
             for i in 0..k {
                 y1[i] = w_vec[f.front_rows[i]];
             }
+            // Inverse columns and other sparse RHS reach only a
+            // subset of fronts during forward substitution.
+            if y1.iter().all(|&x| x == 0.) {
+                continue;
+            }
             dtrsv_lower_unit(k, &f.lu_panel, m, y1);
             for i in 0..k {
                 w_vec[f.front_rows[i]] = y1[i];
             }
             if m_rem > 0 {
                 let upd = &mut loc_n[..m_rem];
-                upd.fill(0.0);
-                // upd = 0 - L21 * y1 -> we add upd to w_vec[R2]
-                // Wait: dgemv_n_sub computes y <- y - A * x!
-                // Gather w_vec[R2] into upd, run dgemv_n_sub, scatter back!
                 let r2 = &f.front_rows[k..m];
                 for i in 0..m_rem {
                     upd[i] = w_vec[r2[i]];
@@ -594,6 +595,9 @@ impl LuFactors {
             let c1 = &f.front_cols[..k];
             for j in 0..k {
                 v1[j] = v_vec[c1[j]];
+            }
+            if v1.iter().all(|&x| x == 0.) {
+                continue;
             }
             dtrsv_upper_t(k, &f.lu_panel, m, v1);
             for j in 0..k {
@@ -1345,6 +1349,8 @@ pub fn factor_multifrontal_with_workspace(
     pool: &DagPool,
     ws: &mut FactorWorkspace,
 ) -> Result<LuFactors, LuError> {
+    opts.validate()?;
+    ws.invalidate_perm_map();
     if !mat.is_square() || mat.n_cols != sym.n {
         return Err(LuError::DimensionMismatch(format!(
             "factor_multifrontal: matrix {}x{} does not match symbolic n={}",
@@ -1352,6 +1358,11 @@ pub fn factor_multifrontal_with_workspace(
         )));
     }
     let n = mat.n_cols;
+    mat.validate()?;
+    super::validate::symbolic(sym)?;
+    if let Some(m) = matching {
+        super::validate::matching(n, m)?;
+    }
     let (perm_r, perm_c) = compose_postorder_perms(matching, &sym.postorder_perm);
     let (row_scale, col_scale) = if let Some(m) = matching {
         (m.row_scale.clone(), m.col_scale.clone())
@@ -1359,24 +1370,22 @@ pub fn factor_multifrontal_with_workspace(
         (vec![1.0; n], vec![1.0; n])
     };
 
-    let rebuild_map = match ws.perm_map.as_ref() {
-        Some(m) => m.n != n || m.nnz_a != mat.nnz(),
-        None => true,
-    };
-    if rebuild_map {
-        ws.perm_map = Some(UnsymPermMap::build_par(
-            mat,
-            &perm_r,
-            &perm_c,
-            &sym.snode_col_ptr,
-            &sym.snode_row_ptr,
-            &sym.snode_row_idx,
-            pool,
-        )?);
-    }
+    // A new matrix can have the same size and nnz as the old one
+    // but place those entries in different fronts. Only the explicit
+    // values-only operation below may reuse this map.
+    ws.perm_map = Some(UnsymPermMap::build_par(
+        mat,
+        &perm_r,
+        &perm_c,
+        &sym.snode_col_ptr,
+        &sym.snode_row_ptr,
+        &sym.snode_row_idx,
+        pool,
+    )?);
+    ws.value_order = Some((perm_r.clone(), perm_c.clone()));
 
-    let mc64_scaled = matching.is_some()
-        && !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
+    let mc64_scaled =
+        matching.is_some() && !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
 
     let perm_map = ws.perm_map.take().unwrap();
     let res = factor_multifrontal_core(
@@ -1411,12 +1420,25 @@ pub fn refactor_multifrontal_values(
     pool: &DagPool,
     ws: &mut FactorWorkspace,
 ) -> Result<LuFactors, LuError> {
-    let Some(perm_map) = ws.perm_map.take() else {
+    opts.validate()?;
+    let (Some((pr, pc)), Some(map)) = (&ws.value_order, &ws.perm_map) else {
         return Err(LuError::InvalidOption(
-            "refactor_multifrontal_values called before initial factor_multifrontal_with_workspace"
-                .into(),
+            "refactor_multifrontal_values requires a prior factorization".into(),
         ));
     };
+    if pr != &perm_r
+        || pc != &perm_c
+        || pc != &sym.postorder_perm
+        || row_scale.len() != sym.n
+        || col_scale.len() != sym.n
+    {
+        return Err(LuError::InvalidOption(
+            "value-only refactor changed the permutation or scale dimensions".into(),
+        ));
+    }
+    super::validate::symbolic(sym)?;
+    super::validate::scatter(sym, map, None)?;
+    let perm_map = ws.perm_map.take().unwrap();
     let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
     let res = factor_multifrontal_core(
         values,
@@ -1456,6 +1478,14 @@ fn factor_multifrontal_core(
     let n = sym.n;
     let num_sn = sym.num_supernodes;
 
+    if raw_vals.len() != perm_map.nnz_a {
+        return Err(LuError::DimensionMismatch(format!(
+            "values.len() = {} != analyzed nnz = {}",
+            raw_vals.len(),
+            perm_map.nnz_a
+        )));
+    }
+
     if n == 0 || num_sn == 0 {
         return Ok(LuFactors {
             n,
@@ -1474,14 +1504,6 @@ fn factor_multifrontal_core(
             },
             solve_sched: None,
         });
-    }
-
-    if raw_vals.len() != perm_map.nnz_a {
-        return Err(LuError::DimensionMismatch(format!(
-            "values.len() = {} != analyzed nnz = {}",
-            raw_vals.len(),
-            perm_map.nnz_a
-        )));
     }
     if !skip_finite_check {
         validate_finite_values(raw_vals)?;
@@ -1557,7 +1579,7 @@ fn factor_multifrontal_core(
         max_abs_b
     };
     let scaled_small_pivot_tol = if opts.small_pivot_tol > 0.0 {
-        (opts.small_pivot_tol * max_abs_b).max(f64::MIN_POSITIVE * 1e6)
+        super::perturbation_floor(opts.small_pivot_tol, max_abs_b)?
     } else if opts.scaling == ScalingMode::None {
         // Without scaling, entries across rows/columns can legitimately span >15 orders
         // of magnitude (e.g. scaled permutation matrices); keep panel tolerance at 0.0 and
@@ -1571,7 +1593,7 @@ fn factor_multifrontal_core(
     // per-row and per-column entry norms in postordered coordinates so rank-deficient cancellation
     // (e.g. `row 1 = 2.5 * row 0`) is rejected cleanly while scaled permutation / wildly unbalanced
     // triangular matrices (`|piv| == min(row_max, col_max)`) pass without false positives.
-    let strict_rc_norms_owned: Option<(Vec<f64>, Vec<f64>)> =
+    let strict_rc_norms_owned: Option<(Vec<f64>, Vec<f64>, bool)> =
         if opts.small_pivot_tol == 0.0 && opts.scaling == ScalingMode::None {
             let mut rm = vec![0.0f64; n];
             let mut cm = vec![0.0f64; n];
@@ -1618,17 +1640,20 @@ fn factor_multifrontal_core(
             // Only apply local per-(row,col) cancellation floor when the unscaled matrix's
             // row/column norms do not span >8 decades (on 1e+-12 unscaled matrices, a valid
             // pivot dr[i]*dc[i] can legitimately be 1e-16 smaller than min(row_max, col_max)).
-            if min_n.is_finite() && min_n > 0.0 && (max_n / min_n) <= 1e8 {
-                Some((rm, cm))
-            } else {
-                None
-            }
+            Some((
+                rm,
+                cm,
+                min_n.is_finite() && min_n > 0. && max_n / min_n <= 1e8,
+            ))
         } else {
             None
         };
-    let strict_rc_norms: Option<(&[f64], &[f64])> = strict_rc_norms_owned
+    let input_norms = strict_rc_norms_owned
         .as_ref()
-        .map(|(rm, cm)| (rm.as_slice(), cm.as_slice()));
+        .map(|(rm, cm, _)| (rm.as_slice(), cm.as_slice()));
+    let panel_peak = super::rank::Peak::default();
+    let peak = &panel_peak;
+    let strict_rc_norms = input_norms.filter(|_| strict_rc_norms_owned.as_ref().unwrap().2);
 
     let _ = prof;
 
@@ -1701,7 +1726,10 @@ fn factor_multifrontal_core(
                 opts,
                 base_pivot_tol,
                 scaled_small_pivot_tol,
+                scale_ref,
                 strict_rc_norms,
+                input_norms.map(|(_, cm)| cm),
+                peak,
                 dispatch,
                 max_front_bytes,
                 &mut fws,
@@ -1733,7 +1761,10 @@ fn factor_multifrontal_core(
                     opts,
                     base_pivot_tol,
                     scaled_small_pivot_tol,
+                    scale_ref,
                     strict_rc_norms,
+                    input_norms.map(|(_, cm)| cm),
+                    peak,
                     None,
                     max_front_bytes,
                     &mut fws,
@@ -1800,7 +1831,10 @@ fn factor_multifrontal_core(
                         opts,
                         base_pivot_tol,
                         scaled_small_pivot_tol,
+                        scale_ref,
                         strict_rc_norms,
+                        input_norms.map(|(_, cm)| cm),
+                        peak,
                         nested_dispatch,
                         max_front_bytes,
                         &mut fws,
@@ -1843,7 +1877,10 @@ fn factor_multifrontal_core(
                         opts,
                         base_pivot_tol,
                         scaled_small_pivot_tol,
+                        scale_ref,
                         strict_rc_norms,
+                        input_norms.map(|(_, cm)| cm),
+                        peak,
                         top_dispatch,
                         max_front_bytes,
                         &mut fws,
@@ -1871,10 +1908,35 @@ fn factor_multifrontal_core(
     let stats_done = stats_slots.into_vec();
 
     if let Some(err) = abort_guard.take_error() {
+        let split = matches!(err, LuError::Singular(_))
+            && opts.small_pivot_tol == 0.
+            && opts.supernode_relax > 1
+            && num_sn < n;
         drop(contribs_done);
         drop(fronts);
         drop(stats_done);
         ws.fronts.clear();
+        if split
+            && let Some((fundamental, scatter, retry)) =
+                assembly::split_plan(sym, perm_map, &perm_r, &perm_c, opts, pool)?
+        {
+            let mut result = factor_multifrontal_core(
+                raw_vals,
+                &fundamental,
+                &scatter,
+                perm_r,
+                perm_c,
+                row_scale,
+                col_scale,
+                &retry,
+                mc64_scaled,
+                pool,
+                ws,
+                skip_finite_check,
+            )?;
+            result.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+            return Ok(result);
+        }
         return Err(err);
     }
 
@@ -1941,7 +2003,7 @@ fn factor_multifrontal_core(
         );
     }
 
-    Ok(LuFactors {
+    let mut factors = LuFactors {
         n,
         fronts,
         perm_r,
@@ -1952,7 +2014,132 @@ fn factor_multifrontal_core(
         max_front_n,
         stats,
         solve_sched,
-    })
+    };
+    if opts.small_pivot_tol == 0. {
+        let diag = factors.fronts.iter().flat_map(|f| {
+            (0..f.k_elim).map(move |j| {
+                let r = f.front_rows[j];
+                let c = f.front_cols[j];
+                let bound = input_norms.map_or(scale_ref, |(rm, cm)| rm[r].min(cm[c]));
+                (r, c, f.lu_panel[j * (f.m_f + 1)].abs(), bound)
+            })
+        });
+        let (pr, pc) = (&factors.perm_r, &factors.perm_c);
+        let least = input_norms.map_or(scale_ref, |(_, cm)| {
+            cm.iter().copied().fold(f64::INFINITY, f64::min)
+        });
+        let entries = (0..n).flat_map(|j| {
+            let lo = perm_map.lower_col_ptr[j]..perm_map.lower_col_ptr[j + 1];
+            let hi = perm_map.upper_row_ptr[j]..perm_map.upper_row_ptr[j + 1];
+            lo.map(move |p| {
+                (
+                    pr[perm_map.lower_new_row[p] as usize],
+                    pc[j],
+                    raw_vals[perm_map.lower_val_map[p]],
+                )
+            })
+            .chain(hi.map(move |p| {
+                (
+                    pr[j],
+                    pc[perm_map.upper_new_col[p] as usize],
+                    raw_vals[perm_map.upper_val_map[p]],
+                )
+            }))
+        });
+        let apply = |b: &[f64], t: bool| {
+            let mut x = vec![0.; n];
+            if t {
+                factors.solve_transpose_into(b, &mut x, &mut [])?;
+            } else {
+                factors.solve_into(b, &mut x, &mut [])?;
+            }
+            Ok(x)
+        };
+        if let Some(pivot) = super::rank::Candidates::weakest(
+            diag,
+            pr,
+            pc,
+            base_pivot_tol,
+            peak.bound(least),
+            |growth| {
+                for f in &factors.fronts {
+                    super::rank::update_growth(
+                        f.m_f,
+                        &f.front_cols,
+                        f.k_elim,
+                        &f.lu_panel,
+                        &f.u12,
+                        false,
+                        f64::abs,
+                        |j| input_norms.map_or(scale_ref, |(_, cm)| cm[j]),
+                        growth,
+                    );
+                }
+            },
+        ) {
+            if pivot.needs_repivot(
+                n,
+                Some(pool),
+                |r, c| {
+                    let r = pr.iter().position(|&i| i == r).unwrap();
+                    let c = pc.iter().position(|&j| j == c).unwrap();
+                    if let Some((rm, cm)) = input_norms {
+                        return rm[r].min(cm[c]);
+                    }
+                    // One side of each line is contiguous. Find the other
+                    // half by streaming the compact indices. Only entries
+                    // on these two lines need a gather from the raw matrix.
+                    let lo = &perm_map.lower_val_map;
+                    let hi = &perm_map.upper_val_map;
+                    let peak =
+                        |ids: &[usize]| ids.iter().map(|&p| raw_vals[p].abs()).fold(0., f64::max);
+                    let mut row =
+                        peak(&hi[perm_map.upper_row_ptr[r]..perm_map.upper_row_ptr[r + 1]]);
+                    let mut col =
+                        peak(&lo[perm_map.lower_col_ptr[c]..perm_map.lower_col_ptr[c + 1]]);
+                    for (p, &i) in perm_map.lower_new_row.iter().enumerate() {
+                        if i as usize == r {
+                            row = row.max(raw_vals[lo[p]].abs());
+                        }
+                    }
+                    for (p, &j) in perm_map.upper_new_col.iter().enumerate() {
+                        if j as usize == c {
+                            col = col.max(raw_vals[hi[p]].abs());
+                        }
+                    }
+                    row.min(col)
+                },
+                apply,
+                entries.clone(),
+            )? {
+                debug_assert!(opts.pivot_tol < 1.);
+                let mut retry = opts.clone();
+                retry.pivot_tol = 1.;
+                ws.fronts = factors.fronts;
+                let mut result = factor_multifrontal_core(
+                    raw_vals,
+                    sym,
+                    perm_map,
+                    factors.perm_r,
+                    factors.perm_c,
+                    factors.row_scale,
+                    factors.col_scale,
+                    &retry,
+                    mc64_scaled,
+                    pool,
+                    ws,
+                    skip_finite_check,
+                )?;
+                result.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+                return Ok(result);
+            }
+        }
+        if super::rank::probe_small_system(opts, n) {
+            super::rank::check_inverse(n, scale_ref, false, apply, entries)?;
+        }
+    }
+    factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok(factors)
 }
 
 // ============================================================================
@@ -2008,7 +2195,10 @@ fn factor_supernode(
     opts: &LuOptions,
     base_pivot_tol: f64,
     scaled_small_pivot_tol: f64,
+    scale_ref: f64,
     strict_rc_norms: Option<(&[f64], &[f64])>,
+    input_columns: Option<&[f64]>,
+    peak: &super::rank::Peak,
     dispatch: Option<ParDispatch<'_>>,
     max_front_bytes: usize,
     fws: &mut FrontWorkspace,
@@ -2071,14 +2261,14 @@ fn factor_supernode(
         front_cols = Vec::new();
     }
     if front_rows.capacity() < m_f {
-        front_rows.try_reserve_exact(m_f).map_err(|_| {
-            LuError::AllocationFailed(format!("OOM allocating front_rows ({m_f})"))
-        })?;
+        front_rows
+            .try_reserve_exact(m_f)
+            .map_err(|_| LuError::AllocationFailed(format!("OOM allocating front_rows ({m_f})")))?;
     }
     if front_cols.capacity() < n_f {
-        front_cols.try_reserve_exact(n_f).map_err(|_| {
-            LuError::AllocationFailed(format!("OOM allocating front_cols ({n_f})"))
-        })?;
+        front_cols
+            .try_reserve_exact(n_f)
+            .map_err(|_| LuError::AllocationFailed(format!("OOM allocating front_cols ({n_f})")))?;
     }
     fws.child_delayed_offsets.clear();
 
@@ -2105,7 +2295,27 @@ fn factor_supernode(
     // Taking the first child preserves the order of the floating-point sum.
     let mut front_ld = ld;
     let mut front_offset = 0usize;
-    let adopt = all_fast_path
+    let many = assembly::compensated(child_blocks.len(), n_f, opts.pivot_tol)
+        || child_blocks.len() >= 2
+            && child_blocks.iter().any(|(child, cb)| {
+                let (data, stride) = match &cb.data {
+                    ContributionData::Packed(v) => (v.as_slice(), cb.dim),
+                    ContributionData::Direct { buf, ld, offset } => {
+                        (&buf.as_slice()[*offset..], *ld)
+                    }
+                };
+                assembly::update_growth(
+                    data,
+                    stride,
+                    &cb.delayed_cols,
+                    sym.snode_update_rows(*child),
+                    false,
+                    f64::abs,
+                    |j| input_columns.map_or(scale_ref, |cm| cm[j]),
+                )
+            });
+    let adopt = !many
+        && all_fast_path
         && child_blocks.first().is_some_and(|(child, cb)| {
             cb.dim == m_f
                 && matches!(cb.data, ContributionData::Direct { .. })
@@ -2207,6 +2417,43 @@ fn factor_supernode(
     // 5. Delayed pivots affect the local map, never the source stride.
     // Consume dense and packed children in their original symbolic order.
     {
+        if many {
+            let blocks = child_blocks.iter().enumerate().map(|(i, (child, cb))| {
+                let (data, stride) = match &cb.data {
+                    ContributionData::Packed(data) => (data.as_slice(), cb.dim),
+                    ContributionData::Direct { buf, ld, offset } => {
+                        (&buf.as_slice()[*offset..], *ld)
+                    }
+                };
+                let offset = fws.child_delayed_offsets.get(i).copied().unwrap_or(base_k);
+                assembly::Block::new(
+                    sym.rel_map_of(*child),
+                    data,
+                    stride,
+                    base_k,
+                    num_child_delayed,
+                    offset,
+                    cb.delayed_rows.len(),
+                )
+            });
+            assembly::accumulate(
+                &mut fws.front.as_mut_slice()[front_offset..],
+                front_ld,
+                n_f,
+                blocks,
+                dispatch.map(ParDispatch::pool),
+                false,
+                |v| v,
+                |v| v,
+                |v| v,
+            );
+            for (_, cb) in child_blocks.drain(..) {
+                match cb.data {
+                    ContributionData::Packed(data) => fws.recycle_cb_buf(data, cb_pool),
+                    ContributionData::Direct { buf, .. } => large_front_pool.release(buf),
+                }
+            }
+        }
         for (i, (child, cb)) in child_blocks.drain(..).enumerate() {
             let rel = sym.rel_map_of(child);
             let map = if all_fast_path {
@@ -2350,6 +2597,7 @@ fn factor_supernode(
     let mut lu_panel = std::mem::take(&mut front_slot.lu_panel);
     let mut u12 = std::mem::take(&mut front_slot.u12);
     extract_lu_panels_into_par(
+        peak,
         &fws.front.as_slice()[front_offset..],
         front_ld,
         m_f,
@@ -2839,7 +3087,7 @@ fn extend_add_rect_par(
     if m_cb == 0 || n_cb == 0 {
         return;
     }
-    debug_assert_eq!(rel_map.len(), m_cb);
+    assert_eq!(rel_map.len(), m_cb);
     assert!(
         cb_data.len() >= m_cb * n_cb,
         "extend_add_rect_par: cb_data len {} < {}",
@@ -3007,10 +3255,59 @@ fn pack_cb_rect_into_par(
     }
 }
 
+// Read and validate a column while copying it into its final panel.
+// The unsigned reduction also preserves NaN and infinity witnesses.
+fn copy_factor_columns(
+    src: &[f64],
+    ld: usize,
+    rows: usize,
+    cols: usize,
+    dispatch: Option<ParDispatch<'_>>,
+    dst: &mut Vec<f64>,
+    exposure: &super::rank::Peak,
+) -> Result<(), LuError> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| LuError::AllocationFailed("panel extent overflow".into()))?;
+    assert!(
+        dst.is_empty() && ld >= rows && src.len() >= rows && (src.len() - rows) / ld >= cols - 1
+    );
+    let spare = &mut dst.spare_capacity_mut()[..len];
+    let save = |offset: usize, part: &mut [std::mem::MaybeUninit<f64>]| {
+        let mut bits = 0u64;
+        for (p, col) in part.chunks_exact_mut(rows).enumerate() {
+            let j = offset / rows + p;
+            let mut hi = 0;
+            for (z, &v) in col.iter_mut().zip(&src[j * ld..j * ld + rows]) {
+                z.write(v);
+                hi = hi.max(v.abs().to_bits());
+            }
+            bits = bits.max(hi);
+        }
+        exposure.include(f64::from_bits(bits));
+    };
+    if let Some(d) = dispatch.filter(|d| d.should_parallelize(cols, PAR_CB_THRESHOLD)) {
+        let width = cols.div_ceil(d.num_threads() * 4);
+        crate::parallel::for_chunks_mut(d.pool(), spare, width * rows, save);
+    } else {
+        save(0, spare);
+    }
+    // SAFETY: all chunks are whole columns, the validated source covers
+    // every element, and for_chunks_mut has joined every writer.
+    unsafe {
+        dst.set_len(len);
+    }
+    Ok(())
+}
+
 /// Extract compact `lu_panel` (`m_f x k_elim`) and `u12` (`k_elim x (n_f - k_elim)`) reusing
 /// recycled `Vec<f64>` capacities across `refactor_values()`.
 #[allow(clippy::too_many_arguments)]
 fn extract_lu_panels_into_par(
+    peak: &super::rank::Peak,
     front: &[f64],
     ld: usize,
     m_f: usize,
@@ -3029,11 +3326,9 @@ fn extract_lu_panels_into_par(
         *lu_panel = Vec::new();
     }
     if lu_panel.capacity() < lu_len {
-        lu_panel
-            .try_reserve_exact(lu_len)
-            .map_err(|_| {
-                LuError::AllocationFailed(format!("OOM allocating lu_panel ({lu_len} elems)"))
-            })?;
+        lu_panel.try_reserve_exact(lu_len).map_err(|_| {
+            LuError::AllocationFailed(format!("OOM allocating lu_panel ({lu_len} elems)"))
+        })?;
     }
 
     u12.clear();
@@ -3041,86 +3336,30 @@ fn extract_lu_panels_into_par(
         *u12 = Vec::new();
     }
     if u12.capacity() < u12_len {
-        u12.try_reserve_exact(u12_len)
-            .map_err(|_| {
-                LuError::AllocationFailed(format!("OOM allocating u12 ({u12_len} elems)"))
-            })?;
+        u12.try_reserve_exact(u12_len).map_err(|_| {
+            LuError::AllocationFailed(format!("OOM allocating u12 ({u12_len} elems)"))
+        })?;
     }
 
-    if lu_len > 0 {
-        let dst_raw = lu_panel.spare_capacity_mut()[..lu_len].as_mut_ptr() as *mut f64;
-        let src_base = SyncConstPtr(front.as_ptr());
-        let dst_base = SyncMutPtr(dst_raw);
-        if let Some(d) = dispatch.filter(|d| d.should_parallelize(k_elim, PAR_CB_THRESHOLD)) {
-            let n_chunks = (d.num_threads() * 4).clamp(1, k_elim);
-            let cols_per = k_elim.div_ceil(n_chunks);
-            let actual = k_elim.div_ceil(cols_per);
-            d.parallel_for(actual, |t| {
-                let j0 = t * cols_per;
-                let j1 = (j0 + cols_per).min(k_elim);
-                for j in j0..j1 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src_base.as_ptr().add(j * ld),
-                            dst_base.as_ptr().add(j * m_f),
-                            m_f,
-                        );
-                    }
-                }
-            });
-        } else {
-            for j in 0..k_elim {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        front.as_ptr().add(j * ld),
-                        dst_raw.add(j * m_f),
-                        m_f,
-                    );
-                }
-            }
-        }
-        unsafe {
-            lu_panel.set_len(lu_len);
-        }
+    let local = super::rank::Peak::default();
+    copy_factor_columns(front, ld, m_f, k_elim, dispatch, lu_panel, &local)?;
+    if k_elim > 0 && n_rem > 0 {
+        copy_factor_columns(
+            &front[k_elim * ld..],
+            ld,
+            k_elim,
+            n_rem,
+            dispatch,
+            u12,
+            &local,
+        )?;
     }
-
-    if u12_len > 0 {
-        let dst_raw = u12.spare_capacity_mut()[..u12_len].as_mut_ptr() as *mut f64;
-        let src_base = SyncConstPtr(front.as_ptr());
-        let dst_base = SyncMutPtr(dst_raw);
-        if let Some(d) = dispatch.filter(|d| d.should_parallelize(n_rem, PAR_CB_THRESHOLD)) {
-            let n_chunks = (d.num_threads() * 4).clamp(1, n_rem);
-            let cols_per = n_rem.div_ceil(n_chunks);
-            let actual = n_rem.div_ceil(cols_per);
-            d.parallel_for(actual, |t| {
-                let j0 = t * cols_per;
-                let j1 = (j0 + cols_per).min(n_rem);
-                for j in j0..j1 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src_base.as_ptr().add((k_elim + j) * ld),
-                            dst_base.as_ptr().add(j * k_elim),
-                            k_elim,
-                        );
-                    }
-                }
-            });
-        } else {
-            for j in 0..n_rem {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        front.as_ptr().add((k_elim + j) * ld),
-                        dst_raw.add(j * k_elim),
-                        k_elim,
-                    );
-                }
-            }
-        }
-        unsafe {
-            u12.set_len(u12_len);
-        }
+    let top = local.value();
+    if !top.is_finite() {
+        return Err(LuError::NumericalBreakdown("nonfinite factor panel".into()));
     }
-
+    let ceiling = top.max(1.);
+    peak.include(ceiling * ceiling);
     Ok(())
 }
 
@@ -3259,11 +3498,7 @@ unsafe fn extend_add_range_scalar(
                         dst_start,
                         len,
                     } => unsafe {
-                        add_contiguous_scalar(
-                            col_ptr.add(dst_start),
-                            col_src.add(src_start),
-                            len,
-                        );
+                        add_contiguous_scalar(col_ptr.add(dst_start), col_src.add(src_start), len);
                     },
                     MapSeg::Gapped { src_start, len } => unsafe {
                         scatter_add_scalar_4x(
@@ -3319,11 +3554,7 @@ unsafe fn extend_add_range_neon(
                         dst_start,
                         len,
                     } => unsafe {
-                        add_contiguous_neon(
-                            col_ptr.add(dst_start),
-                            col_src.add(src_start),
-                            len,
-                        );
+                        add_contiguous_neon(col_ptr.add(dst_start), col_src.add(src_start), len);
                     },
                     MapSeg::Gapped { src_start, len } => unsafe {
                         scatter_add_scalar_4x(
@@ -3406,7 +3637,7 @@ unsafe fn extend_add_range_avx512(
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(dst_base.add(next_c_p * ld + dst0) as *const i8);
                     _mm_prefetch::<_MM_HINT_T0>(
-                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8
                     );
                 }
             }
@@ -3432,10 +3663,10 @@ unsafe fn extend_add_range_avx512(
                 };
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(
-                        dst_base.add(next_c_p * ld + first_dst) as *const i8,
+                        dst_base.add(next_c_p * ld + first_dst) as *const i8
                     );
                     _mm_prefetch::<_MM_HINT_T0>(
-                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8
                     );
                 }
             }
@@ -3446,11 +3677,7 @@ unsafe fn extend_add_range_avx512(
                         dst_start,
                         len,
                     } => unsafe {
-                        add_contiguous_avx512(
-                            col_ptr.add(dst_start),
-                            col_src.add(src_start),
-                            len,
-                        );
+                        add_contiguous_avx512(col_ptr.add(dst_start), col_src.add(src_start), len);
                     },
                     MapSeg::Gapped { src_start, len } => unsafe {
                         scatter_add_scalar_4x(
@@ -3492,7 +3719,7 @@ unsafe fn extend_add_range_avx2(
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(dst_base.add(next_c_p * ld + dst0) as *const i8);
                     _mm_prefetch::<_MM_HINT_T0>(
-                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8
                     );
                 }
             }
@@ -3518,10 +3745,10 @@ unsafe fn extend_add_range_avx2(
                 };
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(
-                        dst_base.add(next_c_p * ld + first_dst) as *const i8,
+                        dst_base.add(next_c_p * ld + first_dst) as *const i8
                     );
                     _mm_prefetch::<_MM_HINT_T0>(
-                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8,
+                        src_base.add(src_offset + (j + 1) * src_ld) as *const i8
                     );
                 }
             }
@@ -3532,11 +3759,7 @@ unsafe fn extend_add_range_avx2(
                         dst_start,
                         len,
                     } => unsafe {
-                        add_contiguous_avx2(
-                            col_ptr.add(dst_start),
-                            col_src.add(src_start),
-                            len,
-                        );
+                        add_contiguous_avx2(col_ptr.add(dst_start), col_src.add(src_start), len);
                     },
                     MapSeg::Gapped { src_start, len } => unsafe {
                         scatter_add_scalar_4x(
@@ -3724,7 +3947,9 @@ fn block_values_fingerprint(values: &[f64]) -> u64 {
     for s in 0..samples {
         let idx = (s * (len - 1)) / samples.saturating_sub(1).max(1);
         let bits = values[idx].to_bits();
-        h = (h ^ bits).rotate_left(11).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = (h ^ bits)
+            .rotate_left(11)
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
     }
     h
 }
@@ -3911,6 +4136,23 @@ impl LargeBlockFactor for MultifrontalBlockFactor {
     ) -> Result<(), LuError> {
         // Keep `perm_r/perm_c/row_scale/col_scale` intact on `self.factors` even if
         // factorization fails (e.g., transient singular mutation followed by recovery).
+        opts.validate()?;
+        if values.len() != self.perm_map.nnz_a {
+            return Err(LuError::DimensionMismatch(
+                "block values do not match the scatter map".into(),
+            ));
+        }
+        self.workspace
+            .block_plan
+            .check(&self.symbolic, &self.perm_map)?;
+        super::validate::layout(
+            &self.symbolic,
+            &self.factors.perm_r,
+            &self.factors.perm_c,
+            &self.factors.row_scale,
+            &self.factors.col_scale,
+            &mut self.workspace.perm_row_scale,
+        )?;
         let perm_r = self.factors.perm_r.clone();
         let perm_c = self.factors.perm_c.clone();
         let row_scale = self.factors.row_scale.clone();
@@ -3947,6 +4189,8 @@ pub fn klu_multifrontal_hook(
     opts: &LuOptions,
     pool: &DagPool,
 ) -> Result<Option<Box<dyn LargeBlockFactor>>, LuError> {
+    opts.validate()?;
+    block_mat.validate()?;
     let mut local_ws = Mc64Workspace::new();
     let Some(pre) = preanalyze_mf_block((block_mat, None), opts, &mut local_ws, Some(pool))? else {
         return Ok(None);
@@ -3975,6 +4219,7 @@ fn factor_preanalyzed_mf_block(
         &mut workspace,
         false,
     )?;
+    workspace.block_plan.remember(&pre.symbolic, &pre.perm_map);
     Ok(Some(Box::new(MultifrontalBlockFactor {
         symbolic: Arc::clone(&pre.symbolic),
         perm_map: Arc::clone(&pre.perm_map),
@@ -4157,10 +4402,7 @@ impl HybridFactors {
             HybridFactors::SparseGp { .. } => {
                 let n = self.stats().n;
                 for c in 0..nrhs {
-                    self.solve_once_into(
-                        &rhs[c * n..(c + 1) * n],
-                        &mut sol[c * n..(c + 1) * n],
-                    )?;
+                    self.solve_once_into(&rhs[c * n..(c + 1) * n], &mut sol[c * n..(c + 1) * n])?;
                 }
                 Ok(())
             }
@@ -4475,17 +4717,7 @@ fn analyze_impl(
         )
     {
         let t_btf0 = Instant::now();
-        let find_blocks = || {
-            let matching = crate::ordering::btf::max_cardinality_matching(mat)?;
-            if !matching.is_full_rank() {
-                return Err(LuError::StructurallySingular {
-                    rank: matching.structural_rank,
-                    n,
-                });
-            }
-            let decomposition = btf_decompose(mat, Some(&matching))?;
-            Ok((matching, decomposition))
-        };
+        let find_blocks = || crate::ordering::btf::structural_split(mat, opts.btf);
         // BTF and the diagonal numerical certificate inspect the same
         // immutable input. On a sparse circuit they often cost about the
         // same. A reducible matrix keeps the structural plan and discards
@@ -4495,7 +4727,7 @@ fn analyze_impl(
             && pool.num_threads() > 1
             && n >= 65536
             && (n.saturating_mul(3)..=n.saturating_mul(9).min(4_000_000)).contains(&nnz_a);
-        let (struct_matching, btf) = if overlap {
+        let split = if overlap {
             let structural = OnceLock::new();
             let numerical = OnceLock::new();
             let workspace = std::sync::Mutex::new(&mut *mc64_ws);
@@ -4514,8 +4746,12 @@ fn analyze_impl(
         };
         struct_rank_verified = true;
         let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
-        profile_btf("btf_first", btf_ms, btf.num_blocks);
-        if should_use_btf_for_mode(&btf, opts.btf) {
+        profile_btf(
+            "btf_first",
+            btf_ms,
+            split.as_ref().map_or(0, |(_, b)| b.num_blocks),
+        );
+        if let Some((struct_matching, btf)) = split {
             drop(early_diagonal);
             let mc64_scaled = !matches!(opts.scaling, ScalingMode::None | ScalingMode::Ruiz);
             return finalize_btf_klu_analysis(
@@ -4568,10 +4804,10 @@ fn analyze_impl(
         opts.btf == BtfMode::Off || n <= 1 || btf_already_checked_irreducible || skip_btf_mesh;
     if !skip_btf {
         let t_btf0 = Instant::now();
-        let btf = btf_decompose(mat, Some(&matching))?;
+        let split = matched_split(mat, &matching, opts.btf)?;
         let btf_ms = t_btf0.elapsed().as_secs_f64() * 1e3;
-        profile_btf("btf", btf_ms, btf.num_blocks);
-        if should_use_btf_for_mode(&btf, opts.btf) {
+        profile_btf("btf", btf_ms, split.as_ref().map_or(0, |b| b.num_blocks));
+        if let Some(btf) = split {
             return finalize_btf_klu_analysis(
                 mat,
                 equation_groups,
@@ -4673,7 +4909,50 @@ pub fn hybrid_factor(
     opts: &LuOptions,
     pool: &DagPool,
 ) -> Result<HybridFactors, LuError> {
+    opts.validate()?;
+    mat.validate()?;
+    check_analysis(analysis, Some(mat))?;
     hybrid_factor_with_mixed_block(mat, analysis, opts, pool, false)
+}
+
+// HybridAnalysis exposes a replaceable plan and matching. Verify they
+// still describe the cached scatter before entering the private fast path.
+fn check_analysis(analysis: &HybridAnalysis, original: Option<&CscMatrix>) -> Result<(), LuError> {
+    if original.is_some_and(|a| {
+        a.n_cols != analysis.n || a.n_rows != analysis.n || a.nnz() != analysis.nnz_a
+    }) {
+        return Err(LuError::InvalidMatrix(
+            "matrix does not match the hybrid analysis".into(),
+        ));
+    }
+    if let (HybridPlan::BtfKlu { btf, plan }, Some(a)) = (&analysis.plan, original) {
+        super::validate::btf(a, btf, plan)?;
+    }
+    if let HybridPlan::Multifrontal { symbolic: sym, .. } = &analysis.plan {
+        super::validate::symbolic(sym)?;
+        let matching = &analysis.matching;
+        super::validate::matching(sym.n, matching)?;
+        if let Some((pr, pc, map)) = &analysis.mf_perm_cache {
+            if sym.n != analysis.n
+                || map.nnz_a != analysis.nnz_a
+                || pc != &sym.postorder_perm
+                || pc
+                    .iter()
+                    .zip(pr)
+                    .any(|(&c, &r)| matching.col_to_row[c] != r)
+            {
+                return Err(LuError::InvalidMatrix(
+                    "matching differs from cached plan".into(),
+                ));
+            }
+            super::validate::scatter(
+                sym,
+                map,
+                original.map(|a| (a, pr.as_slice(), pc.as_slice())),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 // Only the stateful solver can certify a mixed diagonal block against
@@ -4796,11 +5075,7 @@ pub(crate) fn hybrid_factor_with_mixed_block(
                 &mut scaled_mat.values,
             )?;
             let mut gp_ws = GpWorkspace::with_capacity(analysis.n);
-            let policy = if opts.small_pivot_tol > 0.0 {
-                GpPivotPolicy::Perturb
-            } else {
-                GpPivotPolicy::Strict
-            };
+            let policy = GpPivotPolicy::configured(opts);
             let mut factors = GpFactors::default();
             gp_factor_into(
                 &scaled_mat,
@@ -4844,6 +5119,19 @@ pub(crate) fn hybrid_factor_with_mixed_block(
 
 /// Fast zero-allocation numerical refactorization across ALL three hybrid engines.
 pub fn hybrid_refactor_values(
+    raw_values: &[f64],
+    analysis: &HybridAnalysis,
+    factors: &mut HybridFactors,
+    opts: &LuOptions,
+    pool: &DagPool,
+) -> Result<(), LuError> {
+    opts.validate()?;
+    check_analysis(analysis, None)?;
+    hybrid_refactor_held_values(raw_values, analysis, factors, opts, pool)
+}
+
+// LuSolver keeps its analysis private and unchanged across values-only calls.
+pub(crate) fn hybrid_refactor_held_values(
     raw_values: &[f64],
     analysis: &HybridAnalysis,
     factors: &mut HybridFactors,
@@ -4931,9 +5219,22 @@ pub fn hybrid_refactor_values(
             },
             HybridPlan::SparseGp { .. },
         ) => {
+            if scaled_mat.values.len() != raw_values.len() {
+                return Err(LuError::DimensionMismatch(
+                    "GP values do not match the stored pattern".into(),
+                ));
+            }
             scaled_mat.values.copy_from_slice(raw_values);
             apply_scaling_in_place(scaled_mat, row_scale, col_scale)?;
-            let _outcome = refactor_same_pivots(scaled_mat, gp_fac, opts, gp_ws)?;
+            let policy = GpPivotPolicy::configured(opts);
+            refactor_with_policy(
+                scaled_mat,
+                gp_fac,
+                opts,
+                default_refactor_tol(opts),
+                policy,
+                gp_ws,
+            )?;
             stats.nnz_l = gp_fac.nnz_l;
             stats.nnz_u = gp_fac.nnz_u;
             stats.tiny_pivots = gp_fac.tiny_pivots;
@@ -4954,6 +5255,43 @@ pub fn hybrid_refactor_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_panel_peak_excludes_padding_and_rejects_nonfinite_values() {
+        let pool = DagPool::new(2);
+        let (cols, rows, ld) = (259, 13, 16);
+        let mut a = vec![f64::NAN; ld * (cols - 1) + rows];
+        for j in 0..cols {
+            a[j * ld..j * ld + rows].fill(j as f64);
+        }
+        a[130 * ld + 7] = -512.;
+        let mut b = Vec::with_capacity(rows * cols);
+        for dispatch in [None, Some(ParDispatch::TopLevel(&pool))] {
+            let peak = crate::numeric::rank::Peak::default();
+            b.clear();
+            copy_factor_columns(&a, ld, rows, cols, dispatch, &mut b, &peak).unwrap();
+            assert_eq!(peak.value(), 512.);
+            for j in 0..cols {
+                assert_eq!(&b[j * rows..(j + 1) * rows], &a[j * ld..j * ld + rows]);
+            }
+        }
+        let peak = crate::numeric::rank::Peak::default();
+        for bad in [f64::INFINITY, f64::NAN] {
+            a[130 * ld + 7] = bad;
+            b.clear();
+            copy_factor_columns(
+                &a,
+                ld,
+                rows,
+                cols,
+                Some(ParDispatch::TopLevel(&pool)),
+                &mut b,
+                &peak,
+            )
+            .unwrap();
+            assert!(!peak.value().is_finite());
+        }
+    }
 
     /// Build a 2D unsymmetric convection-diffusion matrix (`nx x ny`, high Peclet `beta`).
     fn build_convection_diffusion_2d(nx: usize, ny: usize, beta: f64) -> CscMatrix {
@@ -5066,10 +5404,7 @@ mod tests {
         fac8.solve_multi_rhs_once_into(&b_multi, &mut x_multi, nrhs)
             .unwrap();
         for r in 0..nrhs {
-            let err = a.backward_error(
-                &x_multi[r * n..(r + 1) * n],
-                &b_multi[r * n..(r + 1) * n],
-            );
+            let err = a.backward_error(&x_multi[r * n..(r + 1) * n], &b_multi[r * n..(r + 1) * n]);
             assert!(err < 1e-13, "multi-rhs col {r} berr={err:e}");
         }
     }
@@ -5090,8 +5425,8 @@ mod tests {
         let ord = compute_ordering_with_matching(&a, None, OrderingStrategy::Natural, 1);
         let sym = analyze_symbolic(&a, None, &ord.perm_c, &opts).unwrap();
         let mut ws = FactorWorkspace::new();
-        let fac = factor_multifrontal_with_workspace(&a, &sym, None, &opts, &pool, &mut ws)
-            .unwrap();
+        let fac =
+            factor_multifrontal_with_workspace(&a, &sym, None, &opts, &pool, &mut ws).unwrap();
         assert!(
             fac.stats.delayed_pivots > 0,
             "expected delayed pivots > 0 on adversarial stress matrix"
@@ -5106,7 +5441,9 @@ mod tests {
         // Transpose check with delayed pivots (where front_rows != front_cols!)
         let at = a.transpose();
         let mut bt = vec![0.0; a.n_cols];
-        let x_true: Vec<f64> = (0..a.n_cols).map(|i| (0.9 * i as f64 + 0.3).sin()).collect();
+        let x_true: Vec<f64> = (0..a.n_cols)
+            .map(|i| (0.9 * i as f64 + 0.3).sin())
+            .collect();
         at.spmv(&x_true, &mut bt);
         let mut xt = vec![0.0; a.n_cols];
         fac.solve_transpose_into(&bt, &mut xt, &mut work).unwrap();

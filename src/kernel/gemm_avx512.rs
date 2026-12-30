@@ -286,8 +286,17 @@ impl Drop for SharedLeaseF32 {
 // Bounds Checking & SIMD Clamping
 // ============================================================================
 
+#[cfg(any(test, target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
-fn required_col_major_len(rows: usize, cols: usize, ld: usize) -> usize {
+fn checked_pack_elems(strips: usize, block: usize, kc: usize) -> usize {
+    strips
+        .checked_mul(block)
+        .and_then(|v| v.checked_mul(kc))
+        .expect("GEMM packed buffer size overflow")
+}
+
+#[inline]
+pub(super) fn required_col_major_len(rows: usize, cols: usize, ld: usize) -> usize {
     if rows == 0 || cols == 0 {
         return 0;
     }
@@ -3074,8 +3083,8 @@ mod avx512_f64 {
             let mut pc = 0usize;
             while pc < k {
                 let kc = (k - pc).min(kc_step);
-                let pa = ws.ensure_a(n_a * MR_AVX512_F64 * kc);
-                let pb = ws.ensure_b(n_b * NR_AVX512_F64 * kc);
+                let pa = ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX512_F64, kc));
+                let pb = ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX512_F64, kc));
                 unsafe {
                     pack_a_dispatch(layout, m, 0, n_a, kc, pc, a, lda, pa);
                     pack_b_dispatch(layout, n, 0, n_b, kc, pc, b, ldb, pb);
@@ -3156,8 +3165,8 @@ mod avx512_f64 {
             }
         }
 
-        let pa_s = SyncMutPtr(ws.ensure_a(n_a * MR_AVX512_F64 * kc_step));
-        let pb_s = SyncMutPtr(ws.ensure_b(n_b * NR_AVX512_F64 * kc_step));
+        let pa_s = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX512_F64, kc_step)));
+        let pb_s = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX512_F64, kc_step)));
         let tiles_slice: &[(usize, usize, usize, usize)] = &ws.tiles;
         let pack_tasks = nt.max(1);
 
@@ -3166,13 +3175,11 @@ mod avx512_f64 {
             let kc = (k - pc).min(kc_step);
 
             par_for(pack_tasks, &|tid| unsafe {
-                let a_s0 = tid * n_a / pack_tasks;
-                let a_s1 = (tid + 1) * n_a / pack_tasks;
+                let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
                 if a_s0 < a_s1 {
                     pack_a_dispatch(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
                 }
-                let b_s0 = tid * n_b / pack_tasks;
-                let b_s1 = (tid + 1) * n_b / pack_tasks;
+                let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
                 if b_s0 < b_s1 {
                     pack_b_dispatch(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
                 }
@@ -4186,8 +4193,8 @@ mod avx512_f32 {
             let mut pc = 0usize;
             while pc < k {
                 let kc = (k - pc).min(kc_step);
-                let pa = ws.ensure_a(n_a * MR_AVX512_F32 * kc);
-                let pb = ws.ensure_b(n_b * NR_AVX512_F32 * kc);
+                let pa = ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX512_F32, kc));
+                let pb = ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX512_F32, kc));
                 unsafe {
                     pack_a_dispatch_f32::<COMPLEX>(layout, m, 0, n_a, kc, pc, a, lda, pa);
                     pack_b_dispatch_f32(layout, n, 0, n_b, kc, pc, b, ldb, pb);
@@ -4263,8 +4270,8 @@ mod avx512_f32 {
             }
         }
 
-        let pa_s = SyncMutPtr(ws.ensure_a(n_a * MR_AVX512_F32 * kc_step));
-        let pb_s = SyncMutPtr(ws.ensure_b(n_b * NR_AVX512_F32 * kc_step));
+        let pa_s = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX512_F32, kc_step)));
+        let pb_s = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX512_F32, kc_step)));
         let tiles_slice: &[(usize, usize, usize, usize)] = &ws.tiles;
         let pack_tasks = nt.max(1);
 
@@ -4273,8 +4280,7 @@ mod avx512_f32 {
             let kc = (k - pc).min(kc_step);
 
             par_for(pack_tasks, &|tid| unsafe {
-                let a_s0 = tid * n_a / pack_tasks;
-                let a_s1 = (tid + 1) * n_a / pack_tasks;
+                let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
                 if a_s0 < a_s1 {
                     pack_a_dispatch_f32::<COMPLEX>(
                         layout,
@@ -4288,8 +4294,7 @@ mod avx512_f32 {
                         pa_s.ptr(),
                     );
                 }
-                let b_s0 = tid * n_b / pack_tasks;
-                let b_s1 = (tid + 1) * n_b / pack_tasks;
+                let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
                 if b_s0 < b_s1 {
                     pack_b_dispatch_f32(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
                 }
@@ -4616,8 +4621,8 @@ mod avx2_f64 {
             let mut pc = 0usize;
             while pc < k {
                 let kc = (k - pc).min(KC_AVX2_F64);
-                let pa = ws.ensure_a(n_a * MR_AVX2_F64 * kc);
-                let pb = ws.ensure_b(n_b * NR_AVX2_F64 * kc);
+                let pa = ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX2_F64, kc));
+                let pb = ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX2_F64, kc));
                 unsafe {
                     pack_a_8(layout, m, 0, n_a, kc, pc, a, lda, pa);
                     pack_b_6(layout, n, 0, n_b, kc, pc, b, ldb, pb);
@@ -4678,8 +4683,8 @@ mod avx2_f64 {
         }
 
         let kc_step = KC_AVX2_F64.min(k);
-        let pa_s = SyncMutPtr(ws.ensure_a(n_a * MR_AVX2_F64 * kc_step));
-        let pb_s = SyncMutPtr(ws.ensure_b(n_b * NR_AVX2_F64 * kc_step));
+        let pa_s = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX2_F64, kc_step)));
+        let pb_s = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX2_F64, kc_step)));
         let tiles_slice: &[(usize, usize, usize, usize)] = &ws.tiles;
         let pack_tasks = nt.max(1);
 
@@ -4687,13 +4692,11 @@ mod avx2_f64 {
         while pc < k {
             let kc = (k - pc).min(kc_step);
             par_for(pack_tasks, &|tid| unsafe {
-                let a_s0 = tid * n_a / pack_tasks;
-                let a_s1 = (tid + 1) * n_a / pack_tasks;
+                let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
                 if a_s0 < a_s1 {
                     pack_a_8(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
                 }
-                let b_s0 = tid * n_b / pack_tasks;
-                let b_s1 = (tid + 1) * n_b / pack_tasks;
+                let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
                 if b_s0 < b_s1 {
                     pack_b_6(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
                 }
@@ -4990,8 +4993,8 @@ mod avx2_f32 {
             let mut pc = 0usize;
             while pc < k {
                 let kc = (k - pc).min(KC_AVX2_F32);
-                let pa = ws.ensure_a(n_a * MR_AVX2_F32 * kc);
-                let pb = ws.ensure_b(n_b * NR_AVX2_F32 * kc);
+                let pa = ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX2_F32, kc));
+                let pb = ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX2_F32, kc));
                 unsafe {
                     pack_a_16_f32(layout, m, 0, n_a, kc, pc, a, lda, pa);
                     pack_b_6_f32(layout, n, 0, n_b, kc, pc, b, ldb, pb);
@@ -5052,8 +5055,8 @@ mod avx2_f32 {
         }
 
         let kc_step = KC_AVX2_F32.min(k);
-        let pa_s = SyncMutPtr(ws.ensure_a(n_a * MR_AVX2_F32 * kc_step));
-        let pb_s = SyncMutPtr(ws.ensure_b(n_b * NR_AVX2_F32 * kc_step));
+        let pa_s = SyncMutPtr(ws.ensure_a(super::checked_pack_elems(n_a, MR_AVX2_F32, kc_step)));
+        let pb_s = SyncMutPtr(ws.ensure_b(super::checked_pack_elems(n_b, NR_AVX2_F32, kc_step)));
         let tiles_slice: &[(usize, usize, usize, usize)] = &ws.tiles;
         let pack_tasks = nt.max(1);
 
@@ -5061,13 +5064,11 @@ mod avx2_f32 {
         while pc < k {
             let kc = (k - pc).min(kc_step);
             par_for(pack_tasks, &|tid| unsafe {
-                let a_s0 = tid * n_a / pack_tasks;
-                let a_s1 = (tid + 1) * n_a / pack_tasks;
+                let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
                 if a_s0 < a_s1 {
                     pack_a_16_f32(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
                 }
-                let b_s0 = tid * n_b / pack_tasks;
-                let b_s1 = (tid + 1) * n_b / pack_tasks;
+                let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
                 if b_s0 < b_s1 {
                     pack_b_6_f32(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
                 }
@@ -5364,6 +5365,22 @@ mod scalar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_extents_cover_strided_last_rows_and_reject_wraparound() {
+        assert_eq!(checked_pack_elems(3, 24, 128), 9216);
+        for (strips, block, k) in [(usize::MAX, 2, 1), (3, 2, usize::MAX / 4)] {
+            assert!(std::panic::catch_unwind(|| checked_pack_elems(strips, block, k)).is_err());
+        }
+        assert_eq!(required_col_major_len(0, usize::MAX, usize::MAX), 0);
+        assert_eq!(required_col_major_len(8, 0, usize::MAX), 0);
+        assert_eq!(required_col_major_len(8, 1, usize::MAX), 8);
+        assert_eq!(required_col_major_len(5, 3, 8), 21);
+        assert_eq!(required_col_major_len(7, 2, usize::MAX - 7), usize::MAX);
+        for (r, c, ld) in [(2, 2, usize::MAX), (1, 3, usize::MAX / 2 + 1)] {
+            assert!(std::panic::catch_unwind(|| required_col_major_len(r, c, ld)).is_err());
+        }
+    }
 
     fn rand_f64(len: usize, mut seed: u64) -> Vec<f64> {
         let mut out = Vec::with_capacity(len);

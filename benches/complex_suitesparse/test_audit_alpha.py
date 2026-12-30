@@ -33,6 +33,56 @@ def samples(solver="current", reuse=False):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_worker_crashes_and_affinity_changes_are_never_numerical_rejections(self):
+        for message in (
+            "RuntimeError solver exited without a result, exitcode=-11",
+            "RuntimeError worker affinity changed", "RuntimeError PARDISO thread limit changed",
+            "RuntimeError RuntimeError PARDISO phase 22 code -2", "worker setup: TimeoutError setup",
+            "RuntimeError ValueError backward error 1e-13, relative residual 0.1, |x| 1",
+        ):
+            rows = samples("pardiso")[:2]
+            rows[-1].update(status="error", reason=message)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, "worker failure"):
+                audit.audit_series(rows, CASE, "pardiso", False)
+        rows[-1]["reason"] = "RuntimeError ValueError backward error 2e-8, relative residual 0.1, |x| 1"
+        self.assertEqual(audit.audit_series(rows, CASE, "pardiso", False), ("error", None))
+        rows[-1].update(status="timeout", reason="60 s total")
+        self.assertEqual(audit.audit_series(rows, CASE, "pardiso", False, uniform_budget=60.0),
+                         ("timeout", None))
+
+    def test_schema_timer_and_iteration_checks(self):
+        import io
+        for fields, reuse in ((audit.COLD_FIELDS, False), (audit.REUSE_FIELDS, True)):
+            for bad in (fields[:-1], fields + ["solver"], list(reversed(fields))):
+                with self.assertRaisesRegex(ValueError, "CSV header"):
+                    list(audit.csv_rows(io.StringIO(",".join(bad) + "\n"), reuse))
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                list(audit.csv_rows(io.StringIO(",".join(fields) + "\nx,y\n"), reuse))
+        for key, value in [("elapsed_s", 0.001), ("numeric_ms", 5.), ("ir_steps", 1.5)]:
+            rows = samples()
+            rows[0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                audit.audit_series(rows, CASE, "current", False)
+
+    def test_residual_only_series_never_enters_a_paired_score(self):
+        rows = sorted([r for solver in audit.solvers(CASE, False) for r in samples(solver)],
+                      key=lambda r: (r["repeat"], r["order"]))
+        for row in rows:
+            row["structural_rank"] = row["n"] - 1
+            if row["solver"].endswith("_fp32"):
+                row.update(precision_used="fp32", precision_factor="fp32")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(audit, "CASES", {CASE: "complex"}), \
+                patch.object(audit, "metadata", return_value={}):
+            with (Path(tmp) / "results_alpha_xeon.csv").open("w", newline="") as out:
+                writer = csv.DictWriter(out, fieldnames=audit.COLD_FIELDS, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(rows)
+            peaks = {}
+            _, _, results, _ = audit.read_suite(Path(tmp), "xeon", False, rhs_peaks=peaks)
+            self.assertFalse(peaks)
+            self.assertEqual(set(results.values()), {("residual_only", None)})
+            self.assertIsNone(audit.summarize(results, "complex", "current", "pardiso"))
+
     def test_budget_and_shared_support(self):
         before = samples("baseline")
         before[-1]["elapsed_s"] = 61.
@@ -83,7 +133,7 @@ class ProtocolTest(unittest.TestCase):
                                 sha256=str(i) * 64, simd=2)
                       for i, key in enumerate(("current", "baseline", "baseline_fp32"))},
             mtype=13, mtype_real=11, iparm=audit.IPARM, pardiso_noir_iparm={**audit.IPARM, 7: 0},
-            mkl_smoke="2026.3 NThr:8 iparm[26]=1 passed", repeats=3,
+            mkl_smoke="2026.3 lp64 intel_thread Dyn:0 NThr:8 mtype=13 phases=11,22,33,-1 iparm[26]=1 passed", repeats=3,
             timeout_s=60, version_timeout_s=120, gold=1e-10,
             native_lu="1.3.0-alpha.1", baseline="a0e182e",
             baseline_fp32="a0e182e without MXCSR guard", source_sha256="a" * 64,
@@ -107,6 +157,49 @@ class ProtocolTest(unittest.TestCase):
             env["cpu_socket_core"][-1][-1] = 7
             env["binaries"]["baseline_fp32"]["sha256"] = "1" * 64
             with self.assertRaisesRegex(ValueError, "duplicate native binary"):
+                read()
+
+            for k in ("baseline", "baseline_fp32", "pardiso_noir_iparm", "mtype_real"):
+                del env[k]
+            env.update(solvers=["current", "pardiso"], binaries={"current": env["binaries"]["current"]},
+                       mkl_layers=["LP64", "INTEL"], profiling=False)
+            p.write_text(json.dumps(env))
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                audit.metadata(p, "xeon", False, confirm=True)
+            env["version_timeout_s"] = 60
+            p.write_text(json.dumps(env))
+            self.assertEqual(audit.metadata(p, "xeon", False, confirm=True)["mtype"], 13)
+            env["solvers"].reverse()
+            p.write_text(json.dumps(env))
+            with self.assertRaisesRegex(ValueError, "confirmation schedule"):
+                audit.metadata(p, "xeon", False, confirm=True)
+
+    def test_confirmation_rotation_and_equal_deadlines(self):
+        order = ["current", "pardiso"]
+        rows = []
+        for j in range(4):
+            for i, solver in enumerate(order[j % 2:] + order[:j % 2]):
+                row = samples(solver)[j]
+                row["order"] = i
+                rows.append(row)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            audit, "CASES", {CASE: "complex", "IBM_EDA/dc1": "real"}
+        ), patch.object(audit, "metadata", return_value={}):
+            def read():
+                with (Path(tmp) / "results_confirm_xeon.csv").open("w", newline="") as out:
+                    writer = csv.DictWriter(out, fieldnames=audit.COLD_FIELDS, extrasaction="ignore")
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return audit.read_suite(Path(tmp), "xeon", False, confirm=True)
+
+            self.assertEqual(read()[-1], {})
+            self.assertEqual(rows[-1]["solver"], "current")
+            rows[-1]["elapsed_s"] = 60.01
+            with self.assertRaisesRegex(ValueError, "cumulative budget"):
+                read()
+            rows[-1]["elapsed_s"] = 59.99
+            rows[-1]["solver"] = "current_fp32"
+            with self.assertRaisesRegex(ValueError, "current_fp32"):
                 read()
 
     def test_precision_change_excludes_speedup_and_real_circuits_have_controls(self):
@@ -165,7 +258,7 @@ class ProtocolTest(unittest.TestCase):
 
             def load():
                 with (Path(tmp) / "results_alpha_xeon.csv").open("w", newline="") as out:
-                    writer = csv.DictWriter(out, fieldnames=rows[0].keys())
+                    writer = csv.DictWriter(out, fieldnames=audit.COLD_FIELDS, extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(rows)
                 return audit.read_suite(Path(tmp), "xeon", False, rhs_peaks=peaks)

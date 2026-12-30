@@ -6,7 +6,10 @@ mod mixed;
 mod real;
 #[path = "z_rhs.rs"]
 pub(crate) mod rhs;
-pub(crate) use mixed::panel32;
+pub(crate) use mixed::C32;
+#[path = "z_load.rs"]
+mod load;
+pub(crate) use load::{Coefficients, Stored};
 #[path = "z_sym.rs"]
 mod symmetric;
 use crate::numeric::multifrontal::*;
@@ -129,7 +132,9 @@ fn kernel(level: SimdLevel) -> (usize, usize, Micro) {
     }
 }
 pub(super) fn check<T>(m: usize, n: usize, a: &[T], ld: usize) {
-    assert!(n == 0 || m == 0 || (ld >= m && a.len() >= m && (n - 1) <= (a.len() - m) / ld));
+    if n != 0 && m != 0 {
+        assert!(ld >= m && a.len() >= super::gemm_avx512::required_col_major_len(m, n, ld));
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn update(
@@ -169,7 +174,12 @@ fn update(
     let (mr, nr, micro) = kernel(level);
     if k < 5 || m < mr || n < nr || (cfg!(target_arch = "x86_64") && level == SimdLevel::Avx512) {
         for j in 0..n {
-            super::zvec::sub_many(a, la, &b[j * lb..j * lb + k], &mut c[j * lc..j * lc + m]);
+            super::zvec::sub_many(
+                Coefficients::plain(a),
+                la,
+                &b[j * lb..j * lb + k],
+                &mut c[j * lc..j * lc + m],
+            );
         }
         return;
     }
@@ -183,7 +193,7 @@ fn update(
     });
     let (parallel_dst, serial_dst) = c.split_at_mut(if parallel.is_some() { c.len() } else { 0 });
     let chunks: Vec<_> = parallel_dst
-        .chunks_mut(width * lc)
+        .chunks_mut(width.saturating_mul(lc))
         .take(n.div_ceil(width))
         .map(std::sync::Mutex::new)
         .collect();
@@ -248,7 +258,7 @@ fn update(
             });
         } else {
             for (j, chunk) in serial_dst
-                .chunks_mut(width * lc)
+                .chunks_mut(width.saturating_mul(lc))
                 .take(n.div_ceil(width))
                 .enumerate()
             {
@@ -314,25 +324,37 @@ unsafe fn add_lanes(d: *mut f64, s: *const f64, n: usize) {
         }
     }
 }
-fn at(a: &[Z], ld: usize, i: usize, j: usize, op: ComplexOp) -> Z {
+fn at<T: Stored>(a: Coefficients<'_, T>, ld: usize, i: usize, j: usize, op: ComplexOp) -> Z {
     match op {
-        ComplexOp::N => a[j * ld + i],
-        ComplexOp::T => a[i * ld + j],
-        ComplexOp::H => a[i * ld + j].conj(),
+        ComplexOp::N => a.at(j * ld + i),
+        ComplexOp::T => a.at(i * ld + j),
+        ComplexOp::H => a.at(i * ld + j).conj(),
     }
 }
 /// y -= op(A) x
 pub fn zgemv(m: usize, n: usize, a: &[Z], ld: usize, x: &[Z], y: &mut [Z], op: ComplexOp) {
-    check(m, n, a, ld);
+    gemv(m, n, Coefficients::plain(a), ld, x, y, op)
+}
+fn gemv<T: Stored>(
+    m: usize,
+    n: usize,
+    a: Coefficients<'_, T>,
+    ld: usize,
+    x: &[Z],
+    y: &mut [Z],
+    op: ComplexOp,
+) {
+    check(m, n, a.data, ld);
     let (r, s) = if op == ComplexOp::N { (m, n) } else { (n, m) };
     if r == 0 || s == 0 {
         return;
     }
+    assert!(x.len() >= s && y.len() >= r, "short GEMV vector");
     if op == ComplexOp::N {
         super::zvec::sub_many(a, ld, &x[..s], &mut y[..r]);
     } else if op == ComplexOp::T {
         for i in 0..r {
-            y[i] -= super::zvec::dot(&a[i * ld..i * ld + s], &x[..s]);
+            y[i] -= super::zvec::dot(a.slice(i * ld..i * ld + s), &x[..s]);
         }
     } else {
         for i in 0..r {
@@ -346,16 +368,27 @@ pub fn zgemv(m: usize, n: usize, a: &[Z], ld: usize, x: &[Z], y: &mut [Z], op: C
 }
 /// Solve with the implicit unit lower or explicit upper triangle of a packed LU panel.
 pub fn ztrsv(n: usize, a: &[Z], ld: usize, x: &mut [Z], lower: bool, op: ComplexOp) {
-    check(n, n, a, ld);
+    trsv(n, Coefficients::plain(a), ld, x, lower, op)
+}
+fn trsv<T: Stored>(
+    n: usize,
+    a: Coefficients<'_, T>,
+    ld: usize,
+    x: &mut [Z],
+    lower: bool,
+    op: ComplexOp,
+) {
+    check(n, n, a.data, ld);
+    assert!(x.len() >= n, "short TRSV vector");
     let forward = lower == (op == ComplexOp::N);
     for k in 0..n {
         let j = if forward { k } else { n - 1 - k };
         if op == ComplexOp::T {
             let range = if forward { 0..j } else { j + 1..n };
-            let v = super::zvec::dot(&a[j * ld + range.start..j * ld + range.end], &x[range]);
+            let v = super::zvec::dot(a.slice(j * ld + range.start..j * ld + range.end), &x[range]);
             x[j] -= v;
             if !lower {
-                x[j] /= a[j * (ld + 1)];
+                x[j] /= a.at(j * ld + j);
             }
             continue;
         }
@@ -365,8 +398,8 @@ pub fn ztrsv(n: usize, a: &[Z], ld: usize, x: &mut [Z], lower: bool, op: Complex
         let v = x[j];
         let range = if forward { j + 1..n } else { 0..j };
         if op == ComplexOp::N {
-            super::zvec::sub(
-                &a[j * ld + range.start..j * ld + range.end],
+            super::zvec::sub_column(
+                a.slice(j * ld + range.start..j * ld + range.end),
                 &mut x[range],
                 v,
             );
@@ -380,10 +413,10 @@ pub fn ztrsv(n: usize, a: &[Z], ld: usize, x: &mut [Z], lower: bool, op: Complex
 /// Divide the output into disjoint contiguous pieces. Each piece streams
 /// the same input vector, with no atomics on factor data or solve values.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemv_par(
+pub(crate) fn gemv_par<T: Stored>(
     m: usize,
     n: usize,
-    a: &[Z],
+    a: Coefficients<'_, T>,
     ld: usize,
     x: &[Z],
     y: &mut [Z],
@@ -394,22 +427,22 @@ pub(crate) fn gemv_par(
     let Some(pool) =
         pool.filter(|p| p.num_threads() > 1 && len >= 192 && m.saturating_mul(n) >= 96 * 1024)
     else {
-        return zgemv(m, n, a, ld, x, y, op);
+        return gemv(m, n, a, ld, x, y, op);
     };
-    check(m, n, a, ld);
+    check(m, n, a.data, ld);
     let stride = len.div_ceil(pool.num_threads()).next_multiple_of(16);
     crate::parallel::for_chunks_mut(pool, &mut y[..len], stride, |off, part| {
         if op == ComplexOp::N {
-            zgemv(part.len(), n, &a[off..], ld, x, part, op);
+            gemv(part.len(), n, a.slice(off..), ld, x, part, op);
         } else {
-            zgemv(m, part.len(), &a[off * ld..], ld, x, part, op);
+            gemv(m, part.len(), a.slice(off * ld..), ld, x, part, op);
         }
     });
 }
 
-pub(crate) fn trsv_par(
+pub(crate) fn trsv_par<T: Stored>(
     n: usize,
-    a: &[Z],
+    a: Coefficients<'_, T>,
     ld: usize,
     x: &mut [Z],
     lower: bool,
@@ -417,17 +450,18 @@ pub(crate) fn trsv_par(
     pool: Option<&DagPool>,
 ) {
     if n < 640 || pool.is_none_or(|p| p.num_threads() <= 1) {
-        return ztrsv(n, a, ld, x, lower, op);
+        return trsv(n, a, ld, x, lower, op);
     }
-    check(n, n, a, ld);
+    check(n, n, a.data, ld);
+    assert!(x.len() >= n, "short TRSV vector");
     let forward = lower == (op == ComplexOp::N);
     let mut done = 0;
     while done < n {
         let w = 128.min(n - done);
         let start = if forward { done } else { n - done - w };
-        ztrsv(
+        trsv(
             w,
-            &a[start * (ld + 1)..],
+            a.slice(start * ld + start..),
             ld,
             &mut x[start..start + w],
             lower,
@@ -445,9 +479,27 @@ pub(crate) fn trsv_par(
             (&r[..w], l, 0)
         };
         if op == ComplexOp::N {
-            gemv_par(n - done, w, &a[start * ld + row..], ld, src, dst, op, pool);
+            gemv_par(
+                n - done,
+                w,
+                a.slice(start * ld + row..),
+                ld,
+                src,
+                dst,
+                op,
+                pool,
+            );
         } else {
-            gemv_par(w, n - done, &a[row * ld + start..], ld, src, dst, op, pool);
+            gemv_par(
+                w,
+                n - done,
+                a.slice(row * ld + start..),
+                ld,
+                src,
+                dst,
+                op,
+                pool,
+            );
         }
     }
 }
@@ -591,7 +643,7 @@ pub(crate) fn guard(p: Z, scale: f64, opts: &LuOptions, tiny: &mut usize) -> Res
     if !p.is_finite() {
         return Err(LuError::NumericalBreakdown("nonfinite pivot".into()));
     }
-    let t = opts.small_pivot_tol * scale;
+    let t = crate::numeric::perturbation_floor(opts.small_pivot_tol, scale)?;
     if opts.small_pivot_tol == 0. && p.abs1() <= 2.8e-15 * scale {
         return Err(LuError::Singular("zero or cancelled pivot".into()));
     }
@@ -627,7 +679,12 @@ fn update_below(
         return;
     }
     check(m, k, left, la);
-    check(k + m, n, right, ld);
+    check(
+        k.checked_add(m).expect("panel height overflow"),
+        n,
+        right,
+        ld,
+    );
     #[cfg(target_arch = "x86_64")]
     if active_simd_level() == SimdLevel::Avx512 && m >= 12 && n >= 4 && k >= 4 {
         let p = right.as_mut_ptr();
@@ -693,7 +750,7 @@ fn finish_panel(
             .div_ceil(p.num_threads() * 2)
             .clamp(24, 128)
             .next_multiple_of(8);
-        crate::parallel::for_chunks_mut(p, right, size * ld, |off, chunk| {
+        crate::parallel::for_chunks_mut(p, right, size.saturating_mul(ld), |off, chunk| {
             ztrsm(
                 width,
                 (n - off / ld).min(size),
@@ -743,6 +800,13 @@ pub fn panel(
 // Both precisions use the same threshold pivot selection, row permutations,
 // and block delay protocol. Only column arithmetic and updates differ.
 pub(crate) trait PivotScalar: Copy + Default {
+    // Scale stored multipliers and inversely scale U. The default is
+    // ordinary LU, including all double-precision and real kernels.
+    const L_SCALE: f64 = 1.;
+    #[inline]
+    fn upper(self) -> Self {
+        self
+    }
     fn wide(self) -> Z;
     fn protected(self, scale: f64, opts: &LuOptions, tiny: &mut usize) -> Result<Self, LuError>;
     fn subtract(x: &[Self], y: &mut [Self], alpha: Self);
@@ -842,7 +906,8 @@ pub(crate) fn panel_from<T: PivotScalar>(
             while k < active && k < start + 16 {
                 col[start..].copy_from_slice(&f[k * ld + start..k * ld + m]);
                 for j in start..k {
-                    let x = col[j];
+                    let x = col[j].upper();
+                    col[j] = x;
                     T::subtract(&f[j * ld + j + 1..j * ld + m], &mut col[j + 1..], x);
                 }
                 if col[start..k].iter().any(|z| !z.wide().is_finite()) {
@@ -885,7 +950,7 @@ pub(crate) fn panel_from<T: PivotScalar>(
                 if let Some(maxima) = row_max {
                     reference = reference.min(maxima[rows[k]]);
                 }
-                let piv = col[k].protected(reference, opts, tiny)?;
+                let piv = col[k].protected(reference, opts, tiny)?.upper();
                 col[k] = piv;
                 T::divide(&mut col[k + 1..], piv);
                 f[k * ld + start..k * ld + m].copy_from_slice(&col[start..]);
@@ -910,6 +975,38 @@ pub(crate) fn panel_from<T: PivotScalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_column_allows_any_legal_stride_and_checks_lengths_up_front() {
+        let diag = [Z::new(1., 1.)];
+        for op in [ComplexOp::N, ComplexOp::T, ComplexOp::H] {
+            let b = if op == ComplexOp::H {
+                diag[0].conj()
+            } else {
+                diag[0]
+            };
+            let mut x = [b];
+            ztrsv(1, &diag, usize::MAX, &mut x, false, op);
+            assert_eq!(x, [Z::ONE]);
+            let mut y = [b];
+            zgemv(1, 1, &diag, usize::MAX, &x, &mut y, op);
+            assert_eq!(y, [Z::ZERO]);
+            ztrsm(1, 1, &diag, usize::MAX, &mut [b], usize::MAX, false, op);
+            let mut dst = [Z::ONE];
+            let matrix = [Z::new(2., 0.); 4];
+            let z = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                zgemv(2, 2, &matrix, 2, &[Z::ONE; 2], &mut dst, op)
+            }));
+            assert!(z.is_err());
+            assert_eq!(dst, [Z::ONE]);
+            let z = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ztrsv(2, &matrix, 2, &mut dst, false, op)
+            }));
+            assert!(z.is_err());
+            assert_eq!(dst, [Z::ONE]);
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn lower_updates_on_shared_columns_preserve_inputs_and_padding() {

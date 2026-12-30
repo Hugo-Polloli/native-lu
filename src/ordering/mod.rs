@@ -9,6 +9,7 @@ pub(crate) mod equations;
 mod grid;
 pub mod nd_aat;
 mod prefix;
+mod repair;
 
 use crate::matrix::CscMatrix;
 use crate::types::OrderingStrategy;
@@ -207,10 +208,11 @@ pub(crate) fn compute_ordering_for_analysis(
 
             let prefix_choice =
                 if n >= 32_768 && max_deg_sym >= 128 && (2.5..8.).contains(&avg_deg_sym) {
-                    // In sparse circuits, a high-degree rail divides many small
-                    // components. A shorter prefix also works without a rail.
-                    let cap = if max_deg_sym >= n / 8 && max_deg_sym < n - n / 8 {
-                        10
+                    // A partial rail leaves many small local components.
+                    // A nearly universal vertex also participates in every
+                    // clique, making the higher limit less useful there.
+                    let cap = if (n / 8..n - n / 8).contains(&max_deg_sym) {
+                        12
                     } else {
                         6
                     };
@@ -524,12 +526,9 @@ fn try_symmetric_identity_pattern(csc: &CscMatrix, borrow: bool) -> Option<Symme
     Some(SymmetricPattern::Open(cp, ri, off))
 }
 
-/// Strictly `O(n + nnz)` zero-sort builder for the sorted, deduplicated symmetric adjacency
-/// graph `G(P_m A + (P_m A)^T)` (without diagonal), also returning `off_diag_a` (the number of
-/// off-diagonal nonzeros in `P_m A`).
-///
-/// Uses an identity fast path when `row_to_col` is `None` or the identity map, and a compact
-/// `u32` double-transpose + two-pointer merge otherwise (zero `sort_unstable` calls!).
+/// Build the sorted, deduplicated adjacency of `P_m A + (P_m A)^T`
+/// without diagonals in O(n + nnz). Also return the off-diagonal
+/// entry count of `P_m A` before symmetrization.
 pub(crate) fn build_sym_pattern_fast(
     csc: &CscMatrix,
     row_to_col: Option<&[usize]>,
@@ -639,6 +638,9 @@ fn symmetric_pattern<'a>(
     // Non-identity `P_m`: two linear u32 bucket transposes produce both `B_T` and `B`
     // strictly sorted per column in O(n + nnz) with zero sorting, then linear-merge.
     let r2c = row_to_col.expect("checked above");
+    if let Some((cp, ri, off)) = repair::matched(csc, r2c) {
+        return SymmetricPattern::Open(cp, ri, off);
+    }
     let mut bt_counts = vec![0u32; n];
     let mut b_counts = vec![0u32; n];
     let mut off_diag_a = 0usize;

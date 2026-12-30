@@ -1070,7 +1070,8 @@ impl UnsymPermMap {
             || snode_row_ptr.last() != Some(&snode_row_idx.len())
             || snode_row_ptr
                 .windows(2)
-                .any(|p| p[0] > p[1] || p[1] - p[0] > n)
+                .zip(&snode_col_ptr[1..])
+                .any(|(p, &end)| p[0] > p[1] || p[1] - p[0] > n - end)
             || snode_row_idx.iter().any(|&i| i >= n)
         {
             return Err(LuError::InvalidMatrix(
@@ -1344,6 +1345,9 @@ impl UnsymPermMap {
 /// OS `malloc`/`free` calls.
 #[derive(Debug, Default)]
 pub struct FactorWorkspace {
+    // The public values-only entry point also binds the two permutations.
+    pub(super) value_order: Option<(Vec<usize>, Vec<usize>)>,
+    pub(super) block_plan: super::validate::BlockPlan,
     /// Cached `O(nnz)` scatter map built once during analysis / first factorization.
     pub(crate) perm_map: Option<UnsymPermMap>,
     /// Recycled per-supernode factor buffers from prior `LuFactors`.
@@ -1401,12 +1405,14 @@ impl FactorWorkspace {
     /// Invalidate the cached scatter map (call if sparsity pattern or ordering changes).
     #[inline]
     pub fn invalidate_perm_map(&mut self) {
+        self.value_order = None;
         self.perm_map = None;
     }
 
     /// Release all cached buffers back to the OS allocator.
     pub fn clear(&mut self) {
-        self.perm_map = None;
+        self.invalidate_perm_map();
+        self.block_plan = super::validate::BlockPlan::default();
         self.fronts.clear();
         self.fronts.shrink_to_fit();
         self.lower_vals.clear();

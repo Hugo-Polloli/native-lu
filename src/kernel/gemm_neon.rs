@@ -11,6 +11,7 @@ use std::arch::aarch64::*;
 
 use super::{
     GemmLayout, SharedLeaseF32, SharedLeaseF64, SyncConstPtr, SyncMutPtr, TL_WS_F32, TL_WS_F64,
+    checked_pack_elems,
 };
 
 const MR_NEON_F64: usize = 8;
@@ -24,14 +25,6 @@ const NR_NEON_F32: usize = 8;
 const MC_NEON_F32: usize = 192;
 const NC_NEON_F32: usize = 256;
 const KC_NEON_F32: usize = 256;
-
-#[inline]
-fn checked_pack_elems(strips: usize, block: usize, kc: usize) -> usize {
-    strips
-        .checked_mul(block)
-        .and_then(|v| v.checked_mul(kc))
-        .expect("NEON GEMM packed buffer size overflow")
-}
 
 // ============================================================================
 // NEON FP64 Backend (8x6 Microkernel)
@@ -463,13 +456,11 @@ pub unsafe fn gemm_sub_par_neon_f64<P>(
     while pc < k {
         let kc = (k - pc).min(kc_step);
         par_for(pack_tasks, &|tid| unsafe {
-            let a_s0 = tid * n_a / pack_tasks;
-            let a_s1 = (tid + 1) * n_a / pack_tasks;
+            let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
             if a_s0 < a_s1 {
                 pack_a_8_f64(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
             }
-            let b_s0 = tid * n_b / pack_tasks;
-            let b_s1 = (tid + 1) * n_b / pack_tasks;
+            let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
             if b_s0 < b_s1 {
                 pack_b_6_f64(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
             }
@@ -927,13 +918,11 @@ pub unsafe fn gemm_sub_par_neon_f32<P>(
     while pc < k {
         let kc = (k - pc).min(kc_step);
         par_for(pack_tasks, &|tid| unsafe {
-            let a_s0 = tid * n_a / pack_tasks;
-            let a_s1 = (tid + 1) * n_a / pack_tasks;
+            let (a_s0, a_s1) = crate::parallel::split_range(tid, n_a, pack_tasks);
             if a_s0 < a_s1 {
                 pack_a_12_f32(layout, m, a_s0, a_s1, kc, pc, a_s.ptr(), lda, pa_s.ptr());
             }
-            let b_s0 = tid * n_b / pack_tasks;
-            let b_s1 = (tid + 1) * n_b / pack_tasks;
+            let (b_s0, b_s1) = crate::parallel::split_range(tid, n_b, pack_tasks);
             if b_s0 < b_s1 {
                 pack_b_8_f32(layout, n, b_s0, b_s1, kc, pc, b_s.ptr(), ldb, pb_s.ptr());
             }

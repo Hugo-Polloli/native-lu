@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,7 +41,8 @@ class Suite:
     @property
     def fields(self):
         return ["id", "mtx_sha256", "library_sha256", "threads", "request", "status", "n",
-                *("eta_" + x for x in self.solves), *("precision_" + x for x in self.solves),
+                *("eta_" + x for x in self.solves), *("row_spmv_" + x for x in self.solves),
+                *("precision_" + x for x in self.solves),
                 *DIAGNOSTICS]
 
 
@@ -196,19 +198,29 @@ def worker(args, suite):
                         x = lu.solve(b, transpose=suffix == "t", adjoint=suffix == "h")
                         # A^H x = conj(A^T conj(x)) avoids copying the sparse matrix.
                         ax = (op @ x.conj()).conj() if suffix == "h" else op @ x
-                        denom = np.max(abs(op).sum(axis=1)) * np.max(abs(x), axis=0) + b_inf
+                        magnitudes = abs(op)
+                        denom = np.max(magnitudes.sum(axis=1)) * np.max(abs(x), axis=0) + b_inf
                         if not np.all(np.isfinite(denom) & (denom > 0)):
                             raise ValueError(f"{case} nonfinite denominator")
                         key = label + "_" + suffix
-                        row["eta_" + key] = float(np.max(np.max(abs(ax - b), axis=0) / denom))
+                        errors = abs(ax - b)
+                        row["eta_" + key] = float(np.max(np.max(errors, axis=0) / denom))
+                        scales = magnitudes @ abs(x) + abs(b)
+                        if not np.all(np.isfinite(scales) & (scales > 0)):
+                            raise ValueError(f"{case} invalid row scales")
+                        row["row_spmv_" + key] = float(np.max(errors / scales))
+                        del errors, scales, magnitudes
                         row["precision_" + key] = lu.stats().precision_used
+                        if suite.complex_values and "NATIVE_LU_PROFILE" in os.environ:
+                            print(f"[check_refactor] {case} {mode} {key} {row['library_sha256']}",
+                                  file=sys.stderr, flush=True)
                         if key == "initial_n":
                             row.update(first_rhs_errors(a, x, b, ax))
                         del x, ax
                 yield dict(row, status="solved")
 
 
-def audit(path, suite, library=None):
+def audit(path, suite, library=None, *, require_rowwise=False):
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
         if reader.fieldnames != suite.fields:
@@ -226,6 +238,7 @@ def audit(path, suite, library=None):
         raise ValueError("library digest mismatch")
     for mode in MODES:
         worst, paths = 0., Counter()
+        exact_failures, any_failures, worst_row = 0, 0, 0.
         for row in rows:
             if row["request"] != mode:
                 continue
@@ -237,7 +250,7 @@ def audit(path, suite, library=None):
                 raise ValueError(f"{case} unexpected matrix order")
             if row["status"] != "solved":
                 if any(row[k] for k in DIAGNOSTICS) or any(
-                    row[p + key] for p in ("eta_", "precision_") for key in suite.solves
+                    row[p + key] for p in ("eta_", "row_spmv_", "precision_") for key in suite.solves
                 ):
                     raise ValueError(f"{case} singular row contains solve data")
                 continue
@@ -249,6 +262,8 @@ def audit(path, suite, library=None):
                     raise ValueError(f"{case} row out of range")
                 if k == "componentwise" and v > 1.000001:
                     raise ValueError(f"{case} impossible {k}")
+            if float(row["component_scale"]) <= 0:
+                raise ValueError(f"{case} invalid component scale")
             expected_ratio = float(row["component_residual"]) / float(row["component_scale"])
             if not math.isclose(expected_ratio, float(row["componentwise"]), rel_tol=1e-13):
                 raise ValueError(f"{case} inconsistent rowwise error")
@@ -257,6 +272,8 @@ def audit(path, suite, library=None):
                 eta = float(row["eta_" + key])
                 if not 0 <= eta <= 1e-10:
                     raise ValueError(f"{case} {mode} {key} error {eta}")
+                if not 0 <= float(row["row_spmv_" + key]) <= 1.000001:
+                    raise ValueError(f"{case} {mode} {key} invalid row error")
                 worst = max(worst, eta)
                 used = row["precision_" + key]
                 if used not in (("fp64",) if mode == "fp64" else ("fp32", "fp64_fallback")):
@@ -264,7 +281,69 @@ def audit(path, suite, library=None):
                 if not phases or phases[-1] != used:
                     phases.append(used)
             paths[" -> ".join(phases)] += 1
-        print(mode, dict(paths), "maximum error", worst)
+            exact = float(row["componentwise"])
+            peak = max(exact, *(float(row["row_spmv_" + key]) for key in suite.solves))
+            exact_failures += exact > 1e-10
+            any_failures += peak > 1e-10
+            worst_row = max(worst_row, peak)
+            if require_rowwise and peak > 1e-10:
+                raise ValueError(f"{case} {mode} rowwise error {peak}")
+        print(mode, dict(paths), "maximum normwise error", worst, "maximum rowwise error", worst_row,
+              "above 1e-10 on first normal RHS (exact residual)", exact_failures,
+              "above 1e-10 on any check", any_failures)
+
+
+def panel_summary(lines, rows):
+    """Match the active panels after each solve to a verified complex accuracy report."""
+    expected = {(r["id"], r["request"]): r for r in rows if r["status"] == "solved"}
+    precision = {"Fp64": "fp64", "Fp32": "fp32", "Fp64Fallback": "fp64_fallback"}
+    totals = {}
+    seen = set()
+    active = None
+    block = None
+    pattern = re.compile(r"\[native-lu complex\] stored_entries=(\d+) panel_bytes=(\d+) "
+                         r"capacity_bytes=(\d+) precision=(\w+)")
+    for line in lines:
+        if line.startswith("[native-lu complex] stored_entries="):
+            match = pattern.fullmatch(line.strip())
+            if not match:
+                raise ValueError("invalid storage record")
+            n, size, capacity = map(int, match.groups()[:3])
+            if match[4] not in precision:
+                raise ValueError('unknown panel precision')
+            actual = precision[match[4]]
+            unit = 4 if actual == "fp32" else 8
+            if not unit*n <= size <= 2*unit*n or size % unit or capacity < size or capacity % unit:
+                raise ValueError("inconsistent panel footprint")
+            active = (n, size, capacity, actual)
+        elif line.startswith("[check_refactor] "):
+            _, case, mode, key, digest = line.split()
+            row = expected.get((case, mode))
+            if not row or digest != row["library_sha256"] or (case, mode, key) in seen:
+                raise ValueError("unexpected storage sample")
+            current = (case, mode, key[:-2])
+            if block is None:
+                block = current
+                operation = "n"
+            if block != current or not key.endswith("_" + operation):
+                raise ValueError("unexpected solve order in storage profile")
+            if active is None or active[3] != row.get("precision_" + key):
+                raise ValueError("missing or stale storage record")
+            seen.add((case, mode, key))
+            n, size, capacity, _ = active
+            total = totals.setdefault((mode, key), [0, 0, 0])
+            total[0] += 16*n
+            total[1] += size
+            total[2] += capacity
+            # A change in values or solver always requires a fresh factorization.
+            if operation == "h":
+                block = active = None
+            else:
+                operation = "t" if operation == "n" else "h"
+    keys = [k.removeprefix("precision_") for k in rows[0] if k.startswith("precision_")]
+    if active or block or seen != {(case, mode, key) for case, mode in expected for key in keys}:
+        raise ValueError("incomplete storage profile")
+    return totals
 
 
 def run(args, suite):
@@ -280,7 +359,7 @@ def run(args, suite):
             writer.writerows(rows)
             f.flush()
             print(case, *(row["status"] for row in rows), flush=True)
-    audit(args.output, suite, args.library)
+    audit(args.output, suite, args.library, require_rowwise=args.require_rowwise)
 
 
 if __name__ == "__main__":
@@ -288,7 +367,11 @@ if __name__ == "__main__":
     parser.add_argument("--complex", action="store_true", help="check the 23 complex matrices")
     parser.add_argument("--matrix-dir", type=Path, default=Path.cwd(), help="directory of complex .mtx files")
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--require-rowwise", action="store_true",
+                        help="also require rowwise errors at most 1e-10 on each accepted system")
     parser.add_argument("--library", type=Path)
+    parser.add_argument("--panels", type=Path,
+                        help="cross-check NATIVE_LU_PROFILE output from a complex accuracy run")
     parser.add_argument("--timeout", type=int, default=300, help="guard in seconds per matrix, both modes")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--case", help=argparse.SUPPRESS)
@@ -296,8 +379,15 @@ if __name__ == "__main__":
     action.add_argument("--audit", type=Path, help="check an existing CSV using only the standard library")
     args = parser.parse_args()
     suite = suite_for(args.complex)
+    if args.panels and not (args.complex and args.audit):
+        parser.error("--panels requires --complex and --audit")
     if args.audit:
-        audit(args.audit, suite, args.library)
+        audit(args.audit, suite, args.library, require_rowwise=args.require_rowwise)
+        if args.panels:
+            with args.audit.open(newline="") as src, args.panels.open() as panels:
+                totals = panel_summary(panels, list(csv.DictReader(src)))
+            for (mode, key), (full, size, capacity) in totals.items():
+                print(mode, key, "expanded", full, "stored", size, "capacity", capacity)
     elif not args.library or not args.library.is_file() or args.threads < 1:
         parser.error("provide a release --library and a positive --threads count")
     elif args.case:

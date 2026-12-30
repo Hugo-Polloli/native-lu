@@ -34,6 +34,58 @@ def check(condition, *message):
         raise ValueError(" ".join(map(str, message)))
 
 
+# The writer imports numerical packages. Keep a separate, standard-library
+# description of the archived CSV schemas so a driver change is detectable.
+COLD_FIELDS = ["id", "n", "nnz", "mtx_sha256", "solver", "status", "reason",
+          "repeat", "order", "factor_ms", "solve_ms", "total_ms", "eta", "ir_steps",
+          "analyze_ms", "numeric_ms", "ordering_used", "num_supernodes", "nnz_l", "nnz_u",
+          "flops_factor", "delayed_pivots", "tiny_pivots", "mkl_nnz", "mkl_mflops",
+          "precision_used", "precision_factor", "elapsed_s", "rel_res", "x_inf",
+          "structural_rank", "mkl_perturbed", "superlu_nnz"]
+REUSE_FIELDS = ["id", "n", "nnz", "mtx_sha256", "solver", "status", "reason",
+          "repeat", "order", "elapsed_s", "analyze_ms", "numeric_ms", "refactor_ms",
+          "solve_ms", "solve8_ms", "separate8_ms", "eta", "eta8", "eta_separate",
+          "precision_used", "ir_steps", "precision_factor", "precision_initial",
+          "precision_refactor", "precision8", "precision_separate", "block_first",
+          "initial_solve_ms", "mkl_perturbed", "structural_rank", "eta_initial",
+          "ir_steps_initial", "mkl_perturbed_initial", "ir_steps8",
+          "x_inf", "x_inf_initial", "x_inf8", "x_inf_separate",
+          "rel_res", "rel_res_initial", "rel_res8", "rel_res_separate"]
+
+
+def csv_rows(stream, reuse):
+    reader = csv.DictReader(stream)
+    check(reader.fieldnames == (REUSE_FIELDS if reuse else COLD_FIELDS), "unexpected CSV header")
+    for record in reader:
+        check(None not in record and None not in record.values(), "truncated or overlong CSV row")
+        yield record
+
+
+def check_mkl(smoke, threads):
+    for token in ("2026.3", "lp64", "intel_thread", "Dyn:0",
+                  "mtype=13 phases=11,22,33,-1 iparm[26]=1 passed"):
+        check(token in smoke, "oneMKL smoke check failed", token)
+    check(re.search(rf"\bNThr:{threads}\b", smoke), "unexpected thread count", threads)
+
+
+def expected_rejection(case, solver, message):
+    # A worker exit, loader failure or allocation failure is a broken
+    # measurement. It must not be discarded as an unmatched solve.
+    if message == "RuntimeError ValueError invalid error denominator":
+        return True
+    match = re.fullmatch(r"RuntimeError ValueError backward error (\S+), relative residual (\S+), "
+                         r"\|x\| (\S+)", message)
+    if match:
+        eta, relative, _ = map(float, match.groups())
+        return eta > GOLD or not (math.isfinite(eta) and math.isfinite(relative))
+    if case != "Bai/dwg961a":
+        return False
+    if solver == "superlu":
+        return message == "RuntimeError RuntimeError Factor is exactly singular"
+    return (solver.startswith(("current", "baseline", "measured"))
+            and message.startswith("RuntimeError NativeLuStructurallySingularError "))
+
+
 def solvers(case, reuse):
     """This independent schedule also checks omissions and unplanned additions."""
     name = case.split("/")[-1]
@@ -51,7 +103,7 @@ def solvers(case, reuse):
     return order
 
 
-def metadata(path, arch, reuse):
+def metadata(path, arch, reuse, *, confirm=False):
     env = json.loads(path.read_text())
     machine, model = HOSTS[arch]
     check(env["machine"] == machine and model in env["cpu"], path, "unexpected host")
@@ -62,21 +114,32 @@ def metadata(path, arch, reuse):
           and len({(socket, core) for _, socket, core in topology}) == 8,
           path, "eight distinct physical cores required")
     builds = env["binaries"]
-    check(set(builds) == {"current", "baseline", "baseline_fp32"}, path, "binary list")
+    required = {"current"} if confirm else {"current", "baseline", "baseline_fp32"}
+    check(set(builds) == required, path, "binary list")
     for label, item in builds.items():
         check(item["version"] == ("1.3.0-alpha.1" if label == "current" else "1.3.0")
               and item["simd"] == 2 and re.fullmatch(r"[a-f0-9]{64}", item["sha256"]),
               path, label, "version, SIMD or library digest")
-    check(len({item["sha256"] for item in builds.values()}) == 3, path, "duplicate native binary")
-    check(env["mtype"] == 13 and env["mtype_real"] == 11, path, "PARDISO matrix type")
-    for key, ir in (("iparm", 2), ("pardiso_noir_iparm", 0)):
-        check({int(k): v for k, v in env[key].items()} == {**IPARM, 7: ir}, path, key)
-    for token in ("2026.3", "NThr:8", "iparm[26]=1 passed"):
-        check(token in env["mkl_smoke"], path, token)
+    check(len({item["sha256"] for item in builds.values()}) == len(required),
+          path, "duplicate native binary")
+    check(env["mtype"] == 13 and (confirm or env["mtype_real"] == 11), path, "PARDISO matrix type")
+    check({int(k): v for k, v in env["iparm"].items()} == IPARM, path, "iparm")
+    if confirm:
+        check(not reuse and env["solvers"] == ["current", "pardiso"], path, "confirmation schedule")
+        check(env["mkl_layers"] == ["LP64", "INTEL"] and env["profiling"] is False,
+              path, "confirmation environment")
+        check(not {"baseline", "baseline_fp32", "pardiso_noir_iparm", "mtype_real"} & env.keys(),
+              path, "unexpected solver")
+    else:
+        check({int(k): v for k, v in env["pardiso_noir_iparm"].items()} == {**IPARM, 7: 0},
+              path, "pardiso_noir_iparm")
+    check_mkl(env["mkl_smoke"], 8)
     check(env["repeats"] == 3 and env["timeout_s"] == TIMEOUT and env["gold"] == GOLD and
-          env["version_timeout_s"] == VERSION_TIMEOUT, path, "protocol")
-    check(env["native_lu"] == "1.3.0-alpha.1" and env["baseline"] == "a0e182e"
-          and env["baseline_fp32"] == "a0e182e without MXCSR guard", path, "versions")
+          env["version_timeout_s"] == (TIMEOUT if confirm else VERSION_TIMEOUT), path, "protocol")
+    check(env["native_lu"] == "1.3.0-alpha.1", path, "versions")
+    if not confirm:
+        check(env["baseline"] == "a0e182e" and env["baseline_fp32"] == "a0e182e without MXCSR guard",
+              path, "versions")
     check(re.fullmatch(r"[a-f0-9]{64}", env["source_sha256"]), path, "source digest")
     check(datetime.fromisoformat(env["finish_utc"]) > datetime.fromisoformat(env["start_utc"]),
           path, "incomplete run")
@@ -125,17 +188,18 @@ def validate_sample(r, reuse):
                   case, solver, "factor phases")
     for k in timings:
         number(r, k, True)
-    if solver.startswith("current"):
+    if solver.startswith(("current", "measured")):
         fields = ["precision_factor", "precision_used"]
         if reuse:
             fields.extend(["precision_initial", "precision_refactor"])
         if block:
             fields.extend(["precision8", "precision_separate"])
-        allowed = {"fp32", "fp64_fallback"} if solver == "current_fp32" else {"fp64"}
+        allowed = {"fp32", "fp64_fallback"} if solver.endswith("_fp32") else {"fp64"}
         check(all(r[k] in allowed for k in fields), case, solver, "actual precision")
+    if solver not in {"superlu", "klu"}:
+        check(number(r, "ir_steps").is_integer(), case, solver, "nonintegral iteration count")
     if solver.startswith("pardiso"):
         number(r, "mkl_perturbed")
-        number(r, "ir_steps")
         if reuse:
             number(r, "mkl_perturbed_initial")
     if reuse and solver != "klu":
@@ -144,24 +208,28 @@ def validate_sample(r, reuse):
             number(r, "ir_steps8")
 
 
-def audit_series(rows, case, solver, reuse):
+def audit_series(rows, case, solver, reuse, *, schedule=None, uniform_budget=None, rotation=1):
     """A missing repeat, a result after a failure, or a bad rotation is an error."""
-    order = solvers(case, reuse)
+    order = schedule if schedule is not None else solvers(case, reuse)
     position = order.index(solver)
     budget = VERSION_TIMEOUT if (
         not reuse and CASES[case] == "complex" and solver in ("current", "baseline")
     ) else TIMEOUT
+    if uniform_budget is not None:
+        budget = uniform_budget
     elapsed = 0.
     check(1 <= len(rows) <= 4, case, solver, "sample count", len(rows))
     for j, r in enumerate(rows):
-        check(int(r["repeat"]) == j - 1 and int(r["order"]) == (position - j) % len(order),
+        check(int(r["repeat"]) == j - 1 and int(r["order"]) == (position - j * rotation) % len(order),
               case, solver, "repetition or order", j)
         if r["status"] != "gold":
             check(j == len(rows) - 1 and r["status"] in {"error", "timeout"} and r["reason"],
                   case, solver, "invalid terminal row")
-            check("worker setup" not in r["reason"], case, solver, r["reason"])
-            check(r["status"] != "timeout" or r["reason"] == f"{budget} s total",
-                  case, solver, "timeout reason")
+            if r["status"] == "error":
+                check(expected_rejection(case, solver, r["reason"]),
+                      case, solver, "unexpected worker failure", r["reason"])
+            else:
+                check(r["reason"] == f"{budget:g} s total", case, solver, "timeout reason")
             return r["status"], None
         check(not r["reason"], case, solver, "unexpected failure message")
         validate_sample(r, reuse)
@@ -172,19 +240,21 @@ def audit_series(rows, case, solver, reuse):
         check(wall <= 1000 * (current - elapsed) + 0.01, case, solver, "timer inconsistent")
         elapsed = current
     check(len(rows) == 4, case, solver, "incomplete trial")
-    return ("gold" if elapsed <= TIMEOUT else "over_60s"), rows[1:]
+    return ("gold" if uniform_budget is not None or elapsed <= TIMEOUT else "over_60s"), rows[1:]
 
 
-def read_suite(root, arch, reuse, *, rhs_peaks=None):
-    suite = "reuse" if reuse else "alpha"
-    env = metadata(root / f"bench_env_{suite}_{arch}.json", arch, reuse)
+def read_suite(root, arch, reuse, *, rhs_peaks=None, confirm=False):
+    suite = "confirm" if confirm else "reuse" if reuse else "alpha"
+    env = metadata(root / f"bench_env_{suite}_{arch}.json", arch, reuse, confirm=confirm)
+    schedule = {name: ["current", "pardiso"] if confirm else solvers(name, reuse)
+                for name, kind in CASES.items() if not confirm or kind == "complex"}
     inputs, groups, results, errors = {}, defaultdict(list), {}, {}
     sequence = {name: index for index, name in enumerate(CASES)}
     previous = (-1, -1, -1)
     with (root / f"results_{suite}_{arch}.csv").open(newline="") as stream:
-        for r in csv.DictReader(stream):
+        for r in csv_rows(stream, reuse):
             name, solver = r["id"], r["solver"]
-            check(name in CASES and solver in solvers(name, reuse), name, solver, r["reason"])
+            check(name in schedule and solver in schedule[name], name, solver, r["reason"])
             position = (sequence[name], int(r["repeat"]), int(r["order"]))
             check(position > previous, name, solver, "unexpected CSV row order")
             previous = position
@@ -193,10 +263,11 @@ def read_suite(root, arch, reuse, *, rhs_peaks=None):
             check(key[1] > 0 and 0 <= key[2] <= key[0] and key[0] > 0
                   and inputs.setdefault(name, key) == key, name, "input dimensions or rank")
             groups[name, solver].append(r)
-    for name in CASES:
-        for solver in solvers(name, reuse):
+    for name, order in schedule.items():
+        for solver in order:
             rows = groups.pop((name, solver), [])
-            status, samples = audit_series(rows, name, solver, reuse)
+            status, samples = audit_series(rows, name, solver, reuse, schedule=order,
+                                           uniform_budget=TIMEOUT if confirm else None)
             if inputs[name][2] < inputs[name][0] and samples is not None:
                 # Preserve raw residual passes in the CSV, separate them
                 # from solves of full-rank inputs in every timing table.
@@ -323,6 +394,13 @@ def report(results, reuse, rhs_peaks=None):
                 kept.add(case.split("/")[-1])
             paths["/".join(sorted(actual))] += 1
         print(f"  {kind} mixed, across all timed stages {dict(paths)}")
+        if rhs_peaks is not None:
+            for solver in ("current", "current_fp32", "baseline", "pardiso", "superlu"):
+                eligible = [v for (case, name), v in rhs_peaks.items()
+                            if name == solver and CASES[case] == kind]
+                if eligible:
+                    print(f"  {kind} {solver} RHS residual <= 1e-6 including warmup "
+                          f"{sum(v <= 1e-6 for v in eligible)}/{len(eligible)} GOLD")
         if not reuse:
             sensitivity = cold_sensitivity(results, kind)
             if sensitivity:
@@ -340,9 +418,10 @@ def report(results, reuse, rhs_peaks=None):
             ratio(kind, "current_fp32", "baseline_fp32", metric)
             ratio(kind, "current_fp32", "current", metric, cases=kept, subset="FP32 retained")
             if rhs_peaks is not None and metric in ("total_ms", "refactor_ms"):
-                for reference in ("pardiso", "baseline"):
-                    selected = rhs_screen(results, kind, "current", reference, rhs_peaks)
-                    ratio(kind, "current", reference, metric, cases=selected, subset="RHS residual <= 1e-6")
+                for candidate, reference in (("current", "pardiso"), ("current", "baseline"),
+                                             ("current_fp32", "pardiso"), ("current_fp32", "current")):
+                    selected = rhs_screen(results, kind, candidate, reference, rhs_peaks)
+                    ratio(kind, candidate, reference, metric, cases=selected, subset="RHS residual <= 1e-6")
         if reuse:
             ratio(kind, "current", "current", "refactor_ms", reference_metric="numeric_ms")
     if reuse:
@@ -357,6 +436,46 @@ def report(results, reuse, rhs_peaks=None):
             ratio("real", "current_1t", "baseline_1t", metric)
     else:
         ratio("complex", "current", "baseline", "total_ms", extended=True)
+
+
+def check_complex(arch, cases, results, errors):
+    gold = sum(results[name, "current"][0] == "gold"
+               for name, kind in CASES.items() if kind == "complex")
+    control = "Bai/dwg961a"
+    check(cases[control][0] == 961 and cases[control][2] == 705,
+          arch, "unexpected singular control")
+    check(results[control, "current"][0] == "error"
+          and "StructurallySingular" in errors[control, "current"][1],
+          arch, "expected structural rejection")
+    check(gold == 22, arch, "complex accuracy target missed", gold)
+
+
+def audit_confirm(root, reference=HERE, hosts=HOSTS):
+    """Independent confirmation on the complete complex panel, with no extension."""
+    check(sum(kind == "complex" for kind in CASES.values()) == 23, "complex manifest")
+    software = {}
+    for arch in hosts:
+        peaks = {}
+        env, cases, results, errors = read_suite(root, arch, False, rhs_peaks=peaks, confirm=True)
+        old, inputs, prior, _ = read_suite(reference, arch, False)
+        for key in ("source_sha256", "python", "numpy", "scipy", "rustc"):
+            check(software.setdefault(key, env[key]) == env[key], arch, key, "different builds")
+            if key != "source_sha256":
+                check(env[key] == old[key], arch, key, "changed software")
+        for case, dims in cases.items():
+            check(inputs[case] == dims, arch, case, "different input")
+            if prior[case, "pardiso"][0] == "gold":
+                check(results[case, "pardiso"][0] == "gold", arch, case, "lost reference coverage")
+        check_complex(arch, cases, results, errors)
+        print(arch, "confirmation", env["source_sha256"])
+        for key, reason in errors.items():
+            print(" ", *key, *reason)
+        screen = rhs_screen(results, "complex", "current", "pardiso", peaks)
+        for label, subset in (("primary", None), ("relative residual", screen)):
+            score = summarize(results, "complex", "current", "pardiso", cases=subset)
+            check(score is not None, arch, "no common inputs")
+            print(" ", label, {k: v for k, v in score.items() if k != "samples"})
+        print("  sensitivity", cold_sensitivity(results, "complex"))
 
 
 def audit(root=HERE):
@@ -381,17 +500,12 @@ def audit(root=HERE):
                 print(" ", *key, *reason)
             report(results, reuse, peaks)
             if not reuse:
-                gold = sum(results[name, "current"][0] == "gold"
-                           for name, kind in CASES.items() if kind == "complex")
-                control = "Bai/dwg961a"
-                check(cases[control][0] == 961 and cases[control][2] == 705,
-                      arch, "unexpected singular control")
-                check(results[control, "current"][0] == "error"
-                      and "StructurallySingular" in errors[control, "current"][1],
-                      arch, "expected structural rejection")
-                check(gold == 22, arch, "complex accuracy target missed", gold)
+                check_complex(arch, cases, results, errors)
     check(inputs.keys() == CASES.keys(), "missing cases")
 
 
 if __name__ == "__main__":
-    audit(Path(sys.argv[1]) if len(sys.argv) > 1 else HERE)
+    if sys.argv[1:2] == ["--confirm"]:
+        audit_confirm(Path(sys.argv[2]) if len(sys.argv) > 2 else HERE)
+    else:
+        audit(Path(sys.argv[1]) if len(sys.argv) > 1 else HERE)

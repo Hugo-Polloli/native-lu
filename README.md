@@ -64,13 +64,30 @@ The C functions in [native_lu.h](include/native_lu.h) use `native_lu_z_*`, a dis
 
 The benchmark CLI detects complex coordinate headers, including symmetric, Hermitian and skew-symmetric storage. For these inputs `--rhs` and `--dump-x` use little-endian pairs of doubles in real, imaginary order. The default generated solution uses the real benchmark signal at i for the real part and at i + 0.5 for the imaginary part. The earlier release benchmarks cover real systems.
 
-Use `precision="fp32"` to request a mixed factorization in Python. Complex multifrontal fronts use complex64 arithmetic, then widen their updates and factors. The original complex128 matrix remains available for iterative refinement. A small or unsafe pivot, an unsupported plan or insufficient refinement can lead to full double precision. Check `lu.stats["precision_used"]` after the solve on a SciPy-compatible factor. The C functions `native_lu_factor_precision` and `native_lu_z_factor_precision` expose the same state.
+Use `precision="fp32"` to request a mixed factorization in Python. Complex multifrontal panels and their updates use complex64, or real float32 on exactly real subtrees. Solves convert coefficients to double precision as they read them. The original complex128 matrix remains available for iterative refinement. A small or unsafe pivot, an unsupported plan or insufficient refinement can lead to full double precision. Check `lu.stats["precision_used"]` after the solve on a SciPy-compatible factor. The C functions `native_lu_factor_precision` and `native_lu_z_factor_precision` expose the same state.
 
 Python serializes operations on one solver instance, including `close()` and refactor. Use separate solver instances for concurrent work. Native handles cannot be copied.
 
 For multiple right-hand sides, pass an array of shape `(n, k)`. The solver groups columns for normal, transpose and adjoint solves and checks convergence separately for each column. It can reuse a real subtree, a transpose-symmetric factor or a Hermitian subtree after checking the current values. [Design and numerical guards](DESIGN.md#analysis-and-factorization-in-130-alpha1) describe those checks and the general LU retry.
 
 Real Auto analysis can skip explicitly stored zeros on large sparse inputs. The caller still passes the original CSC value array. Activating any omitted entry rebuilds the plan on the complete pattern before the solver accepts new factors.
+
+### Paired alpha measurements at `fd8049d`
+
+The [eight-core measurements](benches/complex_suitesparse/RESULTS_ALPHA.md) compare oneMKL 2026.3 PARDISO, SciPy SuperLU, the baseline `a0e182e` and the alpha in the same session on each CPU. They precede changes to AVX2 kernels, bindings, [rowwise refinement](DESIGN.md#refining-small-equations), mixed factor storage, numerical rank checks and circuit ordering. Each cold solve includes analysis, factorization and one right-hand side. Every warmup and timed solution must have normwise backward error at most `1e-10`. G is the geometric mean of reference / alpha time ratios and W is the ratio of summed medians on common passes. Higher than one favors the alpha.
+
+| CPU | Set | Alpha passed | PARDISO / alpha, G / W | Alpha wins / pairs | SuperLU / alpha, G / W | Alpha wins / pairs |
+|---|---|---:|---:|---:|---:|---:|
+| Xeon 8581C | Complex | 22/23 | 1.540 / 1.811 | 19/20 | 4.823 / 16.396 | 13/14 |
+| EPYC 9B45 | Complex | 22/23 | 1.913 / 2.662 | 19/20 | 5.232 / 18.005 | 13/14 |
+| Xeon 8581C | Real | 25/25 | 1.511 / 1.712 | 21/25 | 9.281 / 20.122 | 15/16 |
+| EPYC 9B45 | Real | 25/25 | 1.887 / 2.140 | 23/25 | 10.944 / 25.574 | 18/18 |
+
+PARDISO used the general complex type `mtype=13` and real type `mtype=11`. The real set includes five controls and 20 targeted challenges. Several matrices guided development. Native LU rejected the structurally singular `dwg961a`. PARDISO's residual pass there is excluded from paired times. Two further complex systems missed the PARDISO error threshold, and eight timed out with SuperLU. SuperLU also timed out on nine real matrices on Xeon and seven on EPYC. A small normwise error does not imply a small error in every equation. See the [accuracy checks and exclusions](benches/complex_suitesparse/RESULTS_ALPHA.md#accuracy-and-rank).
+
+Native LU reported AVX-512 on both hosts. The oneMKL smoke test identified an AVX-512 path on Xeon and reported only `Intel(R) Architecture processors` on EPYC. This dispatch difference can affect the comparison. The smoke test does not identify every kernel inside PARDISO.
+
+On the nine complex value updates, PARDISO / alpha refactor G was 1.223 on Xeon and 2.373 on EPYC. For eight right-hand sides after refactor it was 2.989 and 4.046 with two PARDISO refinement steps, or 0.946 and 1.199 with PARDISO refinement disabled. The alpha checked its residual and took zero correction steps on these batches. Mixed precision remained slower overall than the alpha's double precision for cold solves. KLU was faster at one-thread analysis on most of the smaller circuits. The [full tables](benches/complex_suitesparse/RESULTS_ALPHA.md) include PARDISO without refinement, actual precision, matched version comparisons, individual matrices and all timeouts.
 
 ### Complex SuiteSparse baseline at a0e182e
 
@@ -267,7 +284,7 @@ cl /O2 /Iinclude example.c target\release\native_lu.dll.lib /Fe:example.exe
 
 ### Python / SciPy Drop-In
 
-After `cargo build --release --offline`, the `python/` package loads the native library with `ctypes`. It can pass aligned NumPy buffers with matching dtype and layout directly. It copies inputs when needed. The SciPy adapter provides `splu`, `spsolve` and `factorized`. Explicit `.L` and `.U` are available for the panel-based complex solver, including widened single-precision factors. Real mixed factors and block triangular plans do not expose them. Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
+After `cargo build --release --offline`, the `python/` package loads the native library with `ctypes`. It can pass aligned NumPy buffers with matching dtype and layout directly. It copies inputs when needed. The SciPy adapter provides `splu`, `spsolve` and `factorized`. Explicit `.L` and `.U` are available for panel-based complex factors. Extraction converts stored single-precision coefficients to complex128 and removes the internal binary scaling. Real mixed factors and block triangular plans do not expose them. Set `NATIVE_LU_LIB` if the shared library is located outside `target/release/`.
 
 ```python
 import numpy as np

@@ -18,6 +18,7 @@ void probe_free(Probe *p) {
 }
 
 Probe *probe_analyze(int32_t n, int32_t *col, int32_t *row) {
+    if (n <= 0 || !col || !row) return NULL;
     Probe *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     if (!klu_defaults(&p->common) ||
@@ -30,6 +31,7 @@ Probe *probe_analyze(int32_t n, int32_t *col, int32_t *row) {
 }
 
 int probe_factor(Probe *p, int32_t *col, int32_t *row, double *a) {
+    if (!p || !p->symbolic || !col || !row || !a) return 0;
     if (p->numeric)
         return klu_refactor(col, row, a, p->symbolic, p->numeric, &p->common)
             && p->common.status == KLU_OK;
@@ -38,6 +40,8 @@ int probe_factor(Probe *p, int32_t *col, int32_t *row, double *a) {
 }
 
 int probe_solve(Probe *p, int32_t n, int32_t nrhs, double *b) {
+    if (!p || !p->symbolic || !p->numeric || !b || nrhs <= 0 || n != p->symbolic->n)
+        return 0;
     return klu_solve(p->symbolic, p->numeric, n, nrhs, b, &p->common)
         && p->common.status == KLU_OK;
 }

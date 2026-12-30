@@ -2822,34 +2822,69 @@ fn worker_main(inner: Arc<PoolInner>, worker_id: usize) {
     }
 }
 
+/// A scheduler depends on both directions of the forest agreeing. Validate
+/// before publishing any task, including when a one-thread call runs inline.
+/// A child can occur only under its declared parent. For the common case of
+/// ordered child lists, strict ordering proves uniqueness without scratch.
+fn validate_links<P: ParentIndex>(
+    n: usize,
+    parents: &[P],
+    ptr: &[usize],
+    children: &[usize],
+) -> bool {
+    let mut edges = 0;
+    let mut postordered = true;
+    let mut seen: Vec<u8> = Vec::new();
+    for p in 0..n {
+        if let Some(q) = parents[p].to_parent() {
+            assert!(q < n && q != p, "invalid parent {q} at node {p}");
+            edges += 1;
+            postordered &= q > p;
+        }
+        let ch = &children[ptr[p]..ptr[p + 1]];
+        let mut ordered = true;
+        let mut prev = None;
+        for &c in ch {
+            assert!(
+                c < n && parents[c].to_parent() == Some(p),
+                "inconsistent child {c} at node {p}"
+            );
+            ordered &= prev.is_none_or(|q| q < c);
+            prev = Some(c);
+        }
+        if !ordered {
+            // Different lists cannot share valid children, so earlier bits
+            // never need to be cleared. Unsorted children are legal.
+            if seen.is_empty() {
+                seen.resize(n.div_ceil(8), 0);
+            }
+            for &c in ch {
+                let b = &mut seen[c / 8];
+                let bit = 1 << (c % 8);
+                assert_eq!(*b & bit, 0, "duplicate child {c} at node {p}");
+                *b |= bit;
+            }
+        }
+    }
+    assert_eq!(ptr[n] - ptr[0], edges, "missing child links in tree");
+    postordered
+}
+
 /// Single-thread inline DAG execution.
 ///
-/// Uses a zero-allocation sequential loop when `parents` is already postordered (`p > c` for all
-/// non-root nodes), and falls back to a local max-weight priority queue for non-postordered
-/// forests so dependency ordering is always strictly respected.
+/// Use a sequential loop for postordered parents. For arbitrary order,
+/// finish the topological sort before invoking any callback.
 fn execute_dag_inline<P, F>(
     num_nodes: usize,
     parents: &[P],
     children_ptr: &[usize],
     weights: &[f64],
+    is_postorder: bool,
     f: &F,
 ) where
     P: ParentIndex,
     F: Fn(usize) + Sync,
 {
-    if num_nodes == 0 {
-        return;
-    }
-    if num_nodes == 1 {
-        f(0);
-        return;
-    }
-
-    let is_postorder = (0..num_nodes).all(|c| match parents[c].to_parent() {
-        None => true,
-        Some(p_idx) => p_idx > c,
-    });
-
     if is_postorder {
         for node in 0..num_nodes {
             f(node);
@@ -2860,29 +2895,18 @@ fn execute_dag_inline<P, F>(
     let mut remaining = vec![0usize; num_nodes];
     let mut ready = BinaryHeap::new();
     for u in 0..num_nodes {
-        let start = children_ptr[u];
-        let end = children_ptr[u + 1];
-        assert!(
-            start <= end,
-            "children_ptr is not monotonic at node {u}: {start} > {end}"
-        );
-        let deg = end - start;
+        let deg = children_ptr[u + 1] - children_ptr[u];
         remaining[u] = deg;
         if deg == 0 {
             ready.push(WeightedNode::new(weights[u], u));
         }
     }
 
-    let mut completed = 0usize;
+    let mut order = Vec::with_capacity(num_nodes);
     while let Some(wn) = ready.pop() {
         let node = wn.node;
-        f(node);
-        completed += 1;
+        order.push(node);
         if let Some(p_idx) = parents[node].to_parent() {
-            assert!(
-                p_idx < num_nodes,
-                "parent index {p_idx} out of bounds for num_nodes {num_nodes}"
-            );
             remaining[p_idx] -= 1;
             if remaining[p_idx] == 0 {
                 ready.push(WeightedNode::new(weights[p_idx], p_idx));
@@ -2890,10 +2914,10 @@ fn execute_dag_inline<P, F>(
         }
     }
 
-    assert_eq!(
-        completed, num_nodes,
-        "execute_tree_dag: visited {completed} of {num_nodes} nodes (possible cycle or inconsistent children_ptr)"
-    );
+    assert_eq!(order.len(), num_nodes, "cycle in DAG");
+    for node in order {
+        f(node);
+    }
 }
 
 // ============================================================================
@@ -3126,6 +3150,9 @@ impl DagPool {
 
     /// Executes `f(node)` for every `node in 0..num_nodes` in bottom-up assembly-tree
     /// dependency order, using `usize::MAX` as the root sentinel in `parents`.
+    ///
+    /// Parents and child lists must describe the same acyclic forest.
+    /// Invalid links or cycles panic before any task starts.
     ///
     /// Guarantees:
     /// - Every child `c` of parent `p` completely finishes (with Release/Acquire memory
@@ -3399,27 +3426,12 @@ impl DagPool {
             children.len()
         );
 
-        #[cfg(debug_assertions)]
-        {
-            for p in 0..num_nodes {
-                for &c in &children[children_ptr[p]..children_ptr[p + 1]] {
-                    debug_assert!(
-                        c < num_nodes,
-                        "child index {c} out of bounds for num_nodes {num_nodes}"
-                    );
-                    debug_assert_eq!(
-                        parents[c].to_parent(),
-                        Some(p),
-                        "inconsistent tree: children[{p}] contains {c} but parents[{c}] != {p}"
-                    );
-                }
-            }
-        }
+        let postorder = validate_links(num_nodes, parents, children_ptr, children);
 
         let eff_threads = active_threads.clamp(1, self.num_threads);
 
         if num_nodes <= 1 || eff_threads <= 1 || !self.can_use_workers() {
-            execute_dag_inline(num_nodes, parents, children_ptr, weights, f);
+            execute_dag_inline(num_nodes, parents, children_ptr, weights, postorder, f);
             return DagExecStats {
                 num_nodes,
                 num_tasks: num_nodes,
@@ -3691,6 +3703,50 @@ mod tests {
     use std::cell::UnsafeCell;
     use std::collections::HashSet;
     use std::sync::Barrier;
+
+    #[test]
+    fn verify_tree_links_before_running_any_task() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let root = usize::MAX;
+        for threads in [1, 2] {
+            let pool = DagPool::new(threads);
+            for (par, ptr, ch) in [
+                (vec![8, root], vec![0, 0, 1], vec![0]),
+                (vec![0], vec![0, 0], vec![]),
+                (vec![root], vec![0, 1], vec![1]),
+                (vec![2, 2, root], vec![0, 0, 0, 2], vec![0, 0]),
+                (vec![2, 2, root], vec![0, 0, 0, 1], vec![1]),
+                (vec![1, 2, root], vec![0, 0, 1, 2], vec![1, 0]),
+                (vec![1, 2, root], vec![0, 0, 2, 1], vec![0, 1]),
+                (vec![1, 0, root], vec![0, 1, 2, 2], vec![1, 0]),
+            ] {
+                let called = std::sync::atomic::AtomicBool::new(false);
+                let out = catch_unwind(AssertUnwindSafe(|| {
+                    pool.execute_tree_dag(par.len(), &par, &ptr, &ch, &[1.; 3], |_| {
+                        called.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }));
+                assert!(out.is_err());
+                assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            // Unsorted children, unrelated padding, and negative signed roots.
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            pool.execute_dag(
+                4,
+                &[3, 3, 3, -2],
+                &[1, 1, 1, 1, 4],
+                &[9, 2, 0, 1, 9],
+                &[1.; 4],
+                |u| {
+                    if u == 3 {
+                        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 3);
+                    }
+                    count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                },
+            );
+            assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 4);
+        }
+    }
 
     struct SharedSlots<T>(Vec<UnsafeCell<T>>);
 

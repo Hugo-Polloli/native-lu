@@ -23,10 +23,35 @@
 use std::cell::RefCell;
 
 use super::gemm_avx512::{
-    GemmLayout, dgemm_sub_par_with_raw, dgemm_sub_raw, sgemm_sub_par_with_raw, sgemm_sub_raw,
+    GemmLayout, dgemm_sub_par_with_raw, dgemm_sub_raw, required_col_major_len,
+    sgemm_sub_par_with_raw, sgemm_sub_raw,
 };
 use super::{SimdLevel, active_simd_level};
 use crate::parallel::DagPool;
+
+// A representable quotient may have an overflowing or subnormal
+// reciprocal. Keep the vectorized multiply on ordinary columns.
+#[inline]
+fn divide_f32(level: SimdLevel, x: &mut [f32], d: f32) {
+    if d.is_normal() && d.abs() <= 1. / f32::MIN_POSITIVE {
+        scale_slice_f32(level, x, 1. / d);
+    } else {
+        for v in x {
+            *v /= d;
+        }
+    }
+}
+
+#[inline]
+fn divide_f64(level: SimdLevel, x: &mut [f64], d: f64) {
+    if d.is_normal() && d.abs() <= 1. / f64::MIN_POSITIVE {
+        scale_slice_f64(level, x, 1. / d);
+    } else {
+        for v in x {
+            *v /= d;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SyncConstPtr<T>(*const T);
@@ -125,7 +150,7 @@ fn max_abs_f64(level: SimdLevel, s: &[f64]) -> f64 {
 }
 
 /// Apply the same runtime-selected column operations to an exactly real
-/// panel in a complex solve as to a native double-precision panel.
+/// panel in a complex solve as to a native real panel.
 #[inline]
 pub(super) fn scale_real_column(x: &mut [f64], alpha: f64) {
     scale_slice_f64(active_simd_level(), x, alpha);
@@ -138,6 +163,27 @@ pub(super) fn subtract_real_column(x: &[f64], y: &mut [f64], alpha: f64) {
     // writable elements. The dispatcher checks the current CPU.
     unsafe {
         axpy_sub_f64(
+            active_simd_level(),
+            x.len(),
+            alpha,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
+    }
+}
+
+#[inline]
+pub(super) fn scale_real_column_f32(x: &mut [f32], alpha: f32) {
+    scale_slice_f32(active_simd_level(), x, alpha);
+}
+
+#[inline]
+pub(super) fn subtract_real_column_f32(x: &[f32], y: &mut [f32], alpha: f32) {
+    assert_eq!(x.len(), y.len());
+    // SAFETY: disjoint slices span the same number of readable and
+    // writable elements. The dispatcher checks the current CPU.
+    unsafe {
+        axpy_sub_f32(
             active_simd_level(),
             x.len(),
             alpha,
@@ -2301,9 +2347,17 @@ pub fn dgemv_n_sub(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut
     }
     assert!(lda >= m);
     assert!(x.len() >= n && y.len() >= m);
-    assert!(a.len() >= (n - 1) * lda + m);
+    assert!(a.len() >= required_col_major_len(m, n, lda));
     unsafe {
-        dgemv_n_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        dgemv_n_sub_raw(
+            active_simd_level(),
+            m,
+            n,
+            a.as_ptr(),
+            lda,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
     }
 }
 
@@ -2361,10 +2415,7 @@ pub fn dgemv_n_sub_par(
     if m == 0 || n == 0 {
         return;
     }
-    let req_a = (n - 1)
-        .checked_mul(lda)
-        .and_then(|v| v.checked_add(m))
-        .expect("gemv matrix size overflow");
+    let req_a = required_col_major_len(m, n, lda);
     assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     let level = active_simd_level();
     let work = m.saturating_mul(n);
@@ -2384,8 +2435,7 @@ pub fn dgemv_n_sub_par(
             let acc_p = SyncMutPtr(acc.as_mut_ptr());
             pool.parallel_for_chunks(n_chunks, 1, |c0, c1| {
                 for c in c0..c1 {
-                    let j0 = (c * n) / n_chunks;
-                    let j1 = ((c + 1) * n) / n_chunks;
+                    let (j0, j1) = crate::parallel::split_range(c, n, n_chunks);
                     if j1 > j0 {
                         unsafe {
                             dgemv_n_sub_raw(
@@ -2432,9 +2482,17 @@ pub fn dgemv_t_sub(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut
     }
     assert!(lda >= m);
     assert!(x.len() >= m && y.len() >= n);
-    assert!(a.len() >= (n - 1) * lda + m);
+    assert!(a.len() >= required_col_major_len(m, n, lda));
     unsafe {
-        dgemv_t_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        dgemv_t_sub_raw(
+            active_simd_level(),
+            m,
+            n,
+            a.as_ptr(),
+            lda,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
     }
 }
 
@@ -2451,7 +2509,9 @@ pub fn dgemv_t_sub_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(lda >= m && x.len() >= m && y.len() >= n && a.len() >= (n - 1) * lda + m);
+    assert!(
+        lda >= m && x.len() >= m && y.len() >= n && a.len() >= required_col_major_len(m, n, lda)
+    );
     let level = active_simd_level();
     let work = m.saturating_mul(n);
     if pool.num_threads() <= 1 || n < 128 || work < 393_216 {
@@ -2519,7 +2579,7 @@ pub fn dtrsv_lower_unit_par(n: usize, l: &[f64], ldl: usize, x: &mut [f64], pool
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     let level = active_simd_level();
     if pool.num_threads() <= 1 || n < 768 {
         unsafe { dtrsv_lower_unit_raw(level, n, l.as_ptr(), ldl, x.as_mut_ptr()) };
@@ -2576,7 +2636,7 @@ pub fn dtrsv_upper_par(n: usize, u: &[f64], ldu: usize, x: &mut [f64], pool: &Da
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     let level = active_simd_level();
     if pool.num_threads() <= 1 || n < 768 {
         unsafe { dtrsv_upper_raw(level, n, u.as_ptr(), ldu, x.as_mut_ptr()) };
@@ -2624,19 +2684,13 @@ pub fn dtrsv_lower_unit(n: usize, l: &[f64], ldl: usize, x: &mut [f64]) {
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     unsafe {
         dtrsv_lower_unit_raw(active_simd_level(), n, l.as_ptr(), ldl, x.as_mut_ptr());
     }
 }
 
-unsafe fn dtrsv_lower_unit_raw(
-    level: SimdLevel,
-    n: usize,
-    l: *const f64,
-    ldl: usize,
-    x: *mut f64,
-) {
+unsafe fn dtrsv_lower_unit_raw(level: SimdLevel, n: usize, l: *const f64, ldl: usize, x: *mut f64) {
     let mut k0 = 0usize;
     while k0 < n {
         let k1 = (k0 + TRSV_NB).min(n);
@@ -2676,19 +2730,13 @@ pub fn dtrsv_upper(n: usize, u: &[f64], ldu: usize, x: &mut [f64]) {
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     unsafe {
         dtrsv_upper_raw(active_simd_level(), n, u.as_ptr(), ldu, x.as_mut_ptr());
     }
 }
 
-unsafe fn dtrsv_upper_raw(
-    level: SimdLevel,
-    n: usize,
-    u: *const f64,
-    ldu: usize,
-    x: *mut f64,
-) {
+unsafe fn dtrsv_upper_raw(level: SimdLevel, n: usize, u: *const f64, ldu: usize, x: *mut f64) {
     let mut k1 = n;
     while k1 > 0 {
         let k0 = k1.saturating_sub(TRSV_NB);
@@ -2716,7 +2764,7 @@ pub fn dtrsv_lower_unit_t(n: usize, l: &[f64], ldl: usize, x: &mut [f64]) {
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     let level = active_simd_level();
     let l_ptr = l.as_ptr();
     let x_ptr = x.as_mut_ptr();
@@ -2745,7 +2793,7 @@ pub fn dtrsv_upper_t(n: usize, u: &[f64], ldu: usize, x: &mut [f64]) {
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let x_ptr = x.as_mut_ptr();
@@ -2784,22 +2832,23 @@ pub fn dtrsv_upper_t(n: usize, u: &[f64], ldu: usize, x: &mut [f64]) {
 
 /// Solves `L * X = B` in-place (`B <- L^{-1} * B`), where `L` is `m x m` unit lower triangular
 /// col-major (stride `ldl`) and `B` is `m x n` col-major (stride `ldb`).
-pub fn dtrsm_left_lower_unit(
-    m: usize,
-    n: usize,
-    l: &[f64],
-    ldl: usize,
-    b: &mut [f64],
-    ldb: usize,
-) {
+pub fn dtrsm_left_lower_unit(m: usize, n: usize, l: &[f64], ldl: usize, b: &mut [f64], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
     assert!(ldl >= m && ldb >= m);
-    assert!(l.len() >= (m - 1) * ldl + m);
-    assert!(b.len() >= (n - 1) * ldb + m);
+    assert!(l.len() >= required_col_major_len(m, m, ldl));
+    assert!(b.len() >= required_col_major_len(m, n, ldb));
     unsafe {
-        dtrsm_left_lower_unit_raw(active_simd_level(), m, n, l.as_ptr(), ldl, b.as_mut_ptr(), ldb);
+        dtrsm_left_lower_unit_raw(
+            active_simd_level(),
+            m,
+            n,
+            l.as_ptr(),
+            ldl,
+            b.as_mut_ptr(),
+            ldb,
+        );
     }
 }
 
@@ -2904,7 +2953,12 @@ pub fn dtrsm_left_lower_unit_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldl >= m && ldb >= m && l.len() >= (m - 1) * ldl + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldl >= m
+            && ldb >= m
+            && l.len() >= required_col_major_len(m, m, ldl)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     if pool.num_threads() <= 1 || n < 64 || m.saturating_mul(m).saturating_mul(n) < 262_144 {
         dtrsm_left_lower_unit(m, n, l, ldl, b, ldb);
         return;
@@ -2941,7 +2995,12 @@ pub fn dtrsm_right_upper_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldu >= n && ldb >= m && u.len() >= (n - 1) * ldu + n && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldu >= n
+            && ldb >= m
+            && u.len() >= required_col_major_len(n, n, ldu)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     if pool.num_threads() <= 1 || m < 64 || m.saturating_mul(n).saturating_mul(n) < 262_144 {
         dtrsm_right_upper(m, n, u, ldu, b, ldb);
         return;
@@ -2957,22 +3016,23 @@ pub fn dtrsm_right_upper_par(
 
 /// Solves `X * U = B` in-place (`B <- B * U^{-1}`), where `U` is `n x n` upper triangular
 /// col-major (stride `ldu`) and `B` is `m x n` col-major (stride `ldb`).
-pub fn dtrsm_right_upper(
-    m: usize,
-    n: usize,
-    u: &[f64],
-    ldu: usize,
-    b: &mut [f64],
-    ldb: usize,
-) {
+pub fn dtrsm_right_upper(m: usize, n: usize, u: &[f64], ldu: usize, b: &mut [f64], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
     assert!(ldu >= n && ldb >= m);
-    assert!(u.len() >= (n - 1) * ldu + n);
-    assert!(b.len() >= (n - 1) * ldb + m);
+    assert!(u.len() >= required_col_major_len(n, n, ldu));
+    assert!(b.len() >= required_col_major_len(m, n, ldb));
     unsafe {
-        dtrsm_right_upper_raw(active_simd_level(), m, n, u.as_ptr(), ldu, b.as_mut_ptr(), ldb);
+        dtrsm_right_upper_raw(
+            active_simd_level(),
+            m,
+            n,
+            u.as_ptr(),
+            ldu,
+            b.as_mut_ptr(),
+            ldb,
+        );
     }
 }
 
@@ -2990,8 +3050,19 @@ unsafe fn dtrsm_right_upper_raw(
         let k1 = (k0 + TRSM_RIGHT_NB).min(n);
         let kb = k1 - k0;
 
+        // The AVX-512 block precomputes reciprocals. Use direct
+        // division on extreme diagonals, including subnormal ones.
         #[cfg(target_arch = "x86_64")]
-        if level == SimdLevel::Avx512 && m >= 8 {
+        let fast = level == SimdLevel::Avx512
+            && m >= 8
+            && (k0..k1).all(|j| {
+                let d = unsafe { *u.add(j * ldu + j) };
+                d.is_normal() && d.abs() <= 1. / f64::MIN_POSITIVE
+            });
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast = false;
+        if fast {
+            #[cfg(target_arch = "x86_64")]
             unsafe {
                 simd_f64::trsm_right_upper_blk_avx512(
                     m,
@@ -3013,26 +3084,9 @@ unsafe fn dtrsm_right_upper_raw(
                         }
                     }
                 }
-                let inv_diag = 1.0 / unsafe { *u.add((k0 + j) * ldu + k0 + j) };
+                let diag = unsafe { *u.add((k0 + j) * ldu + k0 + j) };
                 let col_slice = unsafe { std::slice::from_raw_parts_mut(bj, m) };
-                scale_slice_f64(level, col_slice, inv_diag);
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            for j in 0..kb {
-                let bj = unsafe { b.add((k0 + j) * ldb) };
-                for p in 0..j {
-                    let upj = unsafe { *u.add((k0 + j) * ldu + k0 + p) };
-                    if upj != 0.0 {
-                        unsafe {
-                            axpy_sub_f64(level, m, upj, b.add((k0 + p) * ldb), bj);
-                        }
-                    }
-                }
-                let inv_diag = 1.0 / unsafe { *u.add((k0 + j) * ldu + k0 + j) };
-                let col_slice = unsafe { std::slice::from_raw_parts_mut(bj, m) };
-                scale_slice_f64(level, col_slice, inv_diag);
+                divide_f64(level, col_slice, diag);
             }
         }
 
@@ -3060,20 +3114,13 @@ unsafe fn dtrsm_right_upper_raw(
 
 /// Solves `U * X = B` in-place (`B <- U^{-1} * B`), where `U` is `m x m` upper triangular
 /// col-major and `B` is `m x n` col-major.
-pub fn dtrsm_left_upper(
-    m: usize,
-    n: usize,
-    u: &[f64],
-    ldu: usize,
-    b: &mut [f64],
-    ldb: usize,
-) {
+pub fn dtrsm_left_upper(m: usize, n: usize, u: &[f64], ldu: usize, b: &mut [f64], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
     assert!(ldu >= m && ldb >= m);
-    assert!(u.len() >= (m - 1) * ldu + m);
-    assert!(b.len() >= (n - 1) * ldb + m);
+    assert!(u.len() >= required_col_major_len(m, m, ldu));
+    assert!(b.len() >= required_col_major_len(m, n, ldb));
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -3157,8 +3204,8 @@ pub fn dtrsm_left_lower_unit_t(
         return;
     }
     assert!(ldl >= m && ldb >= m);
-    assert!(l.len() >= (m - 1) * ldl + m);
-    assert!(b.len() >= (n - 1) * ldb + m);
+    assert!(l.len() >= required_col_major_len(m, m, ldl));
+    assert!(b.len() >= required_col_major_len(m, n, ldb));
     let level = active_simd_level();
     let l_ptr = l.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -3204,20 +3251,13 @@ pub fn dtrsm_left_lower_unit_t(
 
 /// Solves `U^T * X = B` in-place (`B <- U^{-T} * B`), where `U` is `m x m` upper triangular
 /// col-major and `B` is `m x n` col-major.
-pub fn dtrsm_left_upper_t(
-    m: usize,
-    n: usize,
-    u: &[f64],
-    ldu: usize,
-    b: &mut [f64],
-    ldb: usize,
-) {
+pub fn dtrsm_left_upper_t(m: usize, n: usize, u: &[f64], ldu: usize, b: &mut [f64], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
     assert!(ldu >= m && ldb >= m);
-    assert!(u.len() >= (m - 1) * ldu + m);
-    assert!(b.len() >= (n - 1) * ldb + m);
+    assert!(u.len() >= required_col_major_len(m, m, ldu));
+    assert!(b.len() >= required_col_major_len(m, n, ldb));
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -3325,10 +3365,7 @@ pub fn factor_panel_stop_on_delay(
     assert!(k_fs_rows <= m_rem);
     assert!(jb <= k_fs_rows);
     assert!(piv_out.len() >= jb);
-    let req_panel = (jb - 1)
-        .checked_mul(ld)
-        .and_then(|v| v.checked_add(m_rem))
-        .expect("f64 panel size overflow");
+    let req_panel = required_col_major_len(m_rem, jb, ld);
     assert!(panel.len() >= req_panel);
 
     let level = active_simd_level();
@@ -3425,12 +3462,11 @@ pub fn factor_panel_stop_on_delay(
                 }
             }
             let piv = unsafe { *ptr.add(j * ld + j) };
-            let inv_piv = 1.0 / piv;
             if j + 1 < m_rem {
                 let tail = unsafe {
                     std::slice::from_raw_parts_mut(ptr.add(j * ld + j + 1), m_rem - (j + 1))
                 };
-                scale_slice_f64(level, tail, inv_piv);
+                divide_f64(level, tail, piv);
             }
         }
         jb
@@ -3576,12 +3612,11 @@ unsafe fn factor_panel_delay_swap_raw_f64(
                 }
             }
             let piv = unsafe { *panel_ptr.add(j * ld + j) };
-            let inv_piv = 1.0 / piv;
             if j + 1 < m_rem {
                 let tail = unsafe {
                     std::slice::from_raw_parts_mut(panel_ptr.add(j * ld + j + 1), m_rem - (j + 1))
                 };
-                scale_slice_f64(level, tail, inv_piv);
+                divide_f64(level, tail, piv);
             }
             j += 1;
         }
@@ -3722,10 +3757,7 @@ where
     }
     assert!(ld >= m_f);
     assert!(k_f <= m_f && k_f <= n_f);
-    let needed = (n_f - 1)
-        .checked_mul(ld)
-        .and_then(|base| base.checked_add(m_f))
-        .expect("factor_front_panel_threshold_par_with stride overflow");
+    let needed = required_col_major_len(m_f, n_f, ld);
     assert!(front.len() >= needed);
     assert!(row_perm.len() >= m_f);
     assert!(col_perm.len() >= n_f);
@@ -4175,13 +4207,18 @@ pub fn sgemv_n_sub(m: usize, n: usize, a: &[f32], lda: usize, x: &[f32], y: &mut
     if m == 0 || n == 0 {
         return;
     }
-    let req_a = (n - 1)
-        .checked_mul(lda)
-        .and_then(|v| v.checked_add(m))
-        .expect("gemv matrix size overflow");
+    let req_a = required_col_major_len(m, n, lda);
     assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     unsafe {
-        sgemv_n_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        sgemv_n_sub_raw(
+            active_simd_level(),
+            m,
+            n,
+            a.as_ptr(),
+            lda,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
     }
 }
 
@@ -4201,10 +4238,7 @@ pub fn sgemv_n_sub_par(
     if m == 0 || n == 0 {
         return;
     }
-    let req_a = (n - 1)
-        .checked_mul(lda)
-        .and_then(|v| v.checked_add(m))
-        .expect("gemv matrix size overflow");
+    let req_a = required_col_major_len(m, n, lda);
     assert!(lda >= m && x.len() >= n && y.len() >= m && a.len() >= req_a);
     let level = active_simd_level();
     let work = m.saturating_mul(n);
@@ -4224,8 +4258,7 @@ pub fn sgemv_n_sub_par(
             let acc_p = SyncMutPtr(acc.as_mut_ptr());
             pool.parallel_for_chunks(n_chunks, 1, |c0, c1| {
                 for c in c0..c1 {
-                    let j0 = (c * n) / n_chunks;
-                    let j1 = ((c + 1) * n) / n_chunks;
+                    let (j0, j1) = crate::parallel::split_range(c, n, n_chunks);
                     if j1 > j0 {
                         unsafe {
                             sgemv_n_sub_raw(
@@ -4301,9 +4334,19 @@ pub fn sgemv_t_sub(m: usize, n: usize, a: &[f32], lda: usize, x: &[f32], y: &mut
     if m == 0 || n == 0 {
         return;
     }
-    assert!(lda >= m && x.len() >= m && y.len() >= n && a.len() >= (n - 1) * lda + m);
+    assert!(
+        lda >= m && x.len() >= m && y.len() >= n && a.len() >= required_col_major_len(m, n, lda)
+    );
     unsafe {
-        sgemv_t_sub_raw(active_simd_level(), m, n, a.as_ptr(), lda, x.as_ptr(), y.as_mut_ptr());
+        sgemv_t_sub_raw(
+            active_simd_level(),
+            m,
+            n,
+            a.as_ptr(),
+            lda,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+        );
     }
 }
 
@@ -4342,7 +4385,7 @@ pub fn strsv_lower_unit(n: usize, l: &[f32], ldl: usize, x: &mut [f32]) {
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     unsafe {
         strsv_lower_unit_raw(active_simd_level(), n, l.as_ptr(), ldl, x.as_mut_ptr());
     }
@@ -4353,7 +4396,7 @@ pub fn strsv_lower_unit_par(n: usize, l: &[f32], ldl: usize, x: &mut [f32], pool
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     let level = active_simd_level();
     if pool.num_threads() <= 1 || n < 768 {
         unsafe { strsv_lower_unit_raw(level, n, l.as_ptr(), ldl, x.as_mut_ptr()) };
@@ -4451,7 +4494,7 @@ pub fn strsv_upper(n: usize, u: &[f32], ldu: usize, x: &mut [f32]) {
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     unsafe {
         strsv_upper_raw(active_simd_level(), n, u.as_ptr(), ldu, x.as_mut_ptr());
     }
@@ -4490,7 +4533,7 @@ pub fn strsv_upper_par(n: usize, u: &[f32], ldu: usize, x: &mut [f32], pool: &Da
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     let level = active_simd_level();
     if pool.num_threads() <= 1 || n < 768 {
         unsafe { strsv_upper_raw(level, n, u.as_ptr(), ldu, x.as_mut_ptr()) };
@@ -4538,7 +4581,7 @@ pub fn strsv_lower_unit_t(n: usize, l: &[f32], ldl: usize, x: &mut [f32]) {
     if n <= 1 {
         return;
     }
-    assert!(ldl >= n && x.len() >= n && l.len() >= (n - 1) * ldl + n);
+    assert!(ldl >= n && x.len() >= n && l.len() >= required_col_major_len(n, n, ldl));
     let level = active_simd_level();
     let l_ptr = l.as_ptr();
     let x_ptr = x.as_mut_ptr();
@@ -4567,7 +4610,7 @@ pub fn strsv_upper_t(n: usize, u: &[f32], ldu: usize, x: &mut [f32]) {
     if n == 0 {
         return;
     }
-    assert!(ldu >= n && x.len() >= n && u.len() >= (n - 1) * ldu + n);
+    assert!(ldu >= n && x.len() >= n && u.len() >= required_col_major_len(n, n, ldu));
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let x_ptr = x.as_mut_ptr();
@@ -4601,20 +4644,26 @@ pub fn strsv_upper_t(n: usize, u: &[f32], ldu: usize, x: &mut [f32]) {
 }
 
 /// Solves `L * X = B` in-place in `f32`.
-pub fn strsm_left_lower_unit(
-    m: usize,
-    n: usize,
-    l: &[f32],
-    ldl: usize,
-    b: &mut [f32],
-    ldb: usize,
-) {
+pub fn strsm_left_lower_unit(m: usize, n: usize, l: &[f32], ldl: usize, b: &mut [f32], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldl >= m && ldb >= m && l.len() >= (m - 1) * ldl + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldl >= m
+            && ldb >= m
+            && l.len() >= required_col_major_len(m, m, ldl)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     unsafe {
-        strsm_left_lower_unit_raw(active_simd_level(), m, n, l.as_ptr(), ldl, b.as_mut_ptr(), ldb);
+        strsm_left_lower_unit_raw(
+            active_simd_level(),
+            m,
+            n,
+            l.as_ptr(),
+            ldl,
+            b.as_mut_ptr(),
+            ldb,
+        );
     }
 }
 
@@ -4716,7 +4765,12 @@ pub fn strsm_left_lower_unit_par(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldl >= m && ldb >= m && l.len() >= (m - 1) * ldl + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldl >= m
+            && ldb >= m
+            && l.len() >= required_col_major_len(m, m, ldl)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     if pool.num_threads() <= 1 || n < 64 || m.saturating_mul(n) < 65_536 {
         strsm_left_lower_unit(m, n, l, ldl, b, ldb);
         return;
@@ -4726,23 +4780,29 @@ pub fn strsm_left_lower_unit_par(
     let b_p = SyncMutPtr(b.as_mut_ptr());
     let chunk = (n / (pool.num_threads() * 2).max(1)).clamp(32, 128);
     pool.parallel_for_chunks(n, chunk, |j0, j1| unsafe {
-        strsm_left_lower_unit_raw(level, m, j1 - j0, l_p.ptr(), ldl, b_p.ptr().add(j0 * ldb), ldb);
+        strsm_left_lower_unit_raw(
+            level,
+            m,
+            j1 - j0,
+            l_p.ptr(),
+            ldl,
+            b_p.ptr().add(j0 * ldb),
+            ldb,
+        );
     });
 }
 
 /// Solves `X * U = B` in-place in `f32`.
-pub fn strsm_right_upper(
-    m: usize,
-    n: usize,
-    u: &[f32],
-    ldu: usize,
-    b: &mut [f32],
-    ldb: usize,
-) {
+pub fn strsm_right_upper(m: usize, n: usize, u: &[f32], ldu: usize, b: &mut [f32], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldu >= n && ldb >= m && u.len() >= (n - 1) * ldu + n && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldu >= n
+            && ldb >= m
+            && u.len() >= required_col_major_len(n, n, ldu)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -4758,9 +4818,9 @@ pub fn strsm_right_upper(
                     unsafe { axpy_sub_f32(level, m, upj, b_ptr.add((k0 + p) * ldb), bj) };
                 }
             }
-            let inv_diag = 1.0f32 / unsafe { *u_ptr.add((k0 + j) * ldu + k0 + j) };
+            let diag = unsafe { *u_ptr.add((k0 + j) * ldu + k0 + j) };
             let col_slice = unsafe { std::slice::from_raw_parts_mut(bj, m) };
-            scale_slice_f32(level, col_slice, inv_diag);
+            divide_f32(level, col_slice, diag);
         }
         if k1 < n {
             unsafe {
@@ -4784,18 +4844,16 @@ pub fn strsm_right_upper(
 }
 
 /// Solves `U * X = B` in-place in `f32`.
-pub fn strsm_left_upper(
-    m: usize,
-    n: usize,
-    u: &[f32],
-    ldu: usize,
-    b: &mut [f32],
-    ldb: usize,
-) {
+pub fn strsm_left_upper(m: usize, n: usize, u: &[f32], ldu: usize, b: &mut [f32], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldu >= m && ldb >= m && u.len() >= (m - 1) * ldu + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldu >= m
+            && ldb >= m
+            && u.len() >= required_col_major_len(m, m, ldu)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -4848,7 +4906,12 @@ pub fn strsm_left_lower_unit_t(
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldl >= m && ldb >= m && l.len() >= (m - 1) * ldl + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldl >= m
+            && ldb >= m
+            && l.len() >= required_col_major_len(m, m, ldl)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     let level = active_simd_level();
     let l_ptr = l.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -4893,18 +4956,16 @@ pub fn strsm_left_lower_unit_t(
 }
 
 /// Solves `U^T * X = B` in-place in `f32`.
-pub fn strsm_left_upper_t(
-    m: usize,
-    n: usize,
-    u: &[f32],
-    ldu: usize,
-    b: &mut [f32],
-    ldb: usize,
-) {
+pub fn strsm_left_upper_t(m: usize, n: usize, u: &[f32], ldu: usize, b: &mut [f32], ldb: usize) {
     if m == 0 || n == 0 {
         return;
     }
-    assert!(ldu >= m && ldb >= m && u.len() >= (m - 1) * ldu + m && b.len() >= (n - 1) * ldb + m);
+    assert!(
+        ldu >= m
+            && ldb >= m
+            && u.len() >= required_col_major_len(m, m, ldu)
+            && b.len() >= required_col_major_len(m, n, ldb)
+    );
     let level = active_simd_level();
     let u_ptr = u.as_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -4995,10 +5056,7 @@ pub fn factor_panel_stop_on_delay_f32(
         return 0;
     }
     assert!(ld >= m_rem && k_fs_rows <= m_rem && jb <= k_fs_rows && piv_out.len() >= jb);
-    let req_panel = (jb - 1)
-        .checked_mul(ld)
-        .and_then(|v| v.checked_add(m_rem))
-        .expect("f32 panel size overflow");
+    let req_panel = required_col_major_len(m_rem, jb, ld);
     assert!(panel.len() >= req_panel);
 
     let level = active_simd_level();
@@ -5094,12 +5152,12 @@ pub fn factor_panel_stop_on_delay_f32(
                     }
                 }
             }
-            let inv_piv = 1.0f32 / unsafe { *ptr.add(j * ld + j) };
+            let piv = unsafe { *ptr.add(j * ld + j) };
             if j + 1 < m_rem {
                 let tail = unsafe {
                     std::slice::from_raw_parts_mut(ptr.add(j * ld + j + 1), m_rem - (j + 1))
                 };
-                scale_slice_f32(level, tail, inv_piv);
+                divide_f32(level, tail, piv);
             }
         }
         jb
@@ -5234,12 +5292,12 @@ unsafe fn factor_panel_delay_swap_raw_f32(
                     }
                 }
             }
-            let inv_piv = 1.0f32 / unsafe { *panel_ptr.add(j * ld + j) };
+            let piv = unsafe { *panel_ptr.add(j * ld + j) };
             if j + 1 < m_rem {
                 let tail = unsafe {
                     std::slice::from_raw_parts_mut(panel_ptr.add(j * ld + j + 1), m_rem - (j + 1))
                 };
-                scale_slice_f32(level, tail, inv_piv);
+                divide_f32(level, tail, piv);
             }
             j += 1;
         }
@@ -5338,10 +5396,7 @@ where
         return 0;
     }
     assert!(ld >= m_f && k_f <= m_f && k_f <= n_f);
-    let needed = (n_f - 1)
-        .checked_mul(ld)
-        .and_then(|base| base.checked_add(m_f))
-        .expect("factor_front_panel_threshold_f32_par_with stride overflow");
+    let needed = required_col_major_len(m_f, n_f, ld);
     assert!(front.len() >= needed);
     assert!(row_perm.len() >= m_f && col_perm.len() >= n_f);
 
@@ -5782,6 +5837,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_divisors_preserve_representable_ratios() {
+        for d in [f64::MAX, f64::from_bits(4), -f64::MAX, -f64::from_bits(4)] {
+            let mut panel = [d, d / 2.];
+            let count = factor_panel_stop_on_delay(
+                &mut panel,
+                2,
+                2,
+                1,
+                1,
+                0.1,
+                0.,
+                false,
+                &mut [0],
+                &mut 0,
+            );
+            assert_eq!(count, 1);
+            assert_eq!(panel[1], 0.5, "FP64 panel for {d:e}");
+            for m in [3, 32, 41] {
+                let mut rhs = vec![d; m];
+                dtrsm_right_upper(m, 1, &[d], 1, &mut rhs, m);
+                assert!(
+                    rhs.iter().all(|&x| x == 1.),
+                    "FP64 TRSM for {d:e} and m={m}"
+                );
+            }
+        }
+        for d in [f32::MAX, f32::from_bits(4), -f32::MAX, -f32::from_bits(4)] {
+            let mut panel = [d, d / 2.];
+            let count = factor_panel_stop_on_delay_f32(
+                &mut panel,
+                2,
+                2,
+                1,
+                1,
+                0.1,
+                0.,
+                false,
+                &mut [0],
+                &mut 0,
+            );
+            assert_eq!(count, 1);
+            assert_eq!(panel[1], 0.5, "FP32 panel for {d:e}");
+            for m in [3, 32, 41] {
+                let mut rhs = vec![d; m];
+                strsm_right_upper(m, 1, &[d], 1, &mut rhs, m);
+                assert!(
+                    rhs.iter().all(|&x| x == 1.),
+                    "FP32 TRSM for {d:e} and m={m}"
+                );
+            }
+        }
+    }
 
     fn rand_f64(len: usize, mut seed: u64) -> Vec<f64> {
         let mut out = Vec::with_capacity(len);

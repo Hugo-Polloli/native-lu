@@ -162,6 +162,10 @@ pub(super) fn weighted_nd(
     weights: &[u32],
     num_threads: usize,
 ) -> Vec<usize> {
+    assert!(
+        n < u32::MAX as usize,
+        "nested dissection requires 32-bit vertex IDs"
+    );
     if n == 0 {
         return Vec::new();
     }
@@ -304,6 +308,21 @@ struct SharedPool {
     idle_workers: AtomicUsize,
     state: Mutex<PoolState>,
     cvar: Condvar,
+}
+
+// Each heap pop starts a chain of tasks. A worker keeps the largest
+// child locally, so the count stays unchanged until the chain ends.
+// Always release that count, including when a leaf fails to order.
+struct NdChain<'a>(&'a SharedPool);
+
+impl Drop for NdChain<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_nd -= 1;
+        if st.in_flight_nd == 0 && st.heap.is_empty() {
+            self.0.cvar.notify_all();
+        }
+    }
 }
 
 /// RAII guard ensuring a published `HelperEntry` is marked exhausted, drained of all active
@@ -452,10 +471,10 @@ fn run_unified_pool(root: NdTask, out_ptr: SendMutPtr, num_threads: usize) {
     let pool = SharedPool::new(root, num_threads);
 
     let worker_fn = |is_main: bool| {
-        let mut local_next: Option<NdTask> = None;
+        let mut local_next = None;
         let mut is_busy = is_main;
         loop {
-            let task = match local_next.take() {
+            let (task, chain) = match local_next.take() {
                 Some(t) => t,
                 None => {
                     if is_busy {
@@ -492,7 +511,7 @@ fn run_unified_pool(root: NdTask, out_ptr: SendMutPtr, num_threads: usize) {
                             drop(st);
                             pool.idle_workers.fetch_sub(1, AtomicOrdering::Relaxed);
                             is_busy = true;
-                            break t;
+                            break (t, NdChain(&pool));
                         }
                         if st.in_flight_nd == 0 && st.helpers.is_empty() {
                             pool.cvar.notify_all();
@@ -506,11 +525,6 @@ fn run_unified_pool(root: NdTask, out_ptr: SendMutPtr, num_threads: usize) {
             if task.g.n <= POOL_TASK_MIN_N {
                 let slice = unsafe { out_ptr.slice_mut(task.out_offset, task.g.n) };
                 nd_recurse_seq(&task.g, &task.orig_ids, task.seed, slice);
-                let mut st = pool.state.lock().unwrap();
-                st.in_flight_nd -= 1;
-                if st.in_flight_nd == 0 && st.heap.is_empty() {
-                    pool.cvar.notify_all();
-                }
                 continue;
             }
 
@@ -532,13 +546,7 @@ fn run_unified_pool(root: NdTask, out_ptr: SendMutPtr, num_threads: usize) {
             drop(task.orig_ids);
 
             match step {
-                StepResult::Done => {
-                    let mut st = pool.state.lock().unwrap();
-                    st.in_flight_nd -= 1;
-                    if st.in_flight_nd == 0 && st.heap.is_empty() {
-                        pool.cvar.notify_all();
-                    }
-                }
+                StepResult::Done => {}
                 StepResult::Children(mut children) => {
                     let mut best_idx = 0;
                     for i in 1..children.len() {
@@ -554,7 +562,7 @@ fn run_unified_pool(root: NdTask, out_ptr: SendMutPtr, num_threads: usize) {
                         }
                         pool.cvar.notify_all();
                     }
-                    local_next = Some(keep);
+                    local_next = Some((keep, chain));
                 }
             }
         }
@@ -931,7 +939,7 @@ fn nd_step(
             comp_cursor[ci] += 1;
         }
 
-        let mut local_id = vec![0u32; g.n];
+        let mut local_id = vec![u32::MAX; g.n];
         let mut children = Vec::new();
         let mut cur_off = out_offset;
         for c in 0..num_comps {
@@ -942,7 +950,7 @@ fn nd_step(
                 }
             } else {
                 let (sub_g, sub_ids) =
-                    extract_component_subgraph(g, orig_ids, verts, &mut local_id);
+                    extract_induced_subgraph(g, orig_ids, verts, &mut local_id, false);
                 children.push(NdTask {
                     g: sub_g,
                     orig_ids: sub_ids,
@@ -1124,64 +1132,6 @@ fn subset_weights(g: &Graph, verts: &[u32]) -> (Vec<u32>, u64, u32) {
         })
         .collect();
     (w, total, max)
-}
-
-fn extract_component_subgraph(
-    g: &Graph,
-    orig_ids: &[usize],
-    verts: &[u32],
-    local_id: &mut [u32],
-) -> (Graph, Vec<usize>) {
-    let sub_n = verts.len();
-    let mut sub_ids = Vec::with_capacity(sub_n);
-    let mut edge_est = 0usize;
-    for (idx, &u_u32) in verts.iter().enumerate() {
-        let u = u_u32 as usize;
-        local_id[u] = idx as u32;
-        sub_ids.push(orig_ids[u]);
-        edge_est += g.degree(u);
-    }
-
-    let mut xadj = Vec::with_capacity(sub_n + 1);
-    xadj.push(0);
-    let mut adjncy = Vec::with_capacity(edge_est);
-    let has_halo = !g.halo_xadj.is_empty();
-    let mut halo_xadj = if has_halo {
-        let mut v = Vec::with_capacity(sub_n + 1);
-        v.push(0);
-        v
-    } else {
-        Vec::new()
-    };
-    let mut halo_nbrs = Vec::new();
-
-    for &u_u32 in verts {
-        let u = u_u32 as usize;
-        for &v_u32 in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
-            adjncy.push(local_id[v_u32 as usize]);
-        }
-        xadj.push(adjncy.len());
-        if has_halo {
-            halo_nbrs.extend_from_slice(&g.halo_nbrs[g.halo_xadj[u]..g.halo_xadj[u + 1]]);
-            halo_xadj.push(halo_nbrs.len());
-        }
-    }
-
-    let (vwgt, tvwgt, max_vwgt) = subset_weights(g, verts);
-    (
-        Graph {
-            n: sub_n,
-            xadj,
-            adjncy,
-            adjwgt: Vec::new(),
-            vwgt,
-            tvwgt,
-            max_vwgt,
-            halo_xadj,
-            halo_nbrs,
-        },
-        sub_ids,
-    )
 }
 
 fn extract_induced_subgraph(
@@ -1505,11 +1455,7 @@ fn compute_vertex_separator(g: &Graph, rng: &mut Rng, pool: Option<&SharedPool>)
                     sep_verts.push(u as u32);
                 }
             }
-            let (max_2s, max_1s) = if fine_g.n > 1024 {
-                (2, 1)
-            } else {
-                (3, 1)
-            };
+            let (max_2s, max_1s) = if fine_g.n > 1024 { (2, 1) } else { (3, 1) };
             fm_refine_separator(
                 fine_g,
                 &mut fine_part,
@@ -4043,6 +3989,23 @@ fn fm_pass(
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_leaf_releases_the_other_ordering_workers() {
+        let task = NdTask {
+            g: Graph::from_csc(2, &[0, 0, 0], &[]),
+            // The empty graph copies its original IDs to the output.
+            // A missing ID must propagate to the caller after joining.
+            orig_ids: vec![0],
+            seed: DEFAULT_SEED,
+            out_offset: 0,
+        };
+        let mut out = [0; 2];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_unified_pool(task, SendMutPtr(out.as_mut_ptr()), 2)
+        }));
+        assert!(result.is_err());
+    }
+
     fn build_symmetric_csc(n: usize, edges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
         let mut adj = vec![Vec::new(); n];
         for &(u, v) in edges {
@@ -4626,11 +4589,21 @@ mod tests {
             assert_eq!(cmap_a, cmap_b, "level {level} cmap mismatch");
             assert_eq!(next_a.n, next_b.n, "level {level} coarse n mismatch");
             assert_eq!(next_a.xadj, next_b.xadj, "level {level} xadj mismatch");
-            assert_eq!(next_a.adjncy, next_b.adjncy, "level {level} adjncy mismatch");
-            assert_eq!(next_a.adjwgt, next_b.adjwgt, "level {level} adjwgt mismatch");
+            assert_eq!(
+                next_a.adjncy, next_b.adjncy,
+                "level {level} adjncy mismatch"
+            );
+            assert_eq!(
+                next_a.adjwgt, next_b.adjwgt,
+                "level {level} adjwgt mismatch"
+            );
             assert_eq!(next_a.vwgt, next_b.vwgt, "level {level} vwgt mismatch");
             assert_eq!(next_a.max_vwgt, next_b.max_vwgt);
-            assert_eq!(rng_reuse.next_u64(), rng_fresh.next_u64(), "level {level} RNG drift");
+            assert_eq!(
+                rng_reuse.next_u64(),
+                rng_fresh.next_u64(),
+                "level {level} RNG drift"
+            );
             cur_a = next_a;
             cur_b = next_b;
         }
@@ -4682,7 +4655,10 @@ mod tests {
                 break;
             }
         }
-        assert_ne!(colliding_cv, 0, "expected a hash collision in 21..{n_coarse}");
+        assert_ne!(
+            colliding_cv, 0,
+            "expected a hash collision in 21..{n_coarse}"
+        );
 
         for u in 0..n_fine {
             let cu = cmap[u] as usize;

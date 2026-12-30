@@ -1,8 +1,8 @@
 //! Iterative Ruiz `L_inf` row/column equilibration, scaling application helpers,
 //! diagonal-strength fast-path detection, and unified `ScalingMode` dispatch.
 
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Barrier, Mutex};
 
 use crate::matrix::CscMatrix;
 use crate::parallel::DagPool;
@@ -167,12 +167,19 @@ pub fn ruiz_equilibrate_with_options(csc: &CscMatrix, opts: RuizOptions) -> (Vec
 /// `std::thread::scope` when `nnz >= 2_000_000`.
 ///
 /// Used directly by `ScalingMode::Mc64ThenRuiz` to refine MC64 dual scaling in O(k * nnz) time.
+///
+/// # Panics
+/// Panics before updating the scales if the input is invalid or if the
+/// scale slices do not match the row and column dimensions respectively.
 pub fn ruiz_equilibrate_from(
     csc: &CscMatrix,
     row_scale: &mut [f64],
     col_scale: &mut [f64],
     opts: RuizOptions,
 ) {
+    // A worker panicking on a bad row index would strand its peers at
+    // the next barrier. Validate public input before creating the team.
+    csc.validate().expect("invalid Ruiz input");
     ruiz_equilibrate_from_with_initial_norms(csc, row_scale, col_scale, None, opts, usize::MAX);
 }
 
@@ -188,8 +195,9 @@ pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
 ) {
     let m = csc.n_rows;
     let n = csc.n_cols;
-    debug_assert_eq!(row_scale.len(), m);
-    debug_assert_eq!(col_scale.len(), n);
+    // Parallel workers form disjoint slices from these base pointers.
+    assert_eq!(row_scale.len(), m, "Ruiz row scale length");
+    assert_eq!(col_scale.len(), n, "Ruiz column scale length");
     if m == 0 || n == 0 || csc.values.is_empty() || opts.max_iters == 0 {
         return;
     }
@@ -202,6 +210,8 @@ pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
 
     let (mut row_max, mut col_max, mut start_iter) = match initial_norms {
         Some((rm, cm)) => {
+            assert_eq!(rm.len(), m);
+            assert_eq!(cm.len(), n);
             // Apply Sweep 0 directly from precomputed norms without rescanning the matrix.
             let mut max_dev = 0.0_f64;
             for &v in &rm {
@@ -302,8 +312,12 @@ pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
         let par_rm_ptr = SyncMutPtr(par_row_buf.as_mut_ptr());
         let dev_ptr = SyncMutPtr(thread_max_dev.as_mut_ptr());
 
-        // Single scoped thread group reused across all Ruiz sweeps (zero per-sweep OS spawns).
+        // A failed spawn unwinds the caller. Workers must not reach
+        // the first barrier unless the whole team was created.
+        let ready = Mutex::new(false);
         std::thread::scope(|scope| {
+            let mut launch = ready.lock().unwrap();
+            let ready = &ready;
             for (tid, &(c_start, c_end)) in col_ranges.iter().enumerate() {
                 let r_start = (m * tid) / n_chunks;
                 let r_end = (m * (tid + 1)) / n_chunks;
@@ -313,6 +327,9 @@ pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
                 let check_a_flag = &par_check_a;
 
                 scope.spawn(move || {
+                    if !ready.lock().is_ok_and(|started| *started) {
+                        return;
+                    }
                     let rs_p = rs_ptr.ptr();
                     let cs_p = cs_ptr.ptr();
                     let rm_p = rm_ptr.ptr();
@@ -466,6 +483,7 @@ pub(crate) fn ruiz_equilibrate_from_with_initial_norms(
                     }
                 });
             }
+            *launch = true;
         });
     } else {
         for _iter in start_iter..opts.max_iters {
@@ -887,6 +905,7 @@ pub fn preprocess_matrix_with_workspace(
     mode: ScalingMode,
     ws: &mut Mc64Workspace,
 ) -> Result<MatchingResult, LuError> {
+    csc.validate()?;
     preprocess_limited(csc, mode, ws, None, usize::MAX)
 }
 
@@ -1330,6 +1349,35 @@ mod tests {
             assert!((rmax[i] - 1.0).abs() < 1e-2);
             assert!((cmax[i] - 1.0).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn public_ruiz_checks_shape_and_structure_before_writing() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let m = CscMatrix::new(2, 3, vec![0, 1, 1, 2], vec![0, 1], vec![4., 9.]).unwrap();
+        let check = |m: &CscMatrix, nr: usize, nc: usize| {
+            let mut rows = vec![1.; nr];
+            let mut cols = vec![1.; nc];
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    ruiz_equilibrate_from(m, &mut rows, &mut cols, RuizOptions::default());
+                }))
+                .is_err()
+            );
+            assert_eq!(rows, vec![1.; nr]);
+            assert_eq!(cols, vec![1.; nc]);
+        };
+        check(&m, 1, 3);
+        check(&m, 2, 2);
+        let mut bad = m.clone();
+        bad.row_idx[1] = bad.n_rows;
+        check(&bad, 2, 3);
+        bad.n_cols = 2;
+        bad.col_ptr = vec![0, 1, 2];
+        assert!(preprocess_matrix(&bad, ScalingMode::Ruiz).is_err());
+        let (r, c) = ruiz_equilibrate(&m);
+        assert_eq!(r, vec![0.5, 1. / 3.]);
+        assert_eq!(c, vec![0.5, 1., 1. / 3.]);
     }
 
     #[test]

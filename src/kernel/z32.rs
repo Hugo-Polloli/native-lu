@@ -1,23 +1,22 @@
-//! Complex single-precision multifrontal preconditioner. The factor and
-//! Schur update are computed in FP32, then widened for triangular solves,
-//! assembly into parent fronts and refinement against the original matrix.
-use super::{DagPool, LuError, LuOptions, PivotScalar, Z, panel_from};
+//! Complex single-precision preconditioner. Fronts and Schur complements
+//! and saved panels stay in FP32. Triangular solves widen coefficients
+//! as they load them. Refinement uses the original matrix.
+use super::{DagPool, LuError, LuOptions, PivotScalar, Z};
 use crate::kernel::{
     active_simd_level,
     gemm_avx512::{GemmLayout, sgemm_sub_par_with_raw},
 };
-use crate::parallel::for_chunks_mut;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[repr(C)]
-struct C32 {
+pub(crate) struct C32 {
     re: f32,
     im: f32,
 }
 impl C32 {
     #[inline]
-    fn narrow(z: Z) -> Self {
+    pub(crate) fn narrow(z: Z) -> Self {
         Self {
             re: z.re as f32,
             im: z.im as f32,
@@ -32,102 +31,42 @@ impl C32 {
     }
 }
 
+impl From<f32> for C32 {
+    fn from(re: f32) -> Self {
+        Self { re, im: 0. }
+    }
+}
+
+impl std::ops::AddAssign for C32 {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        self.re += rhs.re;
+        self.im += rhs.im;
+    }
+}
+
 thread_local! {
-    static FRONT: Cell<Vec<C32>> = const { Cell::new(Vec::new()) };
     static EXPANDED: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
-// A nested job may execute a second front while this one is still live.
-// Take ownership until the last worker has finished with the workspace.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn panel32(
-    f: &mut [Z],
-    ld: usize,
-    rows: &mut [usize],
-    cols: &mut [usize],
-    candidates: usize,
-    root: bool,
-    scale: &[f64],
-    row_max: Option<&[f64]>,
-    opts: &LuOptions,
-    pool: &DagPool,
-    symmetric: bool,
-) -> Result<(usize, bool), LuError> {
-    let m = rows.len();
-    super::check(m, m, f, ld);
-    if m == 0 {
-        return Ok((0, symmetric));
+// A pivot possibly formed by single-precision cancellation cannot
+// certify rank. Retry the full factorization in double precision.
+pub(super) fn guard32(z: Z, scale: f64) -> Result<(), LuError> {
+    if !z.is_finite()
+        || z.maxabs() <= (16. * f32::EPSILON as f64 * scale).max(f32::MIN_POSITIVE as f64)
+    {
+        return Err(LuError::NumericalBreakdown(
+            "weak complex FP32 pivot".into(),
+        ));
     }
-    let mut work = FRONT.take();
-    // An inherited slab can have a much larger leading dimension. Touch
-    // only the active square and, for LDL^T, only the lower half. At a
-    // root pivot switch the kernel reconstructs the missing upper half.
-    let stride = if m % 512 == 0 { m + 8 } else { m };
-    let size = stride
-        .checked_mul(m)
-        .ok_or_else(|| LuError::AllocationFailed("complex FP32 front overflow".into()))?;
-    work.try_reserve_exact(size.saturating_sub(work.len()))
-        .map_err(|_| LuError::AllocationFailed("complex FP32 front".into()))?;
-    work.resize(size, C32::default());
-    let width = if size >= 131072 && pool.has_idle_workers() {
-        m.div_ceil(2 * pool.num_threads()).max(4)
-    } else {
-        m
-    };
-    for_chunks_mut(pool, &mut work, width * stride, |off, part| {
-        for (i, col) in part.chunks_exact_mut(stride).enumerate() {
-            let j = off / stride + i;
-            let first = if symmetric { j } else { 0 };
-            for (dst, &v) in col[first..m].iter_mut().zip(&f[j * ld + first..j * ld + m]) {
-                *dst = C32::narrow(v);
-            }
-        }
-    });
-    let result = if symmetric {
-        super::symmetric_panel::<_, false>(
-            &mut work, stride, rows, cols, candidates, root, scale, row_max, opts, &mut 0, pool,
-        )?
-    } else {
-        (
-            panel_from(
-                &mut work,
-                stride,
-                rows,
-                cols,
-                candidates,
-                root,
-                scale,
-                row_max,
-                opts,
-                &mut 0,
-                Some(pool),
-                0,
-            )?,
-            false,
-        )
-    };
-    for_chunks_mut(pool, &mut f[..(m - 1) * ld + m], width * ld, |off, part| {
-        for (i, col) in part.chunks_mut(ld).enumerate() {
-            let j = off / ld + i;
-            let first = if result.1 { j } else { 0 };
-            for (z, &v) in col[first..m]
-                .iter_mut()
-                .zip(&work[j * stride + first..j * stride + m])
-            {
-                *z = v.wide();
-            }
-        }
-    });
-    if work.capacity() * size_of::<C32>() <= 8 * 1024 * 1024 {
-        FRONT.set(work);
-    }
-    Ok(result)
+    Ok(())
 }
 
 impl super::symmetric::SymmetricScalar for C32 {
     #[inline]
-    fn product(self, b: Self) -> Self {
-        self.mul(b)
+    fn form_u(self, b: Self) -> Self {
+        // Compute (S L) (q D / S) / S without a binary32 intermediate.
+        Self::narrow((self.wide() * b.wide()) * (1. / Self::L_SCALE))
     }
     fn conjugate(self) -> Self {
         Self {
@@ -143,8 +82,27 @@ impl super::symmetric::SymmetricScalar for C32 {
     }
 
     fn update_column(a: &[Self], ld: usize, weights: &[Self], dst: &mut [Self]) {
-        for (i, &w) in weights.iter().enumerate() {
-            Self::subtract(&a[i * ld..i * ld + dst.len()], dst, w);
+        #[cfg(not(target_arch = "x86_64"))]
+        let start = 0;
+        #[cfg(target_arch = "x86_64")]
+        let start = if weights.len() >= 4
+            && dst.len() >= 16
+            && active_simd_level() == super::SimdLevel::Avx512
+        {
+            super::check(dst.len(), weights.len(), a, ld);
+            let mut start = 0;
+            for group in weights.as_chunks::<4>().0 {
+                // SAFETY: dispatch and the full strided footprint were
+                // checked above. Four updates share a single load/store.
+                unsafe { sub_wide(&a[start * ld..], ld, dst, group) };
+                start += 4;
+            }
+            start
+        } else {
+            0
+        };
+        for (p, &w) in weights.iter().enumerate().skip(start) {
+            Self::subtract(&a[p * ld..p * ld + dst.len()], dst, w);
         }
     }
 
@@ -154,28 +112,30 @@ impl super::symmetric::SymmetricScalar for C32 {
 }
 
 impl PivotScalar for C32 {
+    const L_SCALE: f64 = (1_u64 << 44) as f64;
+    #[inline]
+    fn upper(self) -> Self {
+        const INV: f32 = 1. / (C32::L_SCALE as f32);
+        Self {
+            re: self.re * INV,
+            im: self.im * INV,
+        }
+    }
+
     #[inline]
     fn wide(self) -> Z {
         Z::new(self.re as f64, self.im as f64)
     }
 
     fn protected(self, scale: f64, _: &LuOptions, _: &mut usize) -> Result<Self, LuError> {
-        let abs = self.wide().maxabs();
-        // A pivot possibly formed by single-precision cancellation cannot
-        // certify rank. Retry the full factorization in double precision.
-        if abs <= (16. * f32::EPSILON as f64 * scale).max(f32::MIN_POSITIVE as f64)
-            || !self.wide().is_finite()
-        {
-            return Err(LuError::NumericalBreakdown(
-                "weak complex FP32 pivot".into(),
-            ));
-        }
+        let undo = 1. / Self::L_SCALE;
+        guard32(self.wide() * undo, scale * undo)?;
         Ok(self)
     }
 
     fn divide(x: &mut [Self], alpha: Self) {
         let inv = Self::narrow(alpha.wide().recip());
-        if inv.re.is_subnormal() || inv.im.is_subnormal() {
+        if (alpha.re != 0. && !inv.re.is_normal()) || (alpha.im != 0. && !inv.im.is_normal()) {
             for v in x {
                 *v = Self::narrow(v.wide() / alpha.wide());
             }
@@ -192,7 +152,7 @@ impl PivotScalar for C32 {
         if x.len() >= 16 && active_simd_level() == super::SimdLevel::Avx512 {
             // SAFETY: dispatch verified both ISA features, and the two
             // equal-length slices have non-overlapping footprints.
-            return unsafe { sub_wide(x, y, alpha) };
+            return unsafe { sub_wide(x, x.len(), y, &[alpha]) };
         }
         scalar_sub(x, y, alpha);
     }
@@ -215,16 +175,39 @@ impl PivotScalar for C32 {
         let right = &mut rest[start..(n - 1) * ld + m];
         let l = &left[start * ld + start..];
         let trsm = |_: usize, part: &mut [Self]| {
-            for col in part.chunks_mut(ld) {
-                for j in 0..k {
-                    let x = col[j];
-                    Self::subtract(&l[j * ld + j + 1..j * ld + k], &mut col[j + 1..k], x);
+            let nrhs = part.len().div_ceil(ld);
+            let block = if nrhs >= 6 && k >= 32 { 16 } else { k };
+            for j0 in (0..k).step_by(block) {
+                let j1 = (j0 + block).min(k);
+                for col in part.chunks_mut(ld) {
+                    for j in j0..j1 {
+                        let x = col[j].upper();
+                        col[j] = x;
+                        Self::subtract(&l[j * ld + j + 1..j * ld + j1], &mut col[j + 1..j1], x);
+                    }
+                }
+                // The solved rows of each RHS are already the B panel.
+                // Reuse the 1m kernel for the rectangular part of TRSM.
+                if j1 < k {
+                    update(
+                        k - j1,
+                        nrhs,
+                        j1 - j0,
+                        &l[j0 * ld + j1..],
+                        &mut part[j0..],
+                        ld,
+                        None,
+                        false,
+                    );
                 }
             }
         };
         if let Some(p) = pool.filter(|p| p.num_threads() > 1 && n >= 64 && k * n >= 6144) {
-            let span = n.div_ceil(p.num_threads() * 2).clamp(24, 128);
-            crate::parallel::for_chunks_mut(p, right, span * ld, trsm);
+            let span = n
+                .div_ceil(p.num_threads() * 2)
+                .clamp(24, 128)
+                .next_multiple_of(8);
+            crate::parallel::for_chunks_mut(p, right, span.saturating_mul(ld), trsm);
         } else {
             trsm(0, right);
         }
@@ -243,21 +226,29 @@ fn scalar_sub(x: &[C32], y: &mut [C32], alpha: C32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn sub_wide(x: &[C32], y: &mut [C32], alpha: C32) {
+unsafe fn sub_wide<const N: usize>(x: &[C32], ld: usize, y: &mut [C32], weights: &[C32; N]) {
     use std::arch::x86_64::*;
-    let a = _mm512_set1_ps(alpha.re);
-    let b = _mm512_mask_blend_ps(0xaaaa, _mm512_set1_ps(alpha.im), _mm512_set1_ps(-alpha.im));
-    let stop = x.len() / 8 * 8;
+    let a = weights.map(|w| _mm512_set1_ps(w.re));
+    let b =
+        weights.map(|w| _mm512_mask_blend_ps(0xaaaa, _mm512_set1_ps(w.im), _mm512_set1_ps(-w.im)));
+    let stop = y.len() / 8 * 8;
     for i in (0..stop).step_by(8) {
         // SAFETY: a full group contains eight repr(C) pairs of f32.
+        // Each checked column has at least y.len() active pairs.
         unsafe {
             let p = y.as_mut_ptr().add(i).cast::<f32>();
-            let u = _mm512_loadu_ps(x.as_ptr().add(i).cast());
-            let v = _mm512_fnmadd_ps(u, a, _mm512_loadu_ps(p));
-            _mm512_storeu_ps(p, _mm512_fmadd_ps(_mm512_permute_ps::<0xb1>(u), b, v));
+            let mut v = _mm512_loadu_ps(p);
+            for j in 0..N {
+                let u = _mm512_loadu_ps(x.as_ptr().add(j * ld + i).cast());
+                v = _mm512_fnmadd_ps(u, a[j], v);
+                v = _mm512_fmadd_ps(_mm512_permute_ps::<0xb1>(u), b[j], v);
+            }
+            _mm512_storeu_ps(p, v);
         }
     }
-    scalar_sub(&x[stop..], &mut y[stop..], alpha);
+    for (j, &w) in weights.iter().enumerate() {
+        scalar_sub(&x[j * ld + stop..j * ld + y.len()], &mut y[stop..], w);
+    }
 }
 
 fn update(
@@ -275,14 +266,22 @@ fn update(
     }
     debug_assert!(!lower || m >= n);
     super::check(m, k, left, ld);
-    super::check(m + k, n, right, ld);
+    super::check(
+        m.checked_add(k).expect("panel height overflow"),
+        n,
+        right,
+        ld,
+    );
     let direct = |right: &mut [C32]| {
         for (j, col) in right.chunks_mut(ld).take(n).enumerate() {
             let (top, below) = col.split_at_mut(k);
             let first = if lower { j } else { 0 };
-            for (p, &x) in top.iter().enumerate() {
-                C32::subtract(&left[p * ld..][first..m], &mut below[first..m], x);
-            }
+            <C32 as super::symmetric::SymmetricScalar>::update_column(
+                &left[first..],
+                ld,
+                top,
+                &mut below[first..m],
+            );
         }
     };
     if m < 16 || k < 5 || n < 6 {
@@ -374,19 +373,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rectangular_mixed_trsm_checks_offset_tail_and_schur_product() {
+        let pool = DagPool::new(2);
+        // A nonzero leading offset and a gap before the RHS exercise
+        // inherited panels after a column delay. Never read the padding.
+        for (start, width, trailing, nrhs) in [
+            (0, 15, 2, 1),
+            (3, 32, 16, 8),
+            (11, 49, 39, 67),
+            (2, 97, 17, 137),
+            (6, 96, 0, 64),
+        ] {
+            let end = start + width;
+            let m = end + trailing;
+            let ld = m + 7;
+            let cols = (end + 3)..(end + 3 + nrhs);
+            let stop = (cols.end - 1) * ld + m;
+            let mut f = vec![
+                C32 {
+                    re: f32::NAN,
+                    im: f32::NAN
+                };
+                stop
+            ];
+            let value = |i, j| C32 {
+                re: (((i * 17 + j * 7) % 31) as f32 - 15.) / 512.,
+                im: (((i * 11 + j * 13) % 29) as f32 - 14.) / 512.,
+            };
+            for j in start..end {
+                for i in j + 1..m {
+                    f[j * ld + i] = C32::narrow(value(i, j).wide() * C32::L_SCALE);
+                }
+            }
+            for j in cols.clone() {
+                for i in start..m {
+                    f[j * ld + i] = value(i + 29, j + 31);
+                }
+            }
+            let mut expected: Vec<_> = f.iter().map(|z| z.wide()).collect();
+            for c in cols.clone() {
+                for j in start..end {
+                    let x = expected[c * ld + j] * (1. / C32::L_SCALE);
+                    expected[c * ld + j] = x;
+                    for i in j + 1..m {
+                        expected[c * ld + i] -= f[j * ld + i].wide() * x;
+                    }
+                }
+            }
+            for policy in [None, Some(&pool)] {
+                let mut actual = f.clone();
+                C32::finish(&mut actual, ld, m, start, end, cols.clone(), policy);
+                for (j, (&got, want)) in actual.iter().zip(&expected).enumerate() {
+                    if want.re.is_nan() {
+                        assert!(got.re.is_nan() && got.im.is_nan(), "padding at {j}");
+                    } else {
+                        assert!(
+                            (got.wide() - *want).maxabs()
+                                < if cols.contains(&(j / ld)) && j % ld < end {
+                                    5e-8 / C32::L_SCALE
+                                } else {
+                                    5e-8
+                                },
+                            "width={width} index={j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_column_update_matches_sequential_subtraction() {
+        for len in [0, 1, 7, 16, 17, 23, 24, 25, 117] {
+            for k in [0, 1, 3, 4, 5, 7, 9, 20, 33] {
+                let ld = len + 5;
+                let entry = |i: usize| C32 {
+                    re: ((i + 1) as f32).sin(),
+                    im: ((i * 3) as f32).cos(),
+                };
+                let a: Vec<_> = (0..k * ld).map(entry).collect();
+                let w: Vec<_> = (0..k).map(|p| entry(p + 500)).collect();
+                let mut d: Vec<_> = (0..len).map(|p| entry(p + 700)).collect();
+                let mut expected = d.clone();
+                for (p, &x) in w.iter().enumerate() {
+                    C32::subtract(&a[p * ld..p * ld + len], &mut expected, x);
+                }
+                <C32 as super::super::symmetric::SymmetricScalar>::update_column(
+                    &a, ld, &w, &mut d,
+                );
+                assert!(d == expected, "len={len}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_pivot_remains_normal_after_splitting() {
+        let scale = C32::L_SCALE * f64::from(f32::MIN_POSITIVE);
+        let small = C32::narrow(Z::from(0.5 * scale));
+        let ok = C32::narrow(Z::from(4. * scale));
+        let opts = LuOptions::default();
+        assert!(small.protected(scale, &opts, &mut 0).is_err());
+        let d = ok.protected(scale, &opts, &mut 0).unwrap().upper();
+        assert!(d.re.is_normal());
+        let mut col = [ok];
+        C32::divide(&mut col, d);
+        assert_eq!(col[0].wide(), Z::from(C32::L_SCALE));
+        let sub = C32::from(f32::from_bits(4));
+        let mut col = [sub];
+        C32::divide(&mut col, sub);
+        assert_eq!(col[0].wide(), Z::ONE);
+    }
+
+    #[test]
     fn mixed_panel_leaves_inherited_padding_and_trailing_storage_untouched() {
         let pool = DagPool::new(2);
         let m = 43;
         let ld = 3 * m;
-        let guard = Z::new(1. + f64::EPSILON, -1e-70);
+        let guard = C32 {
+            re: 1. + f32::EPSILON,
+            im: -1e-34,
+        };
         let mut f = vec![guard; ld * m + 7];
         for j in 0..m {
-            f[j * ld..j * ld + m].fill(Z::new(-0.02, 0.01));
-            f[j * ld + j] = Z::from(2.);
+            f[j * ld..j * ld + m].fill(C32 {
+                re: -0.02,
+                im: 0.01,
+            });
+            f[j * ld + j] = C32::from(2.);
         }
         let mut rows = (0..m).collect::<Vec<_>>();
         let mut cols = rows.clone();
-        let k = panel32(
+        let k = super::super::panel_from(
             &mut f,
             ld,
             &mut rows,
@@ -396,11 +513,12 @@ mod tests {
             &vec![1.; m],
             None,
             &LuOptions::default(),
-            &pool,
-            false,
+            &mut 0,
+            Some(&pool),
+            0,
         )
         .unwrap();
-        assert_eq!(k, (m, false));
+        assert_eq!(k, m);
         for col in f[..ld * m].chunks_exact(ld) {
             assert!(col[m..].iter().all(|&z| z == guard));
         }

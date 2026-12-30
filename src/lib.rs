@@ -28,12 +28,9 @@ use crate::numeric::fp32::{
 };
 use crate::numeric::multifrontal::{
     HybridAnalysis, HybridFactors, HybridPlan, hybrid_analyze, hybrid_analyze_canonical,
-    hybrid_factor, hybrid_factor_with_mixed_block, hybrid_refactor_values,
+    hybrid_factor_with_mixed_block, hybrid_refactor_held_values,
 };
-use crate::numeric::solve::{
-    LinearFactor, SolveWorkspace, solve_multi_rhs_with_ir_ws,
-    solve_transpose_with_ir_par_ws_report, solve_with_ir_par_ws_report,
-};
+use crate::numeric::solve::{LinearFactor, SolveWorkspace, solve_batch_with_ir, solve_direct_ir};
 use crate::parallel::DagPool;
 
 /// Crate version string exposed to CLI and C-ABI.
@@ -546,7 +543,7 @@ impl LuSolver {
                         eprintln!("[FP32-FALLBACK] diagonal block failed -> FP64: {e}");
                     }
                     self.fp32_failed = true;
-                    hybrid_factor(mat, analysis, &self.options, pool)?
+                    hybrid_factor_with_mixed_block(mat, analysis, &self.options, pool, false)?
                 }
                 Err(e) => return Err(e),
             };
@@ -586,7 +583,7 @@ impl LuSolver {
         let mixed = current.is_mixed();
         let result = match current {
             SolverFactors::Hybrid(hf) => {
-                hybrid_refactor_values(values, analysis, hf, &self.options, pool)
+                hybrid_refactor_held_values(values, analysis, hf, &self.options, pool)
                     .map(|()| hf.stats().clone())
             }
             SolverFactors::Fp32 { factors, workspace } => {
@@ -630,7 +627,7 @@ impl LuSolver {
         let pool = self.pool.as_ref().expect("pool initialized");
         let mat = self.matrix.as_ref().expect("matrix present");
         let analysis = self.analysis.as_ref().expect("analysis present");
-        let hf = hybrid_factor(mat, analysis, &self.options, pool)?;
+        let hf = hybrid_factor_with_mixed_block(mat, analysis, &self.options, pool, false)?;
         self.install_hybrid(hf);
         Ok(())
     }
@@ -669,23 +666,6 @@ impl LuSolver {
             return Ok(());
         }
         let start = Instant::now();
-        let mat = self.matrix.as_ref().expect("matrix present");
-        let norm = if transpose {
-            &mut self.cached_a_one
-        } else {
-            &mut self.cached_a_inf
-        };
-        if norm.is_none()
-            && (self.options.ir_max_iters > 0
-                || self.factors.as_ref().is_some_and(SolverFactors::is_mixed))
-        {
-            *norm = Some(if transpose {
-                mat.one_norm()
-            } else {
-                mat.inf_norm()
-            });
-        }
-        let cached = *norm;
         let (iters, berr, report) = loop {
             // A retry can install new factors and still fail to solve.
             // Publish an invalid error estimate until this attempt succeeds.
@@ -696,6 +676,11 @@ impl LuSolver {
             let factors = self.factors.as_ref().expect("factors present");
             let mat = self.matrix.as_ref().expect("matrix present");
             let pool = self.pool.as_ref();
+            let cached = if transpose {
+                &mut self.cached_a_one
+            } else {
+                &mut self.cached_a_inf
+            };
             if factors.is_mixed() {
                 if !self.fp32_failed {
                     match solve_mixed_ir(
@@ -727,29 +712,17 @@ impl LuSolver {
                 self.fallback_fp32_to_fp64()?;
                 continue;
             }
-            break if transpose {
-                solve_transpose_with_ir_par_ws_report(
-                    mat,
-                    factors.linear(),
-                    rhs,
-                    x,
-                    &self.options,
-                    pool,
-                    cached,
-                    &mut self.solve_ws,
-                )?
-            } else {
-                solve_with_ir_par_ws_report(
-                    mat,
-                    factors.linear(),
-                    rhs,
-                    x,
-                    &self.options,
-                    pool,
-                    cached,
-                    &mut self.solve_ws,
-                )?
-            };
+            break solve_direct_ir(
+                mat,
+                factors.linear(),
+                rhs,
+                x,
+                &self.options,
+                transpose,
+                pool,
+                cached,
+                &mut self.solve_ws,
+            )?;
         };
         self.stats.solve_ms = start.elapsed().as_secs_f64() * 1000.;
         self.stats.ir_iters = iters;
@@ -821,7 +794,7 @@ impl LuSolver {
             let factors = self.factors.as_ref().expect("factors present");
             let mat = self.matrix.as_ref().expect("matrix present");
             if !factors.is_mixed() {
-                break solve_multi_rhs_with_ir_ws(
+                break solve_batch_with_ir(
                     mat,
                     factors.linear(),
                     rhs,
@@ -829,6 +802,8 @@ impl LuSolver {
                     nrhs,
                     &self.options,
                     &mut self.solve_ws,
+                    false,
+                    &mut self.cached_a_inf,
                 )?;
             }
             if !self.fp32_failed {
@@ -836,7 +811,7 @@ impl LuSolver {
                 opts.use_gmres_ir = true;
                 opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
                 opts.ir_max_iters = opts.ir_max_iters.max(4);
-                match crate::numeric::solve::solve_batch_with_ir(
+                match solve_batch_with_ir(
                     mat,
                     factors.linear(),
                     rhs,
@@ -845,6 +820,7 @@ impl LuSolver {
                     &opts,
                     &mut self.solve_ws,
                     true,
+                    &mut self.cached_a_inf,
                 ) {
                     Ok((i, be)) if fp32_ir_converged(be, self.options.ir_tol) => break (i, be),
                     Ok(_) => {}
@@ -1138,6 +1114,101 @@ mod tests {
             }
         }
         t.to_csc().unwrap()
+    }
+
+    #[test]
+    fn first_and_cached_solve_errors_use_the_current_operator() {
+        for precision in [PrecisionMode::Fp64, PrecisionMode::Fp32Ir] {
+            let mut a = make_unsym_test_matrix(64);
+            let opts = LuOptions {
+                precision,
+                btf: BtfMode::Off,
+                num_threads: 1,
+                ..LuOptions::default()
+            };
+            let mut solver = LuSolver::analyze_and_factor(&a, opts).unwrap();
+            for pass in 0..2 {
+                if pass != 0 {
+                    for (v, &i) in a.values.iter_mut().zip(&a.row_idx) {
+                        if i == 7 {
+                            *v *= 64.;
+                        }
+                    }
+                    solver.refactor_values(&a.values).unwrap();
+                }
+                let at = a.transpose();
+                assert_ne!(a.inf_norm(), at.inf_norm());
+                for phase in [0.23, 0.87] {
+                    let b: Vec<_> = (0..64).map(|i| (phase * i as f64).cos()).collect();
+                    let x = solver.solve(&b).unwrap();
+                    assert_eq!(solver.stats().backward_err, a.backward_error(&x, &b));
+                    let y = solver.solve_transpose(&b).unwrap();
+                    assert_eq!(solver.stats().backward_err, at.backward_error(&y, &b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_and_cached_batch_errors_follow_value_changes() {
+        for precision in [PrecisionMode::Fp64, PrecisionMode::Fp32Ir] {
+            for nrhs in [1, 4, 7] {
+                let mut a = make_unsym_test_matrix(64);
+                let mut solver = LuSolver::analyze_and_factor(
+                    &a,
+                    LuOptions {
+                        precision,
+                        btf: BtfMode::Off,
+                        num_threads: 1,
+                        ..LuOptions::default()
+                    },
+                )
+                .unwrap();
+                let b: Vec<_> = (0..64 * nrhs).map(|i| (0.37 * i as f64).cos()).collect();
+                for pass in 0..2 {
+                    if pass != 0 {
+                        for (v, &r) in a.values.iter_mut().zip(&a.row_idx) {
+                            if r == 7 {
+                                *v *= 64.;
+                            }
+                        }
+                        solver.refactor_values(&a.values).unwrap();
+                    }
+                    assert!(solver.cached_a_inf.is_none());
+                    for _ in 0..2 {
+                        let x = solver.solve_multi_rhs(&b, nrhs).unwrap();
+                        let worst = x
+                            .chunks_exact(64)
+                            .zip(b.chunks_exact(64))
+                            .map(|(x, b)| a.backward_error(x, b))
+                            .fold(0., f64::max);
+                        assert_eq!(solver.stats().backward_err, worst);
+                        assert_eq!(solver.cached_a_inf, Some(a.inf_norm()));
+                    }
+                    let y = solver.solve_transpose(&b[..64]).unwrap();
+                    assert_eq!(
+                        solver.stats().backward_err,
+                        a.transpose().backward_error(&y, &b[..64])
+                    );
+                }
+            }
+        }
+        let a = make_unsym_test_matrix(64);
+        let mut solver = LuSolver::analyze_and_factor(
+            &a,
+            LuOptions {
+                ir_max_iters: 0,
+                num_threads: 1,
+                ..LuOptions::default()
+            },
+        )
+        .unwrap();
+        let b = [1.; 64];
+        solver.solve(&b).unwrap();
+        solver.solve_transpose(&b).unwrap();
+        solver.solve_multi_rhs(&[1.; 4 * 64], 4).unwrap();
+        assert_eq!(solver.stats().backward_err, 0.);
+        assert_eq!((solver.cached_a_one, solver.cached_a_inf), (None, None));
     }
 
     #[test]

@@ -16,7 +16,6 @@ use crate::matrix::CscMatrix;
 use crate::types::{BtfDecomposition, BtfMode, LuError, MatchingResult};
 
 const UNMATCHED: usize = usize::MAX;
-const UNVISITED: usize = usize::MAX;
 
 /// Default small-block dimension threshold matching `LuOptions::default().btf_small_block_limit`.
 pub const DEFAULT_SMALL_BLOCK_LIMIT: usize = 64;
@@ -407,6 +406,37 @@ impl BtfExtractedBlocks {
 /// paired deterministically in ascending order so `col_to_row` and `row_to_col` are always valid
 /// inverse bijections on `0..n`.
 pub fn max_cardinality_matching(a: &CscMatrix) -> Result<MatchingResult, LuError> {
+    Ok(materialize(match_or_identity(a)?, a.n_cols))
+}
+
+// BTF needs only the transversal. Defer the two unit scale arrays until
+// the caller actually keeps a split or requests the numerical matching.
+struct Transversal {
+    col_to_row: Vec<usize>,
+    row_to_col: Vec<usize>,
+    structural_rank: usize,
+}
+
+impl Transversal {
+    fn maps(&self) -> (&[usize], &[usize]) {
+        (&self.col_to_row, &self.row_to_col)
+    }
+}
+
+fn materialize(matching: Option<Transversal>, n: usize) -> MatchingResult {
+    match matching {
+        Some(m) => MatchingResult {
+            col_to_row: m.col_to_row,
+            row_to_col: m.row_to_col,
+            structural_rank: m.structural_rank,
+            row_scale: vec![1.; n],
+            col_scale: vec![1.; n],
+        },
+        None => MatchingResult::identity(n),
+    }
+}
+
+fn match_or_identity(a: &CscMatrix) -> Result<Option<Transversal>, LuError> {
     if !a.is_square() {
         return Err(LuError::DimensionMismatch(format!(
             "max_cardinality_matching requires a square matrix, got {}x{}",
@@ -414,33 +444,28 @@ pub fn max_cardinality_matching(a: &CscMatrix) -> Result<MatchingResult, LuError
         )));
     }
     let n = a.n_cols;
-    if n == 0 {
-        return Ok(MatchingResult::identity(0));
-    }
-
     let col_ptr = &a.col_ptr;
     let row_idx = &a.row_idx;
     let values = &a.values;
-
+    let has_pivot = |j: usize| {
+        let start = col_ptr[j];
+        row_idx[start..col_ptr[j + 1]]
+            .binary_search(&j)
+            .is_ok_and(|p| values[start + p] != 0.)
+    };
+    // A nonzero diagonal is already a perfect matching. Keep that case
+    // implicit so a discarded Auto probe needs no permutation or scales.
+    let Some(first) = (0..n).find(|&j| !has_pivot(j)) else {
+        return Ok(None);
+    };
     let mut col_match = vec![UNMATCHED; n];
     let mut row_match = vec![UNMATCHED; n];
     let mut rank = 0usize;
-
-    // Phase 0a: Diagonal-first greedy pass preserves exact identity on diagonally nonzero matrices.
     for j in 0..n {
-        let start = col_ptr[j];
-        let end = col_ptr[j + 1];
-        if start == end {
-            continue;
-        }
-        // Columns are strictly sorted, so binary search finds diagonal (j, j) in O(log deg).
-        if let Ok(rel) = row_idx[start..end].binary_search(&j) {
-            let k = start + rel;
-            if values[k] != 0.0 {
-                col_match[j] = j;
-                row_match[j] = j;
-                rank += 1;
-            }
+        if j < first || (j != first && has_pivot(j)) {
+            col_match[j] = j;
+            row_match[j] = j;
+            rank += 1;
         }
     }
 
@@ -636,13 +661,11 @@ pub fn max_cardinality_matching(a: &CscMatrix) -> Result<MatchingResult, LuError
         }
     }
 
-    Ok(MatchingResult {
+    Ok(Some(Transversal {
         col_to_row: col_match,
         row_to_col: row_match,
         structural_rank: rank,
-        row_scale: vec![1.0; n],
-        col_scale: vec![1.0; n],
-    })
+    }))
 }
 
 /// Validate that `matching` provides valid inverse bijections `col_to_row` and `row_to_col` of
@@ -693,133 +716,160 @@ pub fn btf_decompose(
         return Ok(BtfDecomposition::trivial(0));
     }
 
-    let fallback_matching;
-    let m = match matching {
-        Some(existing) => {
-            validate_matching(existing, n)?;
-            existing
-        }
-        None => {
-            fallback_matching = max_cardinality_matching(a)?;
-            &fallback_matching
-        }
+    if let Some(existing) = matching {
+        return Ok(matched_split(a, existing, BtfMode::Force)?.unwrap());
+    }
+    let fallback = match_or_identity(a)?;
+    Ok(components(a, fallback.as_ref().map(Transversal::maps), false).unwrap())
+}
+
+pub(crate) fn matched_split(
+    a: &CscMatrix,
+    matching: &MatchingResult,
+    mode: BtfMode,
+) -> Result<Option<BtfDecomposition>, LuError> {
+    if mode == BtfMode::Off || a.n_cols == 0 {
+        return Ok(None);
+    }
+    validate_matching(matching, a.n_cols)?;
+    let maps = (&matching.col_to_row[..], &matching.row_to_col[..]);
+    Ok(components(a, Some(maps), mode == BtfMode::Auto))
+}
+
+/// Structural first pass used by the hybrid driver. On a nonempty
+/// Auto probe, a missing result certifies full structural rank and a
+/// split rejected by the policy.
+pub(crate) fn structural_split(
+    a: &CscMatrix,
+    mode: BtfMode,
+) -> Result<Option<(MatchingResult, BtfDecomposition)>, LuError> {
+    let n = a.n_cols;
+    if mode == BtfMode::Off || n == 0 {
+        return Ok(None);
+    }
+    let matching = match_or_identity(a)?;
+    if let Some(m) = &matching
+        && m.structural_rank != n
+    {
+        return Err(LuError::StructurallySingular {
+            rank: m.structural_rank,
+            n,
+        });
+    }
+    let maps = matching.as_ref().map(Transversal::maps);
+    let split = components(a, maps, mode == BtfMode::Auto);
+    Ok(split.map(|btf| (materialize(matching, n), btf)))
+}
+
+fn components(
+    a: &CscMatrix,
+    maps: Option<(&[usize], &[usize])>,
+    automatic: bool,
+) -> Option<BtfDecomposition> {
+    // All stack positions plus the two sentinels must fit. Keep the
+    // public usize path for very large matrices.
+    if a.n_cols < u32::MAX as usize {
+        traverse(a, maps, automatic, |x| x as u32, |x| x as usize)
+    } else {
+        traverse(a, maps, automatic, |x| x, |x| x)
+    }
+}
+
+// Edges go from each CSC column to the matched column of the stored row.
+// This orientation emits sinks first, giving block upper triangular form
+// without transposing the matrix. Explicit stored zeros are edges too.
+fn traverse<I: Copy + Eq>(
+    a: &CscMatrix,
+    maps: Option<(&[usize], &[usize])>,
+    automatic: bool,
+    pack: impl Fn(usize) -> I,
+    unpack: impl Fn(I) -> usize,
+) -> Option<BtfDecomposition> {
+    let n = a.n_cols;
+    let row_to_col = maps.map(|(_, inv)| inv);
+    let emitted = pack(n);
+    let unvisited = pack(n + 1);
+    let mut position = vec![unvisited; n];
+    let mut active = Vec::with_capacity(n);
+    let mut ancestors = Vec::with_capacity(n.min(4096));
+    let mut q = if automatic {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n)
     };
+    let mut block_offsets = vec![0];
+    let mut singletons = 0;
+    let mut max_block_size = 0;
 
-    let col_ptr = &a.col_ptr;
-    let row_idx = &a.row_idx;
-    let col_to_row = &m.col_to_row;
-    let row_to_col = &m.row_to_col;
-
-    // CSC-native directed graph of M = P_m * A:
-    // Each stored entry A[old_r, c] corresponds to M[r, c] where r = row_to_col[old_r].
-    // Adding directed edge c -> r means Tarjan emits SCC(r) BEFORE SCC(c) whenever they differ,
-    // so block(r) <= block(c) directly in Tarjan emission order -> strictly block UPPER triangular
-    // with ZERO matrix transpose!
-    let mut index = vec![UNVISITED; n];
-    let mut lowlink = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
-    let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(n.min(4096));
-
-    let mut q: Vec<usize> = Vec::with_capacity(n);
-    let mut block_offsets: Vec<usize> = Vec::with_capacity(n.min(64) + 1);
-    block_offsets.push(0);
-
-    let mut current_index = 0usize;
-    let mut singletons = 0usize;
-    let mut max_block_size = 0usize;
-
+    // Stack positions give the same order as discovery numbers on the
+    // active vertices. Only a suffix is ever removed, and completed
+    // vertices have a sentinel larger than any active index. Thus an
+    // edge into an emitted component cannot lower the current lowlink.
     for start in 0..n {
-        if index[start] != UNVISITED {
+        if position[start] != unvisited {
             continue;
         }
-
-        index[start] = current_index;
-        lowlink[start] = current_index;
-        current_index += 1;
-        tarjan_stack.push(start);
-        on_stack[start] = true;
-        dfs_stack.push((start, col_ptr[start]));
-
-        while let Some(&(u, mut edge_k)) = dfs_stack.last() {
-            let end = col_ptr[u + 1];
-            let mut pushed_child = false;
-
-            while edge_k < end {
-                let k = edge_k;
-                edge_k += 1;
-                let w = row_to_col[row_idx[k]];
-                if w == u {
-                    continue;
+        let mut u = start;
+        let mut next = a.col_ptr[u];
+        let mut low = active.len();
+        position[u] = pack(low);
+        active.push(u);
+        'visit: loop {
+            let end = a.col_ptr[u + 1];
+            while next < end {
+                let row = a.row_idx[next];
+                next += 1;
+                let v = row_to_col.map_or(row, |inv| inv[row]);
+                let p = position[v];
+                if p == unvisited {
+                    ancestors.push((pack(u), next, pack(low)));
+                    u = v;
+                    next = a.col_ptr[u];
+                    low = active.len();
+                    position[u] = pack(low);
+                    active.push(u);
+                    continue 'visit;
                 }
-                let idx_w = index[w];
-                if idx_w == UNVISITED {
-                    // Save resume cursor on parent frame, then descend into w.
-                    if let Some(top) = dfs_stack.last_mut() {
-                        top.1 = edge_k;
-                    }
-                    index[w] = current_index;
-                    lowlink[w] = current_index;
-                    current_index += 1;
-                    tarjan_stack.push(w);
-                    on_stack[w] = true;
-                    dfs_stack.push((w, col_ptr[w]));
-                    pushed_child = true;
-                    break;
-                } else if on_stack[w] && idx_w < lowlink[u] {
-                    lowlink[u] = idx_w;
-                }
+                low = low.min(unpack(p));
             }
 
-            if pushed_child {
-                continue;
-            }
-
-            // All outgoing edges from u have been processed.
-            dfs_stack.pop();
-            let low_u = lowlink[u];
-            if let Some(&(parent, _)) = dfs_stack.last()
-                && low_u < lowlink[parent]
-            {
-                lowlink[parent] = low_u;
-            }
-
-            if low_u == index[u] {
-                // u is the root of a completed SCC; emit nodes in discovery order.
-                let mut pos = tarjan_stack.len() - 1;
-                while tarjan_stack[pos] != u {
-                    on_stack[tarjan_stack[pos]] = false;
-                    pos -= 1;
+            if low == unpack(position[u]) {
+                let size = active.len() - low;
+                // Even if all remaining vertices are singletons, a
+                // component covering at least 95% rules out both Auto
+                // criteria. Skip the permutation and any unvisited roots.
+                if automatic && n - size <= n / 20 {
+                    return None;
                 }
-                on_stack[u] = false;
-
-                let block_size = tarjan_stack.len() - pos;
-                q.extend_from_slice(&tarjan_stack[pos..]);
-                tarjan_stack.truncate(pos);
-
+                for &v in &active[low..] {
+                    position[v] = emitted;
+                }
+                q.extend_from_slice(&active[low..]);
+                active.truncate(low);
                 block_offsets.push(q.len());
-                if block_size == 1 {
-                    singletons += 1;
-                }
-                if block_size > max_block_size {
-                    max_block_size = block_size;
-                }
+                singletons += usize::from(size == 1);
+                max_block_size = max_block_size.max(size);
             }
+            let Some((parent, cursor, parent_low)) = ancestors.pop() else {
+                break;
+            };
+            u = unpack(parent);
+            next = cursor;
+            low = low.min(unpack(parent_low));
         }
     }
 
     debug_assert_eq!(q.len(), n);
-    debug_assert!(tarjan_stack.is_empty());
-
-    // Compose row matching P_m with symmetric SCC permutation Q:
-    // A_btf[r_new, c_new] = M[q[r_new], q[c_new]] = A[col_to_row[q[r_new]], q[c_new]].
-    let mut perm_r = Vec::with_capacity(n);
-    for &c_matched in &q {
-        perm_r.push(col_to_row[c_matched]);
-    }
+    debug_assert!(active.is_empty());
     let num_blocks = block_offsets.len() - 1;
-
-    Ok(BtfDecomposition {
+    if automatic && !useful_split(n, num_blocks, max_block_size, singletons) {
+        return None;
+    }
+    let perm_r = match maps {
+        Some((to_row, _)) => q.iter().map(|&j| to_row[j]).collect(),
+        None => q.clone(),
+    };
+    Some(BtfDecomposition {
         num_blocks,
         block_offsets,
         perm_r,
@@ -847,12 +897,20 @@ pub fn btf_decompose_with_matching(
 ///   `max_block_size < 0.85 * n` or `singletons > 0.05 * n` return `true`.
 #[inline]
 pub fn should_use_btf(btf: &BtfDecomposition) -> bool {
-    let n = btf.perm_c.len();
-    if n == 0 || btf.num_blocks <= 1 {
+    useful_split(
+        btf.perm_c.len(),
+        btf.num_blocks,
+        btf.max_block_size,
+        btf.singletons,
+    )
+}
+
+fn useful_split(n: usize, num_blocks: usize, max_block_size: usize, singletons: usize) -> bool {
+    if n == 0 || num_blocks <= 1 {
         return false;
     }
     let nf = n as f64;
-    (btf.max_block_size as f64) < 0.85 * nf || (btf.singletons as f64) > 0.05 * nf
+    (max_block_size as f64) < 0.85 * nf || (singletons as f64) > 0.05 * nf
 }
 
 /// Policy-aware BTF dispatch decision respecting [`BtfMode`].
@@ -1296,9 +1354,99 @@ mod tests {
     }
 
     #[test]
+    fn split_matches_reachability_after_row_matching() {
+        // Every possible set of off-diagonal edges on four vertices.
+        // Shift the pivot rows to cover the implicit identity and an
+        // actual permutation. Stored zeros count as edges but not pivots.
+        let n = 4;
+        for shift in [0, 1] {
+            for mask in 0..(1 << (n * (n - 1))) {
+                let mut t = TripletMatrix::new(n, n);
+                let mut bit = 1;
+                for j in 0..n {
+                    for i in 0..n {
+                        if i == j {
+                            t.push((i + shift) % n, j, 2.);
+                        } else {
+                            if mask & bit != 0 {
+                                t.push((i + shift) % n, j, if (i + j) % 2 == 0 { 0. } else { 1. });
+                            }
+                            bit <<= 1;
+                        }
+                    }
+                }
+                let a = t.to_csc().unwrap();
+                let (m, split) = structural_split(&a, BtfMode::Force).unwrap().unwrap();
+                verify_btf_upper_triangular(&a, &split).unwrap();
+                let mut reach = [[false; 4]; 4];
+                for j in 0..n {
+                    for k in a.col_ptr[j]..a.col_ptr[j + 1] {
+                        reach[j][m.row_to_col[a.row_idx[k]]] = true;
+                    }
+                }
+                for k in 0..n {
+                    for i in 0..n {
+                        for j in 0..n {
+                            reach[i][j] |= reach[i][k] && reach[k][j];
+                        }
+                    }
+                }
+                let mut block = [0; 4];
+                for (id, pair) in split.block_offsets.windows(2).enumerate() {
+                    for &j in &split.perm_c[pair[0]..pair[1]] {
+                        block[j] = id;
+                    }
+                }
+                for i in 0..n {
+                    for j in 0..n {
+                        assert_eq!(block[i] == block[j], reach[i][j] && reach[j][i]);
+                    }
+                }
+                let auto = structural_split(&a, BtfMode::Auto).unwrap();
+                let numeric = matched_split(&a, &m, BtfMode::Auto).unwrap();
+                assert_eq!(numeric.as_ref(), auto.as_ref().map(|(_, btf)| btf));
+                assert_eq!(auto.is_some(), should_use_btf(&split));
+                if let Some((_, used)) = auto {
+                    assert_eq!(used.perm_r, split.perm_r);
+                    assert_eq!(used.perm_c, split.perm_c);
+                    assert_eq!(used.block_offsets, split.block_offsets);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dominant_component_keeps_the_singleton_threshold() {
+        let n = 20;
+        for giant in [18, 19, 20] {
+            let mut t = TripletMatrix::new(n, n);
+            for j in 0..n {
+                t.push(j, j, 1.);
+                if j < giant {
+                    t.push((j + 1) % giant, j, 1.);
+                }
+            }
+            let a = t.to_csc().unwrap();
+            let btf = btf_decompose(&a, None).unwrap();
+            assert_eq!(btf.singletons, n - giant);
+            let split = structural_split(&a, BtfMode::Auto).unwrap();
+            assert_eq!(split.is_some(), giant == 18);
+        }
+        // The entire stored graph is one SCC. A nonzero transversal
+        // must still exist before the structural probe can be skipped.
+        let a = CscMatrix::from_triplets(2, 2, &[0, 1, 0, 1], &[0, 0, 1, 1], &[1., 0., 1., 0.])
+            .unwrap();
+        assert!(matches!(
+            structural_split(&a, BtfMode::Auto),
+            Err(LuError::StructurallySingular { rank: 1, n: 2 })
+        ));
+    }
+
+    #[test]
     fn test_empty_and_singleton_matrices() {
         let empty = CscMatrix::new(0, 0, vec![0], vec![], vec![]).unwrap();
         let btf0 = btf_decompose(&empty, None).unwrap();
+        assert!(structural_split(&empty, BtfMode::Force).unwrap().is_none());
         assert_eq!(btf0.num_blocks, 0);
         assert_eq!(btf0.block_offsets, vec![0]);
         assert!(!should_use_btf(&btf0));
@@ -1307,6 +1455,7 @@ mod tests {
 
         let one = CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![42.0]).unwrap();
         let btf1 = btf_decompose(&one, None).unwrap();
+        assert!(structural_split(&one, BtfMode::Off).unwrap().is_none());
         assert_eq!(btf1.num_blocks, 1);
         assert_eq!(btf1.singletons, 1);
         assert_eq!(btf1.max_block_size, 1);

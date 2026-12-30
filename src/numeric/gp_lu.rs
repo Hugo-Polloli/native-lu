@@ -14,8 +14,8 @@ pub const STRICT_SINGULAR_REL_TOL: f64 = 1e-15;
 /// `opts.small_pivot_tol == 0.0` (`GpPivotPolicy::Strict`).
 ///
 /// Accounts for `O(sqrt(dim) * eps)` Wilkinson elimination cancellation on exact rank-deficient
-/// matrices (e.g. scaled duplicate rows/columns) while staying strictly below `1e-14` so
-/// non-singular ill-conditioned matrices up to `cond ~ 1e14` are preserved.
+/// matrices (e.g. scaled duplicate rows/columns) with a cap of `1.5e-14`.
+/// This local test does not estimate the condition number or certify rank.
 #[inline]
 pub fn strict_singular_rel_tol(dim: usize) -> f64 {
     ((dim as f64).sqrt() * 8.0 * f64::EPSILON).clamp(STRICT_SINGULAR_REL_TOL, 1.5e-14)
@@ -32,6 +32,16 @@ pub enum GpPivotPolicy {
     /// Perturb tiny or zero pivots to `copysign(small_pivot_tol * max_a_abs.max(1.0), piv)`
     /// and increment `tiny_pivots`.
     Perturb,
+}
+
+impl GpPivotPolicy {
+    pub(crate) fn configured(opts: &LuOptions) -> Self {
+        if opts.small_pivot_tol > 0. {
+            Self::Perturb
+        } else {
+            Self::Strict
+        }
+    }
 }
 
 /// Outcome of [`refactor_same_pivots`].
@@ -61,6 +71,9 @@ pub struct GpWorkspace {
     /// Iterative DFS explicit stacks (stack-safe for `n > 10^6`).
     dfs_nodes: Vec<usize>,
     dfs_pos: Vec<usize>,
+    /// DFS-only column ends after symmetric pruning. No numerical entries are removed.
+    reach_end: Vec<usize>,
+    closed: Vec<bool>,
     /// List of unpivoted rows touched in the active column (strictly `O(|col|)`).
     touched_unpiv: Vec<usize>,
     /// Lazily allocated per-row maximum contributing term magnitude used ONLY on the
@@ -101,15 +114,20 @@ impl GpWorkspace {
         if self.dfs_pos.len() < n {
             self.dfs_pos.resize(n, 0);
         }
+        if self.reach_end.len() < n {
+            self.reach_end.resize(n, 0);
+            self.closed.resize(n, false);
+        }
         if self.solve_work.len() < n {
             self.solve_work.resize(n, 0.0);
         }
     }
 
     #[inline]
-    fn next_mark_tag(&mut self, n: usize) -> u32 {
+    fn next_mark_tag(&mut self) -> u32 {
         if self.mark_tag == u32::MAX {
-            self.mark[..n].fill(0);
+            // A smaller BTF block can wrap the counter between two large blocks.
+            self.mark.fill(0);
             self.mark_tag = 1;
         } else {
             self.mark_tag += 1;
@@ -144,12 +162,24 @@ pub struct GpFactors {
     pub nnz_u: usize,
     pub flops: f64,
     pub tiny_pivots: usize,
+    /// Input nnz, or `usize::MAX` while an in-place update is incomplete.
     pub source_nnz: usize,
 }
 
 impl GpFactors {
+    #[inline]
+    pub(crate) fn require_complete(&self) -> Result<(), LuError> {
+        if self.source_nnz == usize::MAX {
+            return Err(LuError::InvalidOption(
+                "incomplete GP factors after an unsuccessful update".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Solve `A * x = rhs` using `P * A * Q = L * U`, where `work.len() >= self.n`.
     pub fn solve_into(&self, rhs: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<(), LuError> {
+        self.require_complete()?;
         let n = self.n;
         if rhs.len() != n || x.len() != n || work.len() < n {
             return Err(LuError::DimensionMismatch(format!(
@@ -187,6 +217,7 @@ impl GpFactors {
         x: &mut [f64],
         work: &mut [f64],
     ) -> Result<(), LuError> {
+        self.require_complete()?;
         let n = self.n;
         if rhs.len() != n || x.len() != n || work.len() < n {
             return Err(LuError::DimensionMismatch(format!(
@@ -218,10 +249,14 @@ impl GpFactors {
     }
 
     /// Solve `L * U * y_out = y_in` in place in permuted coordinates (`y.len() == self.n`).
+    ///
+    /// # Panics
+    /// The factor must be complete and the vector must have length `self.n`.
     #[inline]
     pub fn solve_in_place_permuted(&self, y: &mut [f64]) {
         let n = self.n;
-        debug_assert_eq!(y.len(), n);
+        assert!(self.source_nnz != usize::MAX, "incomplete GP factors");
+        assert_eq!(y.len(), n);
         // Forward solve L * z = y (unit lower CSC)
         let l_ptr = &self.l_col_ptr;
         let l_row = &self.l_row_idx;
@@ -255,10 +290,14 @@ impl GpFactors {
     }
 
     /// Solve `U^T * L^T * y_out = y_in` in place in permuted coordinates (`y.len() == self.n`).
+    ///
+    /// # Panics
+    /// The factor must be complete and the vector must have length `self.n`.
     #[inline]
     pub fn solve_transpose_in_place_permuted(&self, y: &mut [f64]) {
         let n = self.n;
-        debug_assert_eq!(y.len(), n);
+        assert!(self.source_nnz != usize::MAX, "incomplete GP factors");
+        assert_eq!(y.len(), n);
         // Forward solve U^T * z = y
         let u_ptr = &self.u_col_ptr;
         let u_row = &self.u_row_idx;
@@ -291,6 +330,7 @@ impl GpFactors {
     /// Materialize explicit sorted CSC matrices `(L, U)` (including unit diagonal in `L` and
     /// `u_diag` in `U`) for diagnostics or SciPy drop-in inspection.
     pub fn extract_lu_csc(&self) -> Result<(CscMatrix, CscMatrix), LuError> {
+        self.require_complete()?;
         let n = self.n;
         let mut l_ptr = Vec::with_capacity(n + 1);
         let mut l_rows = Vec::with_capacity(self.l_val.len() + n);
@@ -357,6 +397,53 @@ pub fn gp_factor(
     Ok(out)
 }
 
+/// Restrict future symbolic searches to the pivoted part of L(:,j).
+/// If j occurs in U(:,k) and the new pivot occurs in L(:,j), then every
+/// still unpivoted row of j occurs structurally in L(:,k). Keeping j -> k
+/// therefore preserves reach, including later pivot dependencies. Only
+/// the DFS bound changes. Numeric updates still visit all multipliers.
+#[inline]
+fn prune_reach(k: usize, top: usize, out: &mut GpFactors, ws: &mut GpWorkspace) {
+    let stop = out.l_col_ptr[k + 1];
+    let span = stop - out.l_col_ptr[k];
+    ws.reach_end[k] = stop;
+    // Tiny lists rarely repay an additional scan for a pivot.
+    ws.closed[k] = span < 6;
+    if k + 1 == out.n {
+        return;
+    }
+    let pivot = out.p[k];
+    for &j in &ws.xi[top..out.n] {
+        if ws.closed[j] {
+            continue;
+        }
+        let mut lo = out.l_col_ptr[j];
+        let mut hi = out.l_col_ptr[j + 1];
+        // An empty new column certifies that these predecessors have
+        // no remaining unpivoted neighbors.
+        if span == 0 {
+            ws.closed[j] = true;
+            continue;
+        }
+        if !out.l_row_idx[lo..hi].contains(&pivot) {
+            continue;
+        }
+        // Keep values paired with their original rows. This column will
+        // never be repartitioned, even when a row in its suffix pivots.
+        while lo < hi {
+            if out.pinv[out.l_row_idx[lo]] != UNASSIGNED {
+                lo += 1;
+            } else {
+                hi -= 1;
+                out.l_row_idx.swap(lo, hi);
+                out.l_val.swap(lo, hi);
+            }
+        }
+        ws.reach_end[j] = lo;
+        ws.closed[j] = true;
+    }
+}
+
 /// Factor a square `CscMatrix` into an existing [`GpFactors`] struct, reusing its allocations.
 pub fn gp_factor_into(
     a: &CscMatrix,
@@ -366,6 +453,18 @@ pub fn gp_factor_into(
     ws: &mut GpWorkspace,
     out: &mut GpFactors,
 ) -> Result<(), LuError> {
+    factor_core::<true>(a, col_perm, opts, policy, ws, out)
+}
+
+fn factor_core<const PRUNE: bool>(
+    a: &CscMatrix,
+    col_perm: Option<&[usize]>,
+    opts: &LuOptions,
+    policy: GpPivotPolicy,
+    ws: &mut GpWorkspace,
+    out: &mut GpFactors,
+) -> Result<(), LuError> {
+    opts.validate()?;
     if !a.is_square() {
         return Err(LuError::DimensionMismatch(format!(
             "gp_factor requires square matrix, got {}x{}",
@@ -382,8 +481,22 @@ pub fn gp_factor_into(
         )));
     }
 
+    ws.ensure_size(n);
+    if let Some(q) = col_perm {
+        let tag = ws.next_mark_tag();
+        for &c in q {
+            if c >= n || ws.mark[c] == tag {
+                return Err(LuError::InvalidMatrix(
+                    "invalid GP column permutation".into(),
+                ));
+            }
+            ws.mark[c] = tag;
+        }
+    }
+
     out.n = n;
-    out.source_nnz = a.nnz();
+    // A partial factor cannot be used for a subsequent pivot replay.
+    out.source_nnz = usize::MAX;
     out.l_col_ptr.clear();
     out.l_col_ptr.resize(n + 1, 0);
     out.l_row_idx.clear();
@@ -408,6 +521,7 @@ pub fn gp_factor_into(
     out.tiny_pivots = 0;
 
     if n == 0 {
+        out.source_nnz = 0;
         return Ok(());
     }
 
@@ -421,11 +535,12 @@ pub fn gp_factor_into(
         out.u_val.reserve(est_nnz - out.u_val.len());
     }
 
-    ws.ensure_size(n);
-
     // Compute max |a_ij| once for relative tiny-pivot detection.
     let mut max_a_abs = 0.0f64;
     for &v in &a.values {
+        if !v.is_finite() {
+            return Err(LuError::InvalidMatrix("nonfinite GP input".into()));
+        }
         let av = v.abs();
         if av > max_a_abs {
             max_a_abs = av;
@@ -439,10 +554,16 @@ pub fn gp_factor_into(
         0.0
     };
     let perturb_mag = (opts.small_pivot_tol * max_a_abs.max(1.0)).max(f64::EPSILON);
+    if policy == GpPivotPolicy::Perturb && !perturb_mag.is_finite() {
+        return Err(LuError::NumericalBreakdown(
+            "GP perturbation magnitude overflow".into(),
+        ));
+    }
     let pivot_tol = opts.pivot_tol;
 
     let mut flops = 0.0f64;
     let mut tiny_pivots = 0usize;
+    let mut max_multiplier = 1.0_f64;
     let mut first_unpiv_scan = 0usize; // only touched if Perturb hits an empty active column
 
     for k in 0..n {
@@ -451,13 +572,14 @@ pub fn gp_factor_into(
         } else {
             out.col_perm[k]
         };
-        let tag = ws.next_mark_tag(n);
+        let tag = ws.next_mark_tag();
         ws.touched_unpiv.clear();
         let mut top = n;
 
         let a_start = a.col_ptr[c];
         let a_end = a.col_ptr[c + 1];
         let mut col_a_max = 0.0f64;
+        let mut max_upper = 0.0_f64;
 
         // 1. Scatter A[:, c] into x_work, compute topological reach(L, pat(A[:, c])) via
         // iterative DFS with one unified O(1)-cleared mark array indexed by old row `r`.
@@ -493,7 +615,7 @@ pub fn gp_factor_into(
 
                     loop {
                         let u = dfs_nodes[sp];
-                        let p_end = l_ptr[u + 1];
+                        let p_end = if PRUNE { ws.reach_end[u] } else { l_ptr[u + 1] };
                         let mut p_cur = dfs_pos[sp];
                         let mut descended = false;
                         while p_cur < p_end {
@@ -544,9 +666,16 @@ pub fn gp_factor_into(
             for &j in &ws.xi[top..n] {
                 let pj = p_arr[j];
                 let xj = x_work[pj];
+                if !xj.is_finite() {
+                    x_work.fill(0.);
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "nonfinite GP upper entry in column {k}"
+                    )));
+                }
                 x_work[pj] = 0.0;
                 out.u_row_idx.push(j);
                 out.u_val.push(xj);
+                max_upper = max_upper.max(xj.abs());
 
                 let l_start_j = l_ptr[j];
                 let l_end_j = l_ptr[j + 1];
@@ -592,20 +721,26 @@ pub fn gp_factor_into(
             )));
         }
 
-        // Cold-path per-row catastrophic-cancellation check (only entered when
-        // max_col <= strict_rel_tol * col_a_max): computes per-row max contributing term
-        // magnitude `row_term_max[r]` so extreme row scaling (e.g. 1e+-12) where a large-scale
-        // row cancels cannot falsely reject an uncancelled small-scale row, and cancelled noise
-        // in a large-scale row is never preferred over an uncancelled pivot. Zero overhead on
-        // normal columns.
+        // Use the largest U entry and a bound on previous multipliers
+        // to include update growth in the trigger. Only the cold path
+        // decides which rows actually suffered cancellation. The bound
+        // alone cannot disqualify an independently scaled small row.
+        let all_rows_max = max_col;
         let strict_sing_thresh = if strict_mode {
-            strict_rel_tol * col_a_max
+            strict_rel_tol * col_a_max.max(max_multiplier * max_upper)
         } else {
             0.0
         };
         let mut cold_checked = false;
         let mut cold_diag_uncancelled = true;
-        if strict_sing_thresh > 0.0 && max_col > 0.0 && max_col <= strict_sing_thresh {
+        if strict_sing_thresh > 0.
+            && max_col > 0.
+            && (max_col <= strict_sing_thresh
+                || (out.pinv[c] == UNASSIGNED
+                    && ws.mark[c] == tag
+                    && ws.x_work[c].abs() >= pivot_tol * max_col
+                    && ws.x_work[c].abs() <= strict_sing_thresh))
+        {
             cold_checked = true;
             if ws.row_term_max.len() < n {
                 ws.row_term_max.resize(n, 0.0);
@@ -707,6 +842,7 @@ pub fn gp_factor_into(
                         )));
                     }
                     GpPivotPolicy::Perturb => {
+                        tiny_pivots += 1;
                         pv = if pv >= 0.0 { perturb_mag } else { -perturb_mag };
                     }
                 }
@@ -722,17 +858,28 @@ pub fn gp_factor_into(
         // 4. Scale L[:, k] /= piv_val, store in compact CSC (old row indices during factor),
         // and clear every touched x_work[r] back to 0.0.
         let inv_piv = 1.0 / piv_val;
+        max_multiplier = max_multiplier.max(all_rows_max * inv_piv.abs());
         for &r in &ws.touched_unpiv {
             if r == piv_row {
                 continue;
             }
             let val = ws.x_work[r];
             ws.x_work[r] = 0.0;
+            let multiplier = val * inv_piv;
+            if !multiplier.is_finite() {
+                ws.x_work[..n].fill(0.);
+                return Err(LuError::NumericalBreakdown(format!(
+                    "nonfinite GP multiplier in column {k}"
+                )));
+            }
             out.l_row_idx.push(r);
-            out.l_val.push(val * inv_piv);
+            out.l_val.push(multiplier);
         }
         flops += ws.touched_unpiv.len().saturating_sub(1) as f64;
         out.l_col_ptr[k + 1] = out.l_row_idx.len();
+        if PRUNE {
+            prune_reach(k, top, out, ws);
+        }
     }
 
     // 5. Remap L row indices from old row space to permuted pivot row space `pinv[r] > j`
@@ -741,6 +888,7 @@ pub fn gp_factor_into(
         *r = out.pinv[*r];
     }
 
+    out.source_nnz = a.nnz();
     out.nnz_l = out.l_val.len() + n;
     out.nnz_u = out.u_val.len() + n;
     out.flops = flops;
@@ -754,6 +902,9 @@ pub fn gp_factor_into(
 /// Returns `Ok(true)` if all pivots satisfied `|piv| >= refactor_tol * max_col` and remained
 /// finite/invertible; returns `Ok(false)` on pivot growth/breakdown or pattern mismatch
 /// (leaving `ws.x_work` cleanly zeroed so the caller can fall back to full pivoting).
+/// A changed input is supported if its nonzeros fit the previous factor pattern.
+/// A failed numerical update can overwrite part of the factors. Run
+/// [`refactor_same_pivots`] or rebuild them before solving again.
 pub fn try_refactor_same_pivots(
     a: &CscMatrix,
     factors: &mut GpFactors,
@@ -761,6 +912,18 @@ pub fn try_refactor_same_pivots(
     refactor_tol: f64,
     ws: &mut GpWorkspace,
 ) -> Result<bool, LuError> {
+    try_replay(a, factors, opts, refactor_tol, GpPivotPolicy::Strict, ws)
+}
+
+fn try_replay(
+    a: &CscMatrix,
+    factors: &mut GpFactors,
+    opts: &LuOptions,
+    refactor_tol: f64,
+    policy: GpPivotPolicy,
+    ws: &mut GpWorkspace,
+) -> Result<bool, LuError> {
+    opts.validate()?;
     let n = factors.n;
     if !a.is_square() || a.n_cols != n {
         return Err(LuError::DimensionMismatch(format!(
@@ -768,11 +931,18 @@ pub fn try_refactor_same_pivots(
             a.n_rows, a.n_cols
         )));
     }
-    if n == 0 {
-        return Ok(true);
+    if !refactor_tol.is_finite() || refactor_tol < 0. {
+        return Err(LuError::InvalidOption(
+            "GP refactor tolerance must be finite and nonnegative".into(),
+        ));
     }
-    if a.nnz() != factors.source_nnz {
+    let previous = std::mem::replace(&mut factors.source_nnz, usize::MAX);
+    if a.nnz() != previous {
         return Ok(false);
+    }
+    if n == 0 {
+        factors.source_nnz = 0;
+        return Ok(true);
     }
 
     ws.ensure_size(n);
@@ -792,6 +962,7 @@ pub fn try_refactor_same_pivots(
     }
     let tiny_thresh = opts.small_pivot_tol * max_a_abs;
     let mut tiny_pivots = 0usize;
+    let mut max_multiplier = 1.0_f64;
 
     let l_ptr = &factors.l_col_ptr;
     let l_row = &factors.l_row_idx;
@@ -805,6 +976,7 @@ pub fn try_refactor_same_pivots(
         let a_start = a.col_ptr[c];
         let a_end = a.col_ptr[c + 1];
         let mut col_a_max = 0.0f64;
+        let mut max_upper = 0.0_f64;
 
         // 1. Scatter A[:, c] into permuted row coordinates x[pinv[r]].
         for idx in a_start..a_end {
@@ -823,8 +995,13 @@ pub fn try_refactor_same_pivots(
         for p_u in u_start..u_end {
             let j = u_row[p_u];
             let xj = x[j];
+            if !xj.is_finite() {
+                x.fill(0.);
+                return Ok(false);
+            }
             x[j] = 0.0;
             factors.u_val[p_u] = xj;
+            max_upper = max_upper.max(xj.abs());
             if xj != 0.0 {
                 let l_start_j = l_ptr[j];
                 let l_end_j = l_ptr[j + 1];
@@ -841,13 +1018,17 @@ pub fn try_refactor_same_pivots(
         let l_end_k = l_ptr[k + 1];
         for p_l in l_start_k..l_end_k {
             let av = x[l_row[p_l]].abs();
+            if !av.is_finite() {
+                x.fill(0.);
+                return Ok(false);
+            }
             if av > max_col {
                 max_col = av;
             }
         }
 
         let col_strict_thresh = if opts.small_pivot_tol == 0.0 {
-            strict_singular_rel_tol(n) * col_a_max
+            strict_singular_rel_tol(n) * col_a_max.max(max_multiplier * max_upper)
         } else {
             0.0
         };
@@ -900,7 +1081,14 @@ pub fn try_refactor_same_pivots(
             return Ok(false);
         }
 
+        max_multiplier = max_multiplier.max(max_col * inv_piv.abs());
         if piv.abs() < tiny_thresh {
+            if policy == GpPivotPolicy::Perturb {
+                // A perturbation changes downstream pivots. Rebuild before
+                // overwriting the remaining columns with an obsolete replay.
+                x.fill(0.);
+                return Ok(false);
+            }
             tiny_pivots += 1;
         }
         factors.u_diag[k] = piv;
@@ -908,12 +1096,28 @@ pub fn try_refactor_same_pivots(
 
         for p_l in l_start_k..l_end_k {
             let r = l_row[p_l];
-            factors.l_val[p_l] = x[r] * inv_piv;
+            let multiplier = x[r] * inv_piv;
+            if !multiplier.is_finite() {
+                x.fill(0.);
+                return Ok(false);
+            }
+            factors.l_val[p_l] = multiplier;
             x[r] = 0.0;
+        }
+
+        // Equal nnz does not guarantee the same pattern. The prior
+        // symbolic reach is closed under all the L updates just applied.
+        // After clearing its U, pivot and L rows, any remaining nonzero
+        // on the input support lies outside that reach. Rebuild instead
+        // of silently dropping it and leaking it into the next column.
+        if a.row_idx[a_start..a_end].iter().any(|&r| x[pinv[r]] != 0.) {
+            x.fill(0.);
+            return Ok(false);
         }
     }
 
     factors.tiny_pivots = tiny_pivots;
+    factors.source_nnz = a.nnz();
     Ok(true)
 }
 
@@ -936,7 +1140,18 @@ pub fn refactor_same_pivots_with_tol(
     refactor_tol: f64,
     ws: &mut GpWorkspace,
 ) -> Result<RefactorOutcome, LuError> {
-    if try_refactor_same_pivots(a, factors, opts, refactor_tol, ws)? {
+    refactor_with_policy(a, factors, opts, refactor_tol, GpPivotPolicy::Strict, ws)
+}
+
+pub(crate) fn refactor_with_policy(
+    a: &CscMatrix,
+    factors: &mut GpFactors,
+    opts: &LuOptions,
+    refactor_tol: f64,
+    policy: GpPivotPolicy,
+    ws: &mut GpWorkspace,
+) -> Result<RefactorOutcome, LuError> {
+    if try_replay(a, factors, opts, refactor_tol, policy, ws)? {
         return Ok(RefactorOutcome::ReusedPivots);
     }
     // Preserve column permutation across fallback re-factor without allocating when empty.
@@ -945,14 +1160,7 @@ pub fn refactor_same_pivots_with_tol(
     } else {
         Some(std::mem::take(&mut factors.col_perm))
     };
-    gp_factor_into(
-        a,
-        saved_col_perm.as_deref(),
-        opts,
-        GpPivotPolicy::Strict,
-        ws,
-        factors,
-    )?;
+    gp_factor_into(a, saved_col_perm.as_deref(), opts, policy, ws, factors)?;
     Ok(RefactorOutcome::Repivoted)
 }
 
@@ -1279,5 +1487,383 @@ mod tests {
                 panic!("trial {trial}: false singularity on refactor_same_pivots: {e}")
             });
         }
+    }
+
+    #[test]
+    fn failed_replay_cannot_solve_a_partially_updated_factor() {
+        use crate::numeric::solve::{LinearFactor, SolveWorkspace};
+        let mut a = CscMatrix::new(
+            3,
+            3,
+            vec![0, 1, 2, 4],
+            vec![0, 1, 1, 2],
+            vec![2., 3., 1., 4.],
+        )
+        .unwrap();
+        let opts = LuOptions::default();
+        let mut ws = GpWorkspace::new();
+        let mut factors = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        a.values[0] = 8.;
+        a.row_idx[2] = 0;
+        assert!(!try_refactor_same_pivots(&a, &mut factors, &opts, 0.1, &mut ws).unwrap());
+        assert!(ws.x_work.iter().all(|&x| x == 0.));
+        let mut x = [0.; 3];
+        let mut work = [0.; 3];
+        let b = [11., 6., 12.];
+        assert!(factors.solve_into(&b, &mut x, &mut work).is_err());
+        assert!(factors.solve_transpose_into(&b, &mut x, &mut work).is_err());
+        assert!(factors.extract_lu_csc().is_err());
+        let mut sol_ws = SolveWorkspace::default();
+        assert!(
+            factors
+                .solve_multi_rhs_once_ws(&[1.; 6], &mut [0.; 6], 2, &mut sol_ws)
+                .is_err()
+        );
+        assert_eq!(
+            refactor_same_pivots(&a, &mut factors, &opts, &mut ws).unwrap(),
+            RefactorOutcome::Repivoted
+        );
+        factors.solve_into(&b, &mut x, &mut work).unwrap();
+        assert_eq!(x, [1., 2., 3.]);
+        // A stored zero outside the previous reach needs no new slot.
+        a.row_idx[2] = 1;
+        a.values[2] = -0.;
+        assert!(try_refactor_same_pivots(&a, &mut factors, &opts, 0.1, &mut ws).unwrap());
+        assert!(ws.x_work.iter().all(|&x| x == 0.));
+        factors
+            .solve_into(&[8., 6., 12.], &mut x, &mut work)
+            .unwrap();
+        assert_eq!(x, [1., 2., 3.]);
+        a.values[2] = 1.;
+        assert!(!try_refactor_same_pivots(&a, &mut factors, &opts, 0.1, &mut ws).unwrap());
+    }
+
+    #[test]
+    fn failed_factor_rejects_stale_solve_then_recovers() {
+        let mut a = CscMatrix::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![1., 1.]).unwrap();
+        let mut ws = GpWorkspace::new();
+        let opts = LuOptions::default();
+        let mut factors = gp_factor(&a, Some(&[1, 0]), &opts, &mut ws).unwrap();
+        for bad in [0., f64::NAN, f64::INFINITY] {
+            a.values[0] = bad;
+            assert!(refactor_same_pivots(&a, &mut factors, &opts, &mut ws).is_err());
+            assert!(
+                factors
+                    .solve_into(&[2., 3.], &mut [0.; 2], &mut [0.; 2])
+                    .is_err()
+            );
+            a.values[0] = 1.;
+            refactor_same_pivots(&a, &mut factors, &opts, &mut ws).unwrap();
+            let mut x = [0.; 2];
+            factors.solve_into(&[2., 3.], &mut x, &mut [0.; 2]).unwrap();
+            assert_eq!(x, [2., 3.]);
+            assert_eq!(factors.col_perm, [1, 0]);
+        }
+        for tol in [-1., f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                try_refactor_same_pivots(&a, &mut factors, &opts, tol, &mut ws),
+                Err(LuError::InvalidOption(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn timestamp_rollover_clears_the_entire_reused_workspace() {
+        let opts = LuOptions::default();
+        let mut ws = GpWorkspace::with_capacity(9);
+        let a = make_unsym_convdiff(3, 3, 1.);
+        let small = make_unsym_convdiff(2, 2, 1.);
+        // All valid tags initially belong to an earlier big block.
+        ws.mark.fill(6);
+        ws.mark_tag = u32::MAX;
+        gp_factor(&small, None, &opts, &mut ws).unwrap();
+        let f = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        let mut x = [0.; 9];
+        f.solve_into(&[1.; 9], &mut x, &mut [0.; 9]).unwrap();
+        assert!(a.backward_error(&x, &[1.; 9]) < 1e-14);
+    }
+
+    #[test]
+    fn perturbation_checks_magnitude_and_counts_unrepresentable_inverses() {
+        let mut a = CscMatrix::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![1e305, 0.]).unwrap();
+        let mut ws = GpWorkspace::new();
+        let mut opts = LuOptions {
+            small_pivot_tol: 1e5,
+            ..Default::default()
+        };
+        let mut f = GpFactors::default();
+        assert!(matches!(
+            gp_factor_into(&a, None, &opts, GpPivotPolicy::Perturb, &mut ws, &mut f),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        for x in [-1., f64::INFINITY, f64::NAN] {
+            opts.small_pivot_tol = x;
+            assert!(matches!(
+                gp_factor_into(&a, None, &opts, GpPivotPolicy::Perturb, &mut ws, &mut f),
+                Err(LuError::InvalidOption(_))
+            ));
+        }
+        a.values.copy_from_slice(&[1e-305, 1e-310]);
+        opts.small_pivot_tol = 1e-8;
+        gp_factor_into(&a, None, &opts, GpPivotPolicy::Perturb, &mut ws, &mut f).unwrap();
+        assert!(
+            f.u_diag
+                .iter()
+                .all(|&x| x.is_finite() && (1. / x).is_finite())
+        );
+        assert_eq!(f.tiny_pivots, 1);
+        opts.small_pivot_tol = f64::NAN;
+        assert!(matches!(
+            try_refactor_same_pivots(&a, &mut f, &opts, 0.1, &mut ws),
+            Err(LuError::InvalidOption(_))
+        ));
+    }
+
+    #[test]
+    fn growing_multipliers_trigger_the_column_cancellation_check() {
+        // 1/3+1/6-1/2 is exactly zero in the input system. The computed
+        // Schur terms reach 5000 although the largest input value is 100.
+        let mut a = CscMatrix::new(
+            4,
+            4,
+            vec![0, 2, 4, 6, 10],
+            vec![0, 3, 1, 3, 2, 3, 0, 1, 2, 3],
+            vec![3., 100., 6., 100., -2., 100., 100., 100., 100., 1.],
+        )
+        .unwrap();
+        let mut ws = GpWorkspace::new();
+        let opts = LuOptions {
+            pivot_tol: 0.001,
+            ..LuOptions::default()
+        };
+        let mut f = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        a.values[9] = 0.;
+        assert!(!try_refactor_same_pivots(&a, &mut f, &opts, 0.001, &mut ws).unwrap());
+        assert!(matches!(
+            gp_factor(&a, None, &opts, &mut ws),
+            Err(LuError::Singular(_))
+        ));
+        a.values[9] = 1.;
+        gp_factor(&a, None, &opts, &mut ws).unwrap();
+    }
+
+    #[test]
+    fn perturbation_policy_survives_both_refactor_paths() {
+        let mut a = CscMatrix::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![2., 1.]).unwrap();
+        let mut ws = GpWorkspace::new();
+        let opts = LuOptions {
+            small_pivot_tol: 1e-8,
+            ..LuOptions::default()
+        };
+        let mut f = GpFactors::default();
+        gp_factor_into(&a, None, &opts, GpPivotPolicy::Perturb, &mut ws, &mut f).unwrap();
+        for v in [1e-12, 0., -1e-12, 0.5] {
+            a.values[1] = v;
+            let mut reference = GpFactors::default();
+            gp_factor_into(
+                &a,
+                None,
+                &opts,
+                GpPivotPolicy::Perturb,
+                &mut ws,
+                &mut reference,
+            )
+            .unwrap();
+            refactor_with_policy(&a, &mut f, &opts, 0.1, GpPivotPolicy::Perturb, &mut ws).unwrap();
+            assert_eq!(f.u_diag, reference.u_diag);
+            assert_eq!(f.tiny_pivots, reference.tiny_pivots);
+        }
+    }
+
+    #[test]
+    fn pruning_preserves_topological_reach_pivoting_and_refactor() {
+        let mut ws = GpWorkspace::new();
+        let mut reference = GpWorkspace::new();
+        let opts = LuOptions {
+            pivot_tol: 0.9,
+            ..LuOptions::default()
+        };
+        let mut shortened = 0;
+        let mut seed = 41_u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for trial in 0..96 {
+            let n = 17 + trial % 32;
+            let mut q: Vec<_> = (0..n).collect();
+            for c in 1..n {
+                q.swap(c, rand() as usize % (c + 1));
+            }
+            // Independent directed edges, explicit zeros and a shifted
+            // dominant transversal force nontrivial partial pivoting.
+            let shift = trial % n;
+            let mut t = TripletMatrix::new(n, n);
+            for j in 0..n {
+                for i in 0..n {
+                    let r = (i + shift) % n;
+                    if i == j {
+                        t.push(r, j, 2. * n as f64);
+                    } else if rand() % 9 < 1 + (trial % 4) as u64 {
+                        let v = (rand() % 17) as f64 / 8. - 1.;
+                        t.push(r, j, if v == 0. { 0.125 } else { v });
+                    }
+                }
+            }
+            let mut a = t.to_csc().unwrap();
+            for i in (0..a.nnz()).step_by(13) {
+                if a.values[i].abs() < 2. {
+                    a.values[i] = 0.;
+                }
+            }
+            let mut f = gp_factor(&a, Some(&q), &opts, &mut ws).unwrap();
+            let mut g = GpFactors::default();
+            factor_core::<false>(
+                &a,
+                Some(&q),
+                &opts,
+                GpPivotPolicy::Strict,
+                &mut reference,
+                &mut g,
+            )
+            .unwrap();
+            assert_eq!(f.p, g.p);
+            assert_eq!((f.nnz_l, f.nnz_u), (g.nnz_l, g.nnz_u));
+            for k in 0..n {
+                shortened += usize::from(ws.reach_end[k] < f.l_col_ptr[k + 1]);
+                let u = &f.u_row_idx[f.u_col_ptr[k]..f.u_col_ptr[k + 1]];
+                let mut pos = vec![n; n];
+                for (p, &j) in u.iter().enumerate() {
+                    pos[j] = p;
+                }
+                let mut ur = g.u_row_idx[g.u_col_ptr[k]..g.u_col_ptr[k + 1]].to_vec();
+                let mut got = u.to_vec();
+                got.sort_unstable();
+                ur.sort_unstable();
+                assert_eq!(got, ur);
+                let mut lr = g.l_row_idx[g.l_col_ptr[k]..g.l_col_ptr[k + 1]].to_vec();
+                let mut got = f.l_row_idx[f.l_col_ptr[k]..f.l_col_ptr[k + 1]].to_vec();
+                got.sort_unstable();
+                lr.sort_unstable();
+                assert_eq!(got, lr);
+                for &j in u {
+                    for &r in &f.l_row_idx[f.l_col_ptr[j]..f.l_col_ptr[j + 1]] {
+                        if r < k {
+                            assert!(pos[j] < pos[r] && pos[r] < n);
+                        }
+                    }
+                }
+            }
+            let rhs: Vec<_> = (0..n).map(|k| (k as f64 * 0.33).sin()).collect();
+            let mut x = vec![0.; n];
+            for pass in 0..2 {
+                if pass != 0 {
+                    for (i, v) in a.values.iter_mut().enumerate() {
+                        *v = if *v == 0. {
+                            0.125
+                        } else {
+                            *v * (1. + 0.01 * (i % 3) as f64)
+                        };
+                    }
+                    assert_eq!(
+                        refactor_same_pivots(&a, &mut f, &opts, &mut ws).unwrap(),
+                        RefactorOutcome::ReusedPivots
+                    );
+                }
+                f.solve_into(&rhs, &mut x, &mut ws.solve_work).unwrap();
+                assert!(a.backward_error(&x, &rhs) < 1e-14);
+                f.solve_transpose_into(&rhs, &mut x, &mut ws.solve_work)
+                    .unwrap();
+                assert!(a.transpose().backward_error(&x, &rhs) < 1e-14);
+                let (l, u) = f.extract_lu_csc().unwrap();
+                let mut temp = vec![0.; n];
+                let mut direct = vec![0.; n];
+                for (j, &c) in q.iter().enumerate() {
+                    temp[c] = rhs[j];
+                }
+                a.spmv(&temp, &mut direct);
+                u.spmv(&rhs, &mut temp);
+                l.spmv(&temp, &mut x);
+                for k in 0..n {
+                    assert!((x[k] - direct[f.p[k]]).abs() < 5e-13);
+                }
+            }
+            assert!(ws.x_work.iter().all(|&x| x == 0.));
+        }
+        assert!(shortened > 100);
+    }
+
+    #[test]
+    fn replay_rejects_an_entry_outside_the_factor_pattern() {
+        let a = CscMatrix::new(
+            3,
+            3,
+            vec![0, 2, 3, 4],
+            vec![0, 1, 1, 2],
+            vec![4., 1., 5., 6.],
+        )
+        .unwrap();
+        let mut b = a.clone();
+        b.row_idx[1] = 2;
+        let opts = LuOptions::default();
+        let mut ws = GpWorkspace::new();
+        let mut factors = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        assert_eq!(
+            refactor_same_pivots(&b, &mut factors, &opts, &mut ws).unwrap(),
+            RefactorOutcome::Repivoted,
+        );
+        assert!(ws.x_work.iter().all(|&x| x == 0.));
+        let mut x = [0.; 3];
+        let mut work = [0.; 3];
+        factors
+            .solve_into(&[4., 10., 19.], &mut x, &mut work)
+            .unwrap();
+        assert_eq!(x, [1., 2., 3.]);
+    }
+
+    #[test]
+    fn nonfinite_upper_entries_do_not_escape_or_poison_the_next_factor() {
+        // U(1,2) overflows. Column 1 has no trailing rows to carry this
+        // error into the next pivot, which is exactly one.
+        let mut a = CscMatrix::new(
+            3,
+            3,
+            vec![0, 2, 3, 6],
+            vec![0, 1, 1, 0, 1, 2],
+            vec![1., 1., 1., 1., -1., 1.],
+        )
+        .unwrap();
+        let opts = LuOptions::default();
+        let mut ws = GpWorkspace::new();
+        let mut factors = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        a.values[3] = 1e308;
+        a.values[4] = -1e308;
+        assert!(matches!(
+            refactor_same_pivots(&a, &mut factors, &opts, &mut ws),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        assert!(ws.x_work.iter().all(|&x| x == 0.));
+        assert!(matches!(
+            gp_factor(&a, None, &opts, &mut ws),
+            Err(LuError::NumericalBreakdown(_))
+        ));
+        a.values[3] = 2.;
+        a.values[4] = 3.;
+        let good = gp_factor(&a, None, &opts, &mut ws).unwrap();
+        assert!(good.l_val.iter().chain(&good.u_val).all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn reject_invalid_gp_column_permutations_before_scattering() {
+        let a = make_unsym_convdiff(3, 2, 1.);
+        let opts = LuOptions::default();
+        let mut ws = GpWorkspace::new();
+        for perm in [[0, 1, 2, 3, 4, 4], [6, 1, 2, 3, 4, 5]] {
+            assert!(matches!(
+                gp_factor(&a, Some(&perm), &opts, &mut ws),
+                Err(LuError::InvalidMatrix(_))
+            ));
+        }
+        gp_factor(&a, Some(&[5, 0, 3, 2, 1, 4]), &opts, &mut ws).unwrap();
     }
 }

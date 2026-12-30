@@ -39,9 +39,15 @@ PROBE = set(filter(None, os.getenv("NLU_PROBE", "").split(",")))
 REPEATS = 1 if PROBE else 3
 
 
-def selected():
+def selected(confirm=False):
     cases = json.loads((ROOT / "manifest.json").read_text())
     cases.extend(json.loads((ROOT / "challenges.json").read_text()))
+    if confirm:
+        if PROBE:
+            raise ValueError("the complex confirmation requires the complete panel")
+        cases = [case for case in cases if case[0] == "complex"]
+        if len(cases) != 23:
+            raise ValueError("unexpected complex panel size")
     if PROBE:
         cases = [case for case in cases if case[-1] in PROBE]
         assert len(cases) == len(PROBE), PROBE
@@ -54,16 +60,16 @@ def solver_root(solver):
     return Path(solver.split("_")[0]).resolve()
 
 
-def native_solver(solver):
+def native_solver(solver, *, source=None, path=None, threads=8):
     """Pin the wrapper and library to the exact tree in this worker."""
-    source = solver_root(solver)
-    python = source / "python"
-    path = (source / "target/release/libnative_lu.so").resolve(strict=True)
+    source = source or solver_root(solver)
+    python = (source / "python").resolve(strict=True)
+    path = (path or source / "target/release/libnative_lu.so").resolve(strict=True)
     sys.path.insert(0, str(python))
     import native_lu
     if not Path(native_lu.__file__).resolve().is_relative_to(python):
         raise RuntimeError(f"wrong wrapper: {native_lu.__file__}")
-    options = dict(num_threads=1 if solver.endswith("_1t") else 8, lib_path=path,
+    options = dict(num_threads=1 if solver.endswith("_1t") else threads, lib_path=path,
                    precision="fp32" if solver.endswith("_fp32") else None)
     # Load and resolve the shared object before any timed calls. No handle
     # or worker pool survives the warmup or any timed repetition.
@@ -104,8 +110,8 @@ def active_pattern_rank(a):
     return int(structural_rank(active))
 
 
-def input_matrix(group, name, kind):
-    path = Path(name + ".mtx")
+def input_matrix(group, name, kind, path=None):
+    path = path or Path(name + ".mtx")
     digest = verify_input(path, group, name)
     a = mmread(path, spmatrix=True).tocsc()
     a.sum_duplicates()
@@ -139,7 +145,8 @@ def mkl():
     lib = ct.CDLL("libmkl_rt.so.3", mode=ct.RTLD_GLOBAL)
     lib.mkl_set_num_threads.restype = None
     lib.mkl_set_num_threads(ct.byref(ct.c_int(8)))
-    assert lib.mkl_get_max_threads() == 8
+    if lib.mkl_get_max_threads() != 8 or lib.mkl_get_dynamic():
+        raise RuntimeError("unexpected PARDISO thread limit")
     lib.pardiso.restype = lib.pardisoinit.restype = None
     return lib
 
@@ -196,16 +203,16 @@ def pardiso(lib, a, b, check=False, refinement=IPARM[7]):
         factor.call(-1, b, x)
 
 
-def worker(conn, solver, a, b, norm):
+def worker(conn, solver, a, b, norm, *, load_native=None, load_mkl=None):
     try:
         use_mkl = solver in ("pardiso", "pardiso_noir")
         if use_mkl:
-            lib = mkl()
+            lib = (load_mkl or mkl)()
             csr = a.tocsr()
         elif solver != "superlu":
             if PROBE:
                 os.environ["NATIVE_LU_PROFILE"] = "1"
-            make_solver = native_solver(solver)
+            make_solver = (load_native or native_solver)(solver)
         conn.send("ready")
         while conn.recv():
             ir, details = "", {}
@@ -268,49 +275,54 @@ def receive(conn, proc):
         raise RuntimeError(f"solver exited without a result, exitcode={proc.exitcode}") from exc
 
 
-def measure(a, solvers, target=worker):
+def measure(a, solvers, target=worker, *, context="fork", setup=worker_setup, timeout=None, rotation=1):
     # The RHS is independent of A, including for rank-deficient controls.
     rng = np.random.default_rng(130)
     b = rng.standard_normal(a.shape[0])
     if np.iscomplexobj(a):
         b = b + 1j * rng.standard_normal(len(b))
     norm = np.max(abs(a).sum(axis=1))
-    ctx = mp.get_context("fork")
+    ctx = mp.get_context(context)
     active = {}
     budgets = {s: VERSION_TIMEOUT if target is worker and s in ("baseline", "current") and np.iscomplexobj(a)
                else TIMEOUT for s in solvers}
+    if timeout is not None:
+        budgets = dict.fromkeys(solvers, timeout)
     remaining = budgets.copy()
     def close(name):
         conn, proc = active.pop(name)
         conn.close()
         if proc.is_alive():
             proc.kill()
-        proc.join()
+        proc.join(10)
+        if proc.is_alive():
+            raise RuntimeError(f"{name} worker did not terminate")
         proc.close()
 
+    def start_worker(name):
+        parent, child = ctx.Pipe()
+        p = ctx.Process(target=setup, args=(target, child, name, a, b, norm), daemon=True)
+        p.start()
+        child.close()
+        active[name] = (parent, p)
+
     try:
-        # Worker setup includes sparse-format conversion and dynamic loader
-        # initialization. Finish it for every solver before the first warmup.
+        # Windows must serialize A for each spawn. Wait for one worker to
+        # finish conversion and loading before sending the next copy.
+        if context != "spawn":
+            for name in solvers:
+                start_worker(name)
         for name in solvers:
-            parent, child = ctx.Pipe()
-            p = ctx.Process(target=worker_setup, args=(target, child, name, a, b, norm), daemon=True)
-            p.start()
-            child.close()
-            active[name] = (parent, p)
-        for order, name in enumerate(solvers):
+            if context == "spawn":
+                start_worker(name)
             conn, proc = active[name]
-            try:
-                if not conn.poll(45):
-                    raise TimeoutError("setup")
-                msg = receive(conn, proc)
-                if msg != "ready":
-                    raise RuntimeError(msg)
-            except Exception as e:
-                close(name)
-                yield dict(solver=name, repeat=-1, order=order, status="error",
-                           reason=f"worker setup: {type(e).__name__} {e}")
+            if not conn.poll(120 if context == "spawn" else 45):
+                raise RuntimeError(f"{name} worker setup timed out")
+            msg = receive(conn, proc)
+            if msg != "ready":
+                raise RuntimeError(f"{name} worker setup failed: {msg}")
         for rep in range(-1, REPEATS):
-            offset = (rep + 1) % len(solvers)
+            offset = rotation * (rep + 1) % len(solvers)
             for order, name in enumerate(solvers[offset:] + solvers[:offset]):
                 if name not in active:
                     continue
@@ -327,24 +339,31 @@ def measure(a, solvers, target=worker):
                         raise RuntimeError(data)
                     if remaining[name] < 0:
                         raise TimeoutError(f"{budgets[name]:g} s total")
-                    yield dict(row, status="gold", elapsed_s=budgets[name] - remaining[name], **data)
-                    if rep < REPEATS - 1:
-                        continue
-                    conn.send(False)
-                    proc.join(2)
+                    sample = dict(row, status="gold", elapsed_s=budgets[name] - remaining[name], **data)
                 except TimeoutError as e:
                     yield dict(row, status="timeout", reason=str(e))
                 except Exception as e:
                     yield dict(row, status="error", reason=f"{type(e).__name__} {e}")
+                else:
+                    yield sample
+                    if rep < REPEATS - 1:
+                        continue
+                    # The last sample is complete. A worker exit now
+                    # cannot produce a second observation for that slot.
+                    try:
+                        conn.send(False)
+                    except (EOFError, OSError):
+                        pass
+                    proc.join(2)
                 close(name)
     finally:
         for name in list(active):
             close(name)
 
 
-def smoke():
+def smoke(load_mkl=mkl):
     from scipy.sparse import diags
-    lib = mkl()
+    lib = load_mkl()
     buf = ct.create_string_buffer(512)
     lib.mkl_get_version_string(buf, 512)
     print(buf.value.decode().strip(), "threads", lib.mkl_get_max_threads(), flush=True)
@@ -357,11 +376,13 @@ def smoke():
     lib.cblas_zgemm.restype = None
     lib.cblas_zgemm(102, 111, 111, 128, 128, 128, ptr(one), ptr(ab), 128,
                     ptr(ab), 128, ptr(one), ptr(c), 128)
-    assert np.array_equal(c, ab)
+    if not np.array_equal(c, ab):
+        raise RuntimeError("invalid ZGEMM result")
     a = diags([1j, 4+2j, -1.], [-1, 0, 1], shape=(512, 512), format="csr")
     b = np.ones(512, dtype=complex)
     x, *_ = pardiso(lib, a, b, check=True)
-    assert np.max(abs(a @ x - b)) < 1e-12
+    if not np.max(abs(a @ x - b)) < 1e-12:
+        raise RuntimeError("PARDISO matrix check failed")
     print("mtype=13 phases=11,22,33,-1 iparm[26]=1 passed")
 
 
@@ -378,11 +399,12 @@ def save(path, uri):
                 time.sleep(2)
 
 
-def binary_info():
+def binary_info(current_only=False):
     # Keep runtime introspection in a separate process. Timed workers
     # should never inherit any library handles from their parent.
     result = {}
-    for solver in ("current", "baseline", "baseline_fp32"):
+    solvers = ("current",) if current_only else ("current", "baseline", "baseline_fp32")
+    for solver in solvers:
         path = (solver_root(solver) / "target/release/libnative_lu.so").resolve(strict=True)
         lib = ct.CDLL(str(path))
         lib.native_lu_version.restype = ct.c_char_p
@@ -407,9 +429,16 @@ def assigned_cores():
     return cpus, [[c, *physical[c]] for c in cpus]
 
 
-def environment():
+def environment(confirm=False):
+    if not PROBE and any(k in os.environ for k in ("NATIVE_LU_PROFILE", "NATIVE_LU_FORCE_SCALAR")):
+        raise RuntimeError("unexpected Native LU profiling or scalar override")
+    if os.getenv("MKL_INTERFACE_LAYER", "LP64").upper() != "LP64":
+        raise RuntimeError("PARDISO requires LP64")
+    if os.getenv("MKL_THREADING_LAYER", "INTEL").upper() != "INTEL":
+        raise RuntimeError("unexpected MKL threading layer")
     cpus, topology = assigned_cores()
-    builds = json.loads(sp.check_output([sys.executable, __file__, "binaries"], text=True))
+    mode = "binary-current" if confirm else "binaries"
+    builds = json.loads(sp.check_output([sys.executable, __file__, mode], text=True))
     for label, item in builds.items():
         expected = "1.3.0-alpha.1" if label == "current" else "1.3.0"
         if item["version"] != expected or item["simd"] != 2:
@@ -433,16 +462,21 @@ def environment():
                image="dl-labs-bench-v1", machine=os.environ["MACHINE"], zone=os.environ["ZONE"],
                start_utc=time.strftime("%FT%TZ", time.gmtime()), timeout_s=TIMEOUT,
                version_timeout_s=VERSION_TIMEOUT, gold=GOLD)
+    if confirm:
+        del env["baseline"], env["baseline_fp32"], env["pardiso_noir_iparm"], env["mtype_real"]
+        env.update(solvers=["current", "pardiso"], version_timeout_s=TIMEOUT,
+                   mkl_layers=[os.getenv(k) for k in ("MKL_INTERFACE_LAYER", "MKL_THREADING_LAYER")],
+                   profiling=False)
     return env
 
 
-def run(arch, uri):
-    cases = selected()
+def run(arch, uri, *, confirm=False):
+    cases = selected(confirm)
     assert len(os.sched_getaffinity(0)) == 8
-    suite = "probe" if PROBE else "alpha"
+    suite = "confirm" if confirm else "probe" if PROBE else "alpha"
     out = Path(f"results_{suite}_{arch}.csv")
     meta = Path(f"bench_env_{suite}_{arch}.json")
-    env = environment()
+    env = environment(confirm)
     meta.write_text(json.dumps(env, indent=2) + "\n")
     save(meta, uri)
     with out.open("w", newline="") as file:
@@ -454,8 +488,8 @@ def run(arch, uri):
             try:
                 a, info = input_matrix(group, name, kind)
                 base.update(info)
-                solvers = cold_solvers(kind == "complex")
-                for result in measure(a, solvers):
+                solvers = env["solvers"] if confirm else cold_solvers(kind == "complex")
+                for result in measure(a, solvers, timeout=TIMEOUT if confirm else None):
                     print(result, flush=True)
                     writer.writerow(dict(base, **result))
                 del a
@@ -469,7 +503,7 @@ def run(arch, uri):
     save(meta, uri)
 
 
-def download():
+def download(confirm=False):
     from concurrent.futures import ThreadPoolExecutor
 
     def fetch(case):
@@ -498,15 +532,17 @@ def download():
         raise RuntimeError(f"unable to retrieve a verified input for {group}/{name}")
 
     with ThreadPoolExecutor(4) as executor:
-        list(executor.map(fetch, selected()))
+        list(executor.map(fetch, selected(confirm)))
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "download":
-        download()
+    if sys.argv[1] in ("download", "download-confirm"):
+        download(confirm=sys.argv[1] == "download-confirm")
     elif sys.argv[1] == "smoke":
         smoke()
-    elif sys.argv[1] == "binaries":
-        binary_info()
+    elif sys.argv[1] in ("binaries", "binary-current"):
+        binary_info(current_only=sys.argv[1] == "binary-current")
+    elif sys.argv[1] == "confirm":
+        run(*sys.argv[2:], confirm=True)
     else:
         run(*sys.argv[1:])
