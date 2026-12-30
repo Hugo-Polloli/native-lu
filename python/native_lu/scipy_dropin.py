@@ -353,9 +353,13 @@ class NativeSuperLU(_HandleOwner):
     ) -> Tuple[sp.csc_matrix, NDArray[Any]]:
         """Reverse-mode differentiation of `A x = b` reusing the cached LU factorization.
 
-        Returns `(grad_A, grad_b)` where `grad_A` is a `scipy.sparse.csc_matrix`
-        on `A`'s sparsity pattern. For complex systems, uses the Euclidean / PyTorch
-        Wirtinger convention (`grad_z = dL/d(Re z) + i * dL/d(Im z)`).
+        Returns `(grad_A, grad_b)` where `grad_A` is a canonical `scipy.sparse.csc_matrix`
+        (sorted row indices, duplicates summed) matching the canonicalized sparsity pattern
+        of `A`. If the original input contained duplicate or unsorted raw CSC slots and you
+        need per-raw-slot parameter gradients, use `NativeLuSolver.backward` / the C ABI
+        directly (which expands duplicates per raw slot) or index into the canonical `grad_A`.
+        For complex systems, uses the Euclidean / PyTorch Wirtinger convention
+        (`grad_z = dL/d(Re z) + i * dL/d(Im z)`).
         """
         if self.closed:
             raise RuntimeError("NativeSuperLU handle has already been closed")
