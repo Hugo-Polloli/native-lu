@@ -198,8 +198,9 @@ def audit(root=HERE, *, circuits=False):
     for key in ("rustc", "cargo"):
         check(builds["measured"][key] == builds["current"][key]
               and "x86_64-pc-windows-msvc" in builds["current"][key], "toolchain", key)
-    for b in builds.values():
-        check(b["version"] == "1.3.0-alpha.1" and b["simd"] == 2
+    for label, b in builds.items():
+        expected = "1.3.0-alpha.2" if label == "current" else "1.3.0-alpha.1"
+        check(b["version"] == expected and b["simd"] == 2
               and b["rustflags"] == "-D warnings"
               and b["command"] == ["cargo", "build", "--release", "--lib", "--offline", "--locked", "-j", "2"]
               and re.fullmatch(r"[a-f0-9]{64}", b["sha256"])

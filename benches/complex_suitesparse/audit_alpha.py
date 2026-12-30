@@ -117,7 +117,7 @@ def metadata(path, arch, reuse, *, confirm=False):
     required = {"current"} if confirm else {"current", "baseline", "baseline_fp32"}
     check(set(builds) == required, path, "binary list")
     for label, item in builds.items():
-        check(item["version"] == ("1.3.0-alpha.1" if label == "current" else "1.3.0")
+        check(item["version"] == (env["native_lu"] if label == "current" else "1.3.0")
               and item["simd"] == 2 and re.fullmatch(r"[a-f0-9]{64}", item["sha256"]),
               path, label, "version, SIMD or library digest")
     check(len({item["sha256"] for item in builds.values()}) == len(required),
@@ -136,7 +136,7 @@ def metadata(path, arch, reuse, *, confirm=False):
     check_mkl(env["mkl_smoke"], 8)
     check(env["repeats"] == 3 and env["timeout_s"] == TIMEOUT and env["gold"] == GOLD and
           env["version_timeout_s"] == (TIMEOUT if confirm else VERSION_TIMEOUT), path, "protocol")
-    check(env["native_lu"] == "1.3.0-alpha.1", path, "versions")
+    check(env["native_lu"] in ("1.3.0-alpha.1", "1.3.0-alpha.2"), path, "versions")
     if not confirm:
         check(env["baseline"] == "a0e182e" and env["baseline_fp32"] == "a0e182e without MXCSR guard",
               path, "versions")

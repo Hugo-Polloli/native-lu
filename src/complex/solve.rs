@@ -56,7 +56,7 @@ fn parallel_residual(
     t: bool,
     norm: &mut Option<f64>,
     pool: &DagPool,
-) -> (Vec<Z>, f64) {
+) -> (Vec<Z>, f64, f64) {
     let n = a.n();
     let count = pool
         .num_threads()
@@ -162,7 +162,7 @@ fn parallel_residual(
     finish_residual(r, x, b, an)
 }
 
-pub(super) fn residual(a: &Matrix, x: &[Z], b: &[Z], t: bool, an: f64) -> (Vec<Z>, f64) {
+pub(super) fn residual(a: &Matrix, x: &[Z], b: &[Z], t: bool, an: f64) -> (Vec<Z>, f64, f64) {
     let mut r = b.to_vec();
     let mut tail = vec![Z::ZERO; b.len()];
     for j in 0..a.n() {
@@ -179,10 +179,25 @@ pub(super) fn residual(a: &Matrix, x: &[Z], b: &[Z], t: bool, an: f64) -> (Vec<Z
     }
     finish_residual(r, x, b, an)
 }
-fn finish_residual(r: Vec<Z>, x: &[Z], b: &[Z], an: f64) -> (Vec<Z>, f64) {
+fn condition_bound(an: f64, xn: f64, bn: f64) -> f64 {
+    if bn == 0. {
+        return if xn == 0. { 0. } else { f64::INFINITY };
+    }
+    if !an.is_finite() || !xn.is_finite() || !bn.is_finite() {
+        return f64::INFINITY;
+    }
+    let prod = an * xn;
+    if prod.is_finite() {
+        prod / bn
+    } else {
+        (an / bn) * xn
+    }
+}
+fn finish_residual(r: Vec<Z>, x: &[Z], b: &[Z], an: f64) -> (Vec<Z>, f64, f64) {
     let (rn, xn, bn) = (inf(&r), inf(x), inf(b));
     let eta = crate::matrix::backward_error_ratio(rn, an, xn, bn);
-    (r, eta)
+    let sol_ratio = condition_bound(an, xn, bn);
+    (r, eta, sol_ratio)
 }
 fn rotate(c: f64, s: Z, u: Z, v: Z) -> (Z, Z) {
     (u * c + s * v, v * c - s.conj() * u)
@@ -282,6 +297,7 @@ struct Assessment {
     residual: Vec<Z>,
     alternative: Option<Vec<Z>>,
     eta: f64,
+    sol_ratio: f64,
     row: crate::refinement::RowError,
     attempts: usize,
 }
@@ -301,10 +317,10 @@ impl Assessment {
         x: &[Z],
         b: &[Z],
         t: bool,
-        result: (Vec<Z>, f64),
+        result: (Vec<Z>, f64, f64),
         opts: &crate::LuOptions,
     ) -> Self {
-        let (mut residual, eta) = result;
+        let (mut residual, eta, sol_ratio) = result;
         // Compensated products resolve row errors at the requested tolerance.
         let tol = opts.ir_tol;
         let mut alternative = None;
@@ -354,6 +370,7 @@ impl Assessment {
             residual,
             alternative,
             eta,
+            sol_ratio,
             row,
             attempts: 0,
         }
@@ -694,12 +711,15 @@ impl ComplexLuSolver {
                         best = candidate;
                     }
                 }
+                const FP32_SOL_RATIO_LIMIT: f64 = 1.0 / (f32::EPSILON as f64);
                 if self.stats.precision_used == crate::ActualPrecision::Fp32
-                    && best.row.relative > opts.ir_tol
+                    && (best.row.relative > opts.ir_tol
+                        || !best.sol_ratio.is_finite()
+                        || best.sol_ratio > FP32_SOL_RATIO_LIMIT)
                 {
                     return Err(LuError::NumericalBreakdown(format!(
-                        "complex FP32-IR stopped at row error {:e}",
-                        best.row.relative
+                        "complex FP32-IR exceeded FP32 resolution (row_err={:e}, sol_ratio={:e})",
+                        best.row.relative, best.sol_ratio
                     )));
                 }
                 let eta = best.eta;
@@ -752,10 +772,10 @@ mod tests {
         let pool = DagPool::new(2);
         for t in [false, true] {
             let norm = if t { a.one_norm() } else { a.inf_norm() };
-            let (r, eta) = residual(&a, &x, &b, t, norm);
+            let (r, eta, _) = residual(&a, &x, &b, t, norm);
             let mut cached = None;
             for _ in 0..2 {
-                let (actual, error) = parallel_residual(&a, &x, &b, t, &mut cached, &pool);
+                let (actual, error, _) = parallel_residual(&a, &x, &b, t, &mut cached, &pool);
                 assert_eq!(cached, Some(norm));
                 assert_eq!(error, eta);
                 assert_eq!(actual, r);

@@ -440,7 +440,7 @@ def environment(confirm=False):
     mode = "binary-current" if confirm else "binaries"
     builds = json.loads(sp.check_output([sys.executable, __file__, mode], text=True))
     for label, item in builds.items():
-        expected = "1.3.0-alpha.1" if label == "current" else "1.3.0"
+        expected = "1.3.0-alpha.2" if label == "current" else "1.3.0"
         if item["version"] != expected or item["simd"] != 2:
             raise RuntimeError(f"{label} version or SIMD mismatch {item}")
     test = sp.run([sys.executable, __file__, "smoke"], stderr=sp.STDOUT,
@@ -453,7 +453,7 @@ def environment(confirm=False):
                affinity=cpus, cpu_socket_core=topology, binaries=builds,
                python=sys.version, scipy=scipy.__version__,
                numpy=np.__version__, mkl_smoke=test.stdout, mtype=13, iparm=IPARM,
-               native_lu="1.3.0-alpha.1", baseline="a0e182e", mtype_real=11, repeats=REPEATS,
+               native_lu="1.3.0-alpha.2", baseline="a0e182e", mtype_real=11, repeats=REPEATS,
                baseline_fp32="a0e182e without MXCSR guard",
                source_sha256=Path("source.sha").read_text().split()[0], pardiso_noir_iparm={**IPARM, 7: 0},
                rustc=sp.check_output(["rustc", "-V"], text=True).strip(),

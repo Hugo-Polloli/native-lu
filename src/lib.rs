@@ -583,7 +583,7 @@ impl LuSolver {
         let mixed = current.is_mixed();
         let result = match current {
             SolverFactors::Hybrid(hf) => {
-                hybrid_refactor_held_values(values, analysis, hf, &self.options, pool)
+                hybrid_refactor_held_values(values, analysis, hf, &self.options, pool, true)
                     .map(|()| hf.stats().clone())
             }
             SolverFactors::Fp32 { factors, workspace } => {

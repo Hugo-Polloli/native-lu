@@ -85,6 +85,13 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --release --offline
 
+      - name: Check rank and pivot regressions with scalar kernels
+        if: matrix.label == 'ubuntu-x86-64'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          NATIVE_LU_FORCE_SCALAR: "1"
+        run: cargo test --release --offline --features bench-force-scalar --test complex_rank --test front_handoff
+
       - name: Run refactor example
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}

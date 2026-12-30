@@ -1968,6 +1968,15 @@ impl KluBlockFactors {
         } else {
             extracted_mut.refresh_values(a_values)?;
         }
+        self.refactor_extracted(opts, pool, ws)
+    }
+
+    pub(super) fn refactor_extracted(
+        &mut self,
+        opts: &LuOptions,
+        pool: &DagPool,
+        ws: &mut KluWorkspace,
+    ) -> Result<KluRefactorSummary, LuError> {
         self.usable = false;
 
         if self.blocks.len() != self.extracted.blocks.len()

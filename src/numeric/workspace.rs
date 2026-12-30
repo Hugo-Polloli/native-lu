@@ -719,10 +719,21 @@ impl LargeFrontPool {
 /// Delayed row and column identities are independent of that layout.
 #[derive(Debug)]
 pub(crate) struct ChildHandoff {
+    pub subtree_peak: f64,
+    pub update_bound: f64,
     pub delayed_rows: Vec<usize>,
     pub delayed_cols: Vec<usize>,
     pub dim: usize,
     pub data: ContributionData,
+}
+
+impl ChildHandoff {
+    pub fn view(&self) -> (&[f64], usize) {
+        match &self.data {
+            ContributionData::Packed(v) => (v, self.dim),
+            ContributionData::Direct { buf, ld, offset } => (&buf.as_slice()[*offset..], *ld),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -742,6 +753,7 @@ pub(crate) struct FrontWorkspace {
     pub(crate) map_buf: Vec<usize>,
     pub(crate) piv_buf: Vec<usize>,
     pub(crate) child_blocks: Vec<(usize, ChildHandoff)>,
+    pub(crate) assembly_lo: Vec<f64>,
     pub(crate) cb_freelist: Vec<Vec<f64>>,
     pub(crate) soft_retain_bytes: usize,
     pub(crate) oversized_idle_fronts: usize,
@@ -762,6 +774,7 @@ impl FrontWorkspace {
             map_buf: Vec::new(),
             piv_buf: Vec::new(),
             child_blocks: Vec::new(),
+            assembly_lo: Vec::new(),
             cb_freelist: Vec::with_capacity(TLS_CB_FREELIST_CAP),
             soft_retain_bytes,
             oversized_idle_fronts: 0,

@@ -4,7 +4,8 @@
 //! may meet at one pivot. Left-to-right summation can manufacture a pivot
 //! larger than the rank threshold even in double precision. Keep a second
 //! word for each touched row, and round once per destination entry. Each
-//! worker needs one column of scratch, independent of the number of children.
+//! worker needs one column of scratch for large fronts. Small real fronts
+//! reuse a bounded slab instead of constructing inverse column maps.
 use crate::parallel::{DagPool, for_chunks_mut};
 use std::borrow::Cow;
 use std::ops::{Add, Sub};
@@ -219,6 +220,130 @@ impl<'a, T> Block<'a, T> {
         };
         Self { ids, data, stride }
     }
+}
+
+// Real FP64 updates can use the destination itself for the high word.
+// Reuse a small slab for short joins. At large separators retain just
+// one column per worker and split work by destination column.
+pub(super) fn accumulate_real<'a>(
+    dst: &mut [f64],
+    ld: usize,
+    n: usize,
+    blocks: impl Iterator<Item = Block<'a, f64>>,
+    pool: Option<&DagPool>,
+    scratch: &mut Vec<f64>,
+    own: usize,
+) {
+    if n <= 256 {
+        scratch.resize(n * n, 0.);
+        for Block { ids, data, stride } in blocks {
+            for (j, &c) in ids.iter().enumerate() {
+                let hi = &mut dst[c * ld..c * ld + n];
+                let lo = &mut scratch[c * n..(c + 1) * n];
+                for (&r, &v) in ids.iter().zip(&data[j * stride..j * stride + ids.len()]) {
+                    add_term(&mut hi[r], &mut lo[r], v);
+                }
+            }
+        }
+        for (hi, lo) in dst.chunks_mut(ld).zip(scratch.chunks_exact_mut(n)) {
+            for (a, b) in hi.iter_mut().zip(lo) {
+                *a += *b;
+                *b = 0.;
+            }
+        }
+        return;
+    }
+
+    // Initialize the trailing block one column at a time, keeping that
+    // column hot while siblings contribute in their original order.
+    use super::multifrontal::{MapSeg, RelMapPlan};
+    let blocks: Vec<_> = blocks.collect();
+    let mut offsets = vec![0usize; n + 1];
+    let mut runs = Vec::with_capacity(blocks.len());
+    for block in &blocks {
+        let ids = &block.ids;
+        for &c in ids.iter() {
+            offsets[c + 1] += 1;
+        }
+        let plan = RelMapPlan::build(ids);
+        runs.push(if plan.all_contiguous && !ids.is_empty() {
+            vec![MapSeg::Contiguous {
+                src_start: 0,
+                dst_start: ids[0],
+                len: ids.len(),
+            }]
+        } else {
+            plan.segments().to_vec()
+        });
+    }
+    for j in 0..n {
+        offsets[j + 1] += offsets[j];
+    }
+    let mut incoming = vec![(0, 0); offsets[n]];
+    for (b, block) in blocks.iter().enumerate().rev() {
+        for (j, &c) in block.ids.iter().enumerate() {
+            offsets[c + 1] -= 1;
+            incoming[offsets[c + 1]] = (b, j);
+        }
+    }
+    offsets.rotate_left(1);
+    offsets[n] = incoming.len();
+    columns(dst, ld, n, pool, |off, part| {
+        let mut lo = vec![0.; n];
+        for (j, target) in part.chunks_mut(ld).enumerate() {
+            let col = off / ld + j;
+            if col >= own {
+                target[own..n].fill(0.);
+            }
+            let sources = &incoming[offsets[col]..offsets[col + 1]];
+            let track = sources.len() > 1;
+            for &(b, c) in sources {
+                let Block { ids, data, stride } = &blocks[b];
+                let src = &data[c * stride..c * stride + ids.len()];
+                for &seg in &runs[b] {
+                    match seg {
+                        MapSeg::Contiguous {
+                            src_start,
+                            dst_start,
+                            len,
+                        } => {
+                            let input = &src[src_start..src_start + len];
+                            let out = &mut target[dst_start..dst_start + len];
+                            if track {
+                                let loss = &mut lo[dst_start..dst_start + len];
+                                for ((a, b), &v) in out.iter_mut().zip(loss).zip(input) {
+                                    add_term(a, b, v);
+                                }
+                            } else {
+                                for (a, &v) in out.iter_mut().zip(input) {
+                                    *a += v;
+                                }
+                            }
+                        }
+                        MapSeg::Gapped { src_start, len } => {
+                            let rows = &ids[src_start..src_start + len];
+                            let input = &src[src_start..src_start + len];
+                            if track {
+                                for (&row, &v) in rows.iter().zip(input) {
+                                    add_term(&mut target[row], &mut lo[row], v);
+                                }
+                            } else {
+                                for (&row, &v) in rows.iter().zip(input) {
+                                    target[row] += v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if track {
+                for (a, b) in target.iter_mut().zip(&mut lo) {
+                    *a += *b;
+                    *b = 0.;
+                }
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -603,6 +728,36 @@ mod tests {
             let a = [u, 0., large, 0., u, -large, u, u, 6e-5];
             assert!(!g.weak(&a, 3, &[0, 1, 2], 2, false, s, f32::abs));
             assert!(g.weak(&[6e-5 * u], 1, &[2], 1, false, s, f32::abs));
+        }
+    }
+
+    #[test]
+    fn real_sibling_sums_preserve_cancellation_across_the_scratch_cutoff() {
+        let pool = DagPool::new(2);
+        let mut scratch = vec![];
+        for n in [256, 257, 12] {
+            let ld = n + 3;
+            let mut dst = vec![0.5; ld * n];
+            let terms = [2f64.powi(58), 1., -2f64.powi(58)];
+            let ids = [0, n - 4];
+            let data = terms.map(|t| [t, t, t, f64::NAN, t, t, t, f64::NAN, t, t, t]);
+            // Each delayed column has a single owner. The two original
+            // columns receive all three terms. Padding must stay untouched.
+            let blocks = data
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Block::new(&ids, a, 4, 1, 3, i + 1, 1));
+            accumulate_real(&mut dst, ld, n, blocks, Some(&pool), &mut scratch, n);
+            for c in [0, n - 1] {
+                for r in [0, n - 1] {
+                    assert_eq!(dst[c * ld + r], 1.5);
+                }
+                for (j, t) in terms.iter().enumerate() {
+                    assert_eq!(dst[(j + 1) * ld + c], 0.5 + t);
+                    assert_eq!(dst[c * ld + j + 1], 0.5 + t);
+                }
+                assert_eq!(dst[c * ld + n], 0.5);
+            }
         }
     }
 

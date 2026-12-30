@@ -31,7 +31,7 @@ def fixture(circuits, root):
                        source_sha256=hashlib.sha256(revision.encode()).hexdigest(),
                        sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         path.with_suffix(".build.json").write_text(json.dumps(receipt))
-        builds[key] = dict(receipt, version="1.3.0-alpha.1", simd=2)
+        builds[key] = dict(receipt, version="1.3.0-alpha.2" if key == "current" else "1.3.0-alpha.1", simd=2)
     env = dict(cpu="AMD Ryzen 7 9800X3D", os="Windows", core_masks=[3 << (2*i) for i in range(8)],
                cpus=cpus, builds=builds, solvers=schedule, variables=driver.limits(cpus),
                timeout_s=60 if circuits else 120, repeats=3)

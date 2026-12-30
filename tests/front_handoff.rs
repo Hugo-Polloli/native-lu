@@ -543,6 +543,35 @@ fn opposite_growth(off_diagonal: bool, large_leading: bool) {
 }
 
 #[test]
+fn inaccurate_inverse_columns_keep_the_first_factorization() {
+    // A small first pivot grows the second front by 1e9 even though
+    // cond_2(A) is about five. The full-threshold retry would delay
+    // column zero. Check that this witness distinguishes both paths.
+    let a = CscMatrix::new(
+        4,
+        4,
+        vec![0, 3, 5, 8, 10],
+        vec![0, 1, 2, 0, 1, 0, 2, 3, 2, 3],
+        vec![1e-9, 1., 1., 1., 1., 1., 2., 1., 1., 4.],
+    )
+    .unwrap();
+    let mut opts = options(PrecisionMode::Fp64);
+    opts.pivot_tol = 1.;
+    let strong = LuSolver::analyze_and_factor(&a, opts.clone()).unwrap();
+    assert_eq!(strong.stats().delayed_pivots, 1);
+    opts.pivot_tol = 1e-11;
+    let mut solver = LuSolver::analyze_and_factor(&a, opts).unwrap();
+    for factor in 0..2 {
+        if factor != 0 {
+            solver.refactor_values(&a.values).unwrap();
+        }
+        assert_eq!(solver.stats().delayed_pivots, 0);
+        let x = solver.solve(&[2. + 1e-9, 2., 4., 5.]).unwrap();
+        assert!(x.iter().all(|v| (v - 1.).abs() < 1e-11));
+    }
+}
+
+#[test]
 fn single_child_growth_cannot_certify_dependent_columns() {
     // The second separator column is exactly 3/4 of its predecessor.
     // Successively longer chains amplify both f32 and f64 roundoff.

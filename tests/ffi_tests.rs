@@ -450,7 +450,7 @@ sys.path.insert(0, os.path.abspath("python"))
 from native_lu import _ffi
 
 # 0. Stdlib-only ctypes C-ABI smoke test (runs even on bare CI runners without numpy/scipy)
-assert _ffi.version() == "1.3.0-alpha.1"
+assert _ffi.version() == "1.3.0-alpha.2"
 assert _ffi.simd_level() in ("scalar", "avx2", "avx512", "neon")
 
 # 3x3 unsymmetric matrix with a zero diagonal:

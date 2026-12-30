@@ -2,7 +2,14 @@
 
 All notable changes to `native-lu` are documented in this file.
 
-## [1.3.0-alpha.1] - Unreleased
+## [1.3.0-alpha.2] - Unreleased
+
+- Refine inaccurate inverse columns with the existing factors before retrying with stronger pivoting. Bound real panel growth along the assembly tree and reuse compensation storage for small sibling joins.
+- Check entrywise cancellation in complex dense and sparse block factors. Equilibrate dense block columns as well as rows.
+- Retry suspect complex single-precision factors in double precision. Check the solution growth using the residual norms. Extend inverse checks to larger complex FP64 fronts when their factorization work covers the cost of the probe.
+- Compare AMD and nested dissection on medium high-degree graphs in Auto ordering. Run smaller real elimination trees in parallel and share unchanged block data during numerical refactorization.
+
+## [1.3.0-alpha.1]
 
 - Added complex128 CSC factorization, numerical refactorization, normal, transpose and adjoint solves in Rust, C and Python. The CLI accepts complex coordinate Matrix Market files.
 - Added blocked complex panels, parallel triangular solves and an AVX-512 1m update. Complex solves process blocks of four or eight right-hand sides and refine each column against the original matrix.
@@ -28,7 +35,7 @@ All notable changes to `native-lu` are documented in this file.
 - Protected each Python solver from concurrent close or replacement during a call. A native owner cannot be copied or reentered through an array conversion. Fixed shifted, overlapping output in real transpose batches. A failed batch leaves the output intact. Python checks integer options, the transpose flag and the signed 32-bit right-hand side count before dispatch. Empty batches require factored handles.
 - Rejected use of poisoned real C handles after a caught panic. Complex handle cleanup preserves the preceding diagnostic. The real vector solve borrows the two existing scratch buffers throughout the call.
 - Read the archive version from `Cargo.toml` by default, included wheel tooling and the paired benchmark files in source packages, and added `--checksums-only` to refresh the root manifest without a ZIP.
-- Added independent refactor checks on 164 real and 23 complex matrices. The [paired SuiteSparse benchmarks](benches/complex_suitesparse/) cover cold solves, refactors and multiple right-hand sides against `a0e182e` and external solvers.
+- Added independent refactor checks on 164 real and 23 complex matrices. The [paired SuiteSparse benchmarks](benches/complex_suitesparse/) at `fd8049d` cover cold solves, refactors and multiple right-hand sides against `a0e182e` and external solvers.
 
 ## [1.2.0] - 2026-12-28
 

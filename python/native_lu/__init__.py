@@ -1,6 +1,6 @@
 """`native-lu`: Pure-Rust, AVX-512 + multi-threaded general unsymmetric sparse LU solver."""
 
-__version__ = "1.3.0a1"
+__version__ = "1.3.0a2"
 
 from ._ffi import (
     NATIVE_LU_ERR_INVALID_ARGS,

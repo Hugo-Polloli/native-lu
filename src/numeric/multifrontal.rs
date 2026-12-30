@@ -50,9 +50,9 @@ use crate::types::{
 // Tuning Constants & Thresholds
 // ============================================================================
 
-/// Small-matrix 1T gate: below 1.0e7 symbolic FLOPs, run postorder inline sequentially
+/// Small-matrix 1T gate: below 2.0e6 symbolic FLOPs, run postorder inline sequentially
 /// with zero thread-pool wake/join latency.
-pub const SMALL_MATRIX_1T_FLOP_THRESHOLD: f64 = 1.0e7;
+pub const SMALL_MATRIX_1T_FLOP_THRESHOLD: f64 = 2.0e6;
 
 /// Minimum root front dimension to defer to the caller thread for full top-level parallelism.
 pub const INTRA_FRONT_PAR_THRESHOLD: usize = 128;
@@ -1400,7 +1400,7 @@ pub fn factor_multifrontal_with_workspace(
         mc64_scaled,
         pool,
         ws,
-        false,
+        true,
     );
     ws.perm_map = Some(perm_map);
     res
@@ -2015,7 +2015,8 @@ fn factor_multifrontal_core(
         stats,
         solve_sched,
     };
-    if opts.small_pivot_tol == 0. {
+    if opts.small_pivot_tol == 0. && (peak.value() > 0. || super::rank::probe_small_system(opts, n))
+    {
         let diag = factors.fronts.iter().flat_map(|f| {
             (0..f.k_elim).map(move |j| {
                 let r = f.front_rows[j];
@@ -2135,7 +2136,7 @@ fn factor_multifrontal_core(
             }
         }
         if super::rank::probe_small_system(opts, n) {
-            super::rank::check_inverse(n, scale_ref, false, apply, entries)?;
+            super::rank::check_inverse(n, scale_ref, apply, entries)?;
         }
     }
     factors.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -2226,6 +2227,8 @@ fn factor_supernode(
     // failure must not retain child slabs in the worker workspace.
     let mut child_blocks = std::mem::take(&mut fws.child_blocks);
     debug_assert!(child_blocks.is_empty());
+    let mut subtree_peak = 1.0f64;
+    let mut update_bound = scale_ref;
     let mut num_child_delayed = 0usize;
     let mut all_fast_path = true;
 
@@ -2237,6 +2240,8 @@ fn factor_supernode(
                 all_fast_path = false;
                 num_child_delayed += cb.delayed_rows.len();
             }
+            subtree_peak = subtree_peak.max(cb.subtree_peak);
+            update_bound += cb.update_bound;
             child_blocks.push((c, cb));
         }
     }
@@ -2298,12 +2303,10 @@ fn factor_supernode(
     let many = assembly::compensated(child_blocks.len(), n_f, opts.pivot_tol)
         || child_blocks.len() >= 2
             && child_blocks.iter().any(|(child, cb)| {
-                let (data, stride) = match &cb.data {
-                    ContributionData::Packed(v) => (v.as_slice(), cb.dim),
-                    ContributionData::Direct { buf, ld, offset } => {
-                        (&buf.as_slice()[*offset..], *ld)
-                    }
-                };
+                if input_columns.is_none() && cb.update_bound * f64::EPSILON.sqrt() <= scale_ref {
+                    return false;
+                }
+                let (data, stride) = cb.view();
                 assembly::update_growth(
                     data,
                     stride,
@@ -2321,6 +2324,7 @@ fn factor_supernode(
                 && matches!(cb.data, ContributionData::Direct { .. })
                 && sym.rel_map_of(*child).iter().copied().eq(0..m_f)
         });
+    let by_column = n_f > 256 && many;
     if adopt {
         let (_, cb) = child_blocks.remove(0);
         let ContributionData::Direct {
@@ -2354,7 +2358,17 @@ fn factor_supernode(
     } else {
         let fresh = fws.prepare_front(ld, n_f, max_front_bytes, large_front_pool)?;
         if !fresh {
-            zero_rect_par(fws.front.as_mut_slice(), ld, m_f, n_f, dispatch);
+            let front = fws.front.as_mut_slice();
+            if by_column {
+                // Original entries occupy only the leading rows and
+                // columns. The column assembly clears the trailing block.
+                front[..base_k * ld].fill(0.);
+                for col in front[base_k * ld..n_f * ld].chunks_exact_mut(ld) {
+                    col[..base_k].fill(0.);
+                }
+            } else {
+                zero_rect_par(front, ld, m_f, n_f, dispatch);
+            }
         }
     }
 
@@ -2419,12 +2433,7 @@ fn factor_supernode(
     {
         if many {
             let blocks = child_blocks.iter().enumerate().map(|(i, (child, cb))| {
-                let (data, stride) = match &cb.data {
-                    ContributionData::Packed(data) => (data.as_slice(), cb.dim),
-                    ContributionData::Direct { buf, ld, offset } => {
-                        (&buf.as_slice()[*offset..], *ld)
-                    }
-                };
+                let (data, stride) = cb.view();
                 let offset = fws.child_delayed_offsets.get(i).copied().unwrap_or(base_k);
                 assembly::Block::new(
                     sym.rel_map_of(*child),
@@ -2436,16 +2445,18 @@ fn factor_supernode(
                     cb.delayed_rows.len(),
                 )
             });
-            assembly::accumulate(
-                &mut fws.front.as_mut_slice()[front_offset..],
+            let dst = &mut fws.front.as_mut_slice()[front_offset..];
+            let pool = dispatch
+                .filter(|d| d.should_parallelize(n_f, PAR_CB_THRESHOLD))
+                .map(ParDispatch::pool);
+            assembly::accumulate_real(
+                dst,
                 front_ld,
                 n_f,
                 blocks,
-                dispatch.map(ParDispatch::pool),
-                false,
-                |v| v,
-                |v| v,
-                |v| v,
+                pool,
+                &mut fws.assembly_lo,
+                base_k,
             );
             for (_, cb) in child_blocks.drain(..) {
                 match cb.data {
@@ -2560,12 +2571,14 @@ fn factor_supernode(
         )));
     }
 
+    let mut min_pivot = f64::INFINITY;
     // Check finite diagonal pivots on eliminated columns (fast O(k_elim) guard) and reject
     // machine-noise zero pivots under strict singular mode (`small_pivot_tol == 0.0`).
     {
         let front = &fws.front.as_slice()[front_offset..];
         for j in 0..k_elim {
             let d = front[j * front_ld + j];
+            min_pivot = min_pivot.min(d.abs());
             if !d.is_finite() {
                 return Err(LuError::NumericalBreakdown(format!(
                     "non-finite pivot {d} at supernode {s} col {j}"
@@ -2596,8 +2609,7 @@ fn factor_supernode(
     //    reusing prior `FrontLuData` Vec capacities across `refactor_values()`.
     let mut lu_panel = std::mem::take(&mut front_slot.lu_panel);
     let mut u12 = std::mem::take(&mut front_slot.u12);
-    extract_lu_panels_into_par(
-        peak,
+    let panel_peak = extract_lu_panels_into_par(
         &fws.front.as_slice()[front_offset..],
         front_ld,
         m_f,
@@ -2607,6 +2619,20 @@ fn factor_supernode(
         &mut lu_panel,
         &mut u12,
     )?;
+
+    // Only descendants can contribute to a pivot. Propagate a bound
+    // with the update instead of letting growth in unrelated subtrees
+    // trigger a full scan of all saved panels.
+    subtree_peak = subtree_peak.max(panel_peak);
+    if input_columns.is_some()
+        || !subtree_peak.is_finite()
+        || min_pivot
+            <= (subtree_peak / scale_ref).max(1.)
+                * super::rank::growth_cutoff(base_pivot_tol, sym.n)
+                * scale_ref
+    {
+        peak.include(subtree_peak);
+    }
 
     // 8. Pass trailing `(m_f - k_elim) x (n_f - k_elim)` contribution block to parent.
     let num_delayed = k_f - k_elim;
@@ -2640,6 +2666,12 @@ fn factor_supernode(
             ContributionData::Packed(cb_data)
         };
         let cb = ChildHandoff {
+            // At most k products per trailing entry. The bound also
+            // includes every input and sibling contribution, even ones
+            // outside this column. Allow for rounding in the sum.
+            update_bound: (update_bound + k_elim as f64 * panel_peak)
+                * (1. + 8. * f64::EPSILON * (children.len() + k_elim + 1) as f64),
+            subtree_peak,
             delayed_rows: front_rows[k_elim..k_f].to_vec(),
             delayed_cols: front_cols[k_elim..k_f].to_vec(),
             dim: m_cb,
@@ -3264,10 +3296,9 @@ fn copy_factor_columns(
     cols: usize,
     dispatch: Option<ParDispatch<'_>>,
     dst: &mut Vec<f64>,
-    exposure: &super::rank::Peak,
-) -> Result<(), LuError> {
+) -> Result<u64, LuError> {
     if rows == 0 || cols == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let len = rows
         .checked_mul(cols)
@@ -3287,27 +3318,30 @@ fn copy_factor_columns(
             }
             bits = bits.max(hi);
         }
-        exposure.include(f64::from_bits(bits));
+        bits
     };
-    if let Some(d) = dispatch.filter(|d| d.should_parallelize(cols, PAR_CB_THRESHOLD)) {
+    let peak = if let Some(d) = dispatch.filter(|d| d.should_parallelize(cols, PAR_CB_THRESHOLD)) {
         let width = cols.div_ceil(d.num_threads() * 4);
-        crate::parallel::for_chunks_mut(d.pool(), spare, width * rows, save);
+        let exposure = super::rank::Peak::default();
+        crate::parallel::for_chunks_mut(d.pool(), spare, width * rows, |off, part| {
+            exposure.include(f64::from_bits(save(off, part)));
+        });
+        exposure.value().to_bits()
     } else {
-        save(0, spare);
-    }
+        save(0, spare)
+    };
     // SAFETY: all chunks are whole columns, the validated source covers
     // every element, and for_chunks_mut has joined every writer.
     unsafe {
         dst.set_len(len);
     }
-    Ok(())
+    Ok(peak)
 }
 
 /// Extract compact `lu_panel` (`m_f x k_elim`) and `u12` (`k_elim x (n_f - k_elim)`) reusing
 /// recycled `Vec<f64>` capacities across `refactor_values()`.
 #[allow(clippy::too_many_arguments)]
 fn extract_lu_panels_into_par(
-    peak: &super::rank::Peak,
     front: &[f64],
     ld: usize,
     m_f: usize,
@@ -3316,7 +3350,7 @@ fn extract_lu_panels_into_par(
     dispatch: Option<ParDispatch<'_>>,
     lu_panel: &mut Vec<f64>,
     u12: &mut Vec<f64>,
-) -> Result<(), LuError> {
+) -> Result<f64, LuError> {
     let lu_len = m_f * k_elim;
     let n_rem = n_f - k_elim;
     let u12_len = k_elim * n_rem;
@@ -3341,26 +3375,37 @@ fn extract_lu_panels_into_par(
         })?;
     }
 
-    let local = super::rank::Peak::default();
-    copy_factor_columns(front, ld, m_f, k_elim, dispatch, lu_panel, &local)?;
+    let mut bits = copy_factor_columns(front, ld, m_f, k_elim, dispatch, lu_panel)?;
     if k_elim > 0 && n_rem > 0 {
-        copy_factor_columns(
+        bits = bits.max(copy_factor_columns(
             &front[k_elim * ld..],
             ld,
             k_elim,
             n_rem,
             dispatch,
             u12,
-            &local,
-        )?;
+        )?);
     }
-    let top = local.value();
+    let top = f64::from_bits(bits);
     if !top.is_finite() {
         return Err(LuError::NumericalBreakdown("nonfinite factor panel".into()));
     }
     let ceiling = top.max(1.);
-    peak.include(ceiling * ceiling);
-    Ok(())
+    // Only the strictly lower triangle contains multipliers. On panels
+    // with large upper entries, a second look at this narrow slice avoids
+    // a much larger scan of the trailing matrix and unrelated panels.
+    let multiplier = if ceiling > 256. {
+        let mut bits = 1f64.to_bits();
+        for (j, col) in lu_panel.chunks_exact(m_f).enumerate() {
+            for &x in &col[j + 1..] {
+                bits = bits.max(x.abs().to_bits());
+            }
+        }
+        f64::from_bits(bits)
+    } else {
+        ceiling
+    };
+    Ok(ceiling * multiplier)
 }
 
 #[inline]
@@ -5046,7 +5091,7 @@ pub(crate) fn hybrid_factor_with_mixed_block(
                     analysis.mc64_scaled,
                     pool,
                     &mut workspace,
-                    false,
+                    true,
                 )?
             } else {
                 factor_multifrontal_with_workspace(
@@ -5127,7 +5172,8 @@ pub fn hybrid_refactor_values(
 ) -> Result<(), LuError> {
     opts.validate()?;
     check_analysis(analysis, None)?;
-    hybrid_refactor_held_values(raw_values, analysis, factors, opts, pool)
+    validate_finite_values(raw_values)?;
+    hybrid_refactor_held_values(raw_values, analysis, factors, opts, pool, false)
 }
 
 // LuSolver keeps its analysis private and unchanged across values-only calls.
@@ -5137,6 +5183,7 @@ pub(crate) fn hybrid_refactor_held_values(
     factors: &mut HybridFactors,
     opts: &LuOptions,
     pool: &DagPool,
+    private_plan: bool,
 ) -> Result<(), LuError> {
     let t0 = Instant::now();
     if raw_values.len() != analysis.nnz_a {
@@ -5146,8 +5193,6 @@ pub(crate) fn hybrid_refactor_held_values(
             analysis.nnz_a
         )));
     }
-    validate_finite_values(raw_values)?;
-
     match (factors, &analysis.plan) {
         (
             HybridFactors::BtfKlu {
@@ -5155,9 +5200,19 @@ pub(crate) fn hybrid_refactor_held_values(
                 workspace: klu_ws,
                 ..
             },
-            HybridPlan::BtfKlu { .. },
+            HybridPlan::BtfKlu { plan, .. },
         ) => {
-            let _summary = klu_fac.refactor_values(raw_values, opts, pool, klu_ws)?;
+            // As on initial factorization, an unchanged private plan can
+            // share the block values. Always rebuild the numeric factors.
+            if private_plan
+                && std::sync::Arc::ptr_eq(&klu_fac.extracted, &plan.extracted)
+                && !plan.source_values.is_empty()
+                && plan.source_values == raw_values
+            {
+                klu_fac.refactor_extracted(opts, pool, klu_ws)?;
+            } else {
+                klu_fac.refactor_values(raw_values, opts, pool, klu_ws)?;
+            }
             klu_fac.stats.analyze_ms = analysis.analyze_ms;
             klu_fac.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
             Ok(())
@@ -5196,7 +5251,7 @@ pub(crate) fn hybrid_refactor_held_values(
                     analysis.mc64_scaled,
                     pool,
                     mf_ws,
-                    false,
+                    true,
                 )?
             } else {
                 refactor_multifrontal_values(
@@ -5267,29 +5322,26 @@ mod tests {
         a[130 * ld + 7] = -512.;
         let mut b = Vec::with_capacity(rows * cols);
         for dispatch in [None, Some(ParDispatch::TopLevel(&pool))] {
-            let peak = crate::numeric::rank::Peak::default();
             b.clear();
-            copy_factor_columns(&a, ld, rows, cols, dispatch, &mut b, &peak).unwrap();
-            assert_eq!(peak.value(), 512.);
+            let peak = copy_factor_columns(&a, ld, rows, cols, dispatch, &mut b).unwrap();
+            assert_eq!(f64::from_bits(peak), 512.);
             for j in 0..cols {
                 assert_eq!(&b[j * rows..(j + 1) * rows], &a[j * ld..j * ld + rows]);
             }
         }
-        let peak = crate::numeric::rank::Peak::default();
         for bad in [f64::INFINITY, f64::NAN] {
             a[130 * ld + 7] = bad;
             b.clear();
-            copy_factor_columns(
+            let peak = copy_factor_columns(
                 &a,
                 ld,
                 rows,
                 cols,
                 Some(ParDispatch::TopLevel(&pool)),
                 &mut b,
-                &peak,
             )
             .unwrap();
-            assert!(!peak.value().is_finite());
+            assert!(!f64::from_bits(peak).is_finite());
         }
     }
 

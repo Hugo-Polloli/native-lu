@@ -242,7 +242,9 @@ pub(crate) fn compute_ordering_for_analysis(
             } else if (n >= 8_000
                 && (8.0..=128.0).contains(&avg_deg_sym)
                 && !(is_hub_irregular && avg_deg_sym <= 12.0))
-                || (n >= 4_000 && (18.0..=128.0).contains(&avg_deg_sym))
+                || (n >= 4_000
+                    && equation_groups.is_some()
+                    && (18.0..=128.0).contains(&avg_deg_sym))
                 || (n >= 8_000 && (3.5..8.0).contains(&avg_deg_sym) && is_regular_mesh)
             {
                 // Large 2D/3D CFD, TCAD, chemical, electromagnetics, and structural meshes:
@@ -340,10 +342,14 @@ pub(crate) fn compute_ordering_for_analysis(
                     }
                     (perm, OrderingStrategy::NestedDissection)
                 }
-            } else if n >= 8_000
-                && ((2.5..8.0).contains(&avg_deg_sym)
-                    || (is_hub_irregular && (8.0..=12.0).contains(&avg_deg_sym)))
+            } else if ((4_000..8_000).contains(&n) && (18.0..=128.0).contains(&avg_deg_sym))
+                || (n >= 8_000
+                    && ((2.5..8.0).contains(&avg_deg_sym)
+                        || (is_hub_irregular && (8.0..=12.0).contains(&avg_deg_sym))))
             {
+                // Medium, high-degree graphs can have wide separators
+                // with expensive sibling joins. Compare symbolic fill and
+                // work before committing to nested dissection.
                 // Irregular / hub-bearing large sparse graphs (circuits/power/chem networks like
                 // dc1, trans4, scircuit, bayer01, hvdc1, circuit_4, rajat29): probe fast AMD first;
                 // keep AMD whenever storage and work stay compact (`nnz_l <= 40 * n` and

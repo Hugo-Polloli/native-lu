@@ -194,6 +194,12 @@ struct Candidate {
 
 pub(crate) struct Candidates([Option<Candidate>; 2]);
 
+pub(super) fn growth_cutoff(pivot_tol: f64, n: usize) -> f64 {
+    let tol = pivot_tol.max(f64::EPSILON);
+    let second = if n <= PROBE_LIMIT { tol.min(0.5) } else { 0.5 };
+    (1024. * f64::EPSILON / tol / second).min(1e-3)
+}
+
 impl Candidates {
     pub(crate) fn weakest(
         diagonals: impl Iterator<Item = (usize, usize, f64, f64)> + Clone,
@@ -210,13 +216,7 @@ impl Candidates {
         // A cancelled entry may be carried past another threshold
         // pivot before reaching the diagonal. Reserve that additional
         // amplification in the screening bound.
-        let tol = pivot_tol.max(f64::EPSILON);
-        let second = if pc.len() <= PROBE_LIMIT {
-            tol.min(0.5)
-        } else {
-            0.5
-        };
-        let cutoff = (1024. * f64::EPSILON / tol / second).min(1e-3);
+        let cutoff = growth_cutoff(pivot_tol, pc.len());
         // Use the same multiplication order as the precise test. All
         // factors are nonnegative. An infinite bound forces the exact
         // pass, including cases with extreme uniform input scales.
@@ -276,7 +276,13 @@ impl Candidates {
             let Some(pivot) = self.0[i] else {
                 return Ok((false, None));
             };
-            pivot.check(n, line_scale(pivot.row, pivot.col), &solve, entries.clone())
+            pivot.check(
+                n,
+                line_scale(pivot.row, pivot.col),
+                &solve,
+                entries.clone(),
+                pool,
+            )
         };
         if let Some(p) = pool.filter(|p| p.num_threads() > 1 && n >= 4096 && self.0[1].is_some()) {
             crate::parallel::for_chunks_mut(p, &mut results, 1, |i, target| target[0] = assess(i));
@@ -314,11 +320,19 @@ pub(crate) trait Scalar:
     + From<f64>
     + Into<Z>
     + std::ops::Mul<Output = Self>
+    + std::ops::SubAssign
     + std::ops::AddAssign
 {
 }
 impl Scalar for f64 {}
 impl Scalar for Z {}
+
+struct Projection<T> {
+    sum: Z,
+    scale: f64,
+    // Ax - b and A^T y - c, saved only when a correction is needed.
+    residuals: Option<[Vec<T>; 2]>,
+}
 
 fn project<T: Scalar, const VERIFY: bool>(
     x: &[T],
@@ -327,7 +341,7 @@ fn project<T: Scalar, const VERIFY: bool>(
     c: usize,
     unit: f64,
     entries: impl Iterator<Item = (usize, usize, T)>,
-) -> (Z, f64, bool) {
+) -> Projection<T> {
     let mut res = vec![(T::default(), 0.); if VERIFY { x.len() } else { 0 }];
     let mut tr = res.clone();
     if VERIFY {
@@ -370,7 +384,13 @@ fn project<T: Scalar, const VERIFY: bool>(
         }
         residual > 1e-10 * magnitude + f64::MIN_POSITIVE * 1e6
     };
-    (sum, scale, VERIFY && (inaccurate(&res) || inaccurate(&tr)))
+    let residuals = (VERIFY && (inaccurate(&res) || inaccurate(&tr)))
+        .then(|| [res, tr].map(|v| v.into_iter().map(|(r, _)| r).collect()));
+    Projection {
+        sum,
+        scale,
+        residuals,
+    }
 }
 
 // Two nearly cancelled pivots can share a regular component. If both
@@ -455,8 +475,9 @@ impl Candidate {
         self,
         n: usize,
         line_scale: f64,
-        solve: impl Fn(&[T], bool) -> Result<Vec<T>, LuError>,
+        solve: impl Fn(&[T], bool) -> Result<Vec<T>, LuError> + Sync,
         entries: impl Iterator<Item = (usize, usize, T)> + Clone,
+        pool: Option<&crate::parallel::DagPool>,
     ) -> Result<(bool, Option<Probe<T>>), LuError> {
         // Scale both right-hand sides by a binary approximation to
         // sqrt(min(row_max, col_max)) in *original* coordinates. Then
@@ -464,66 +485,99 @@ impl Candidate {
         // inverse vectors has moderate magnitude. The anchors in the
         // bilinear identity must carry the same factor.
         let unit = probe_scale(line_scale);
-        let mut b = vec![T::default(); n];
-        b[self.row] = T::from(unit);
-        let x = solve(&b, false)?;
-        b[self.row] = T::default();
-        b[self.col] = T::from(unit);
-        let y = solve(&b, true)?;
-        if x.iter().chain(&y).any(|&v| !v.into().is_finite()) {
-            return Ok((self.high_growth, None));
-        }
-        let xc: Z = Into::<Z>::into(x[self.col]) * unit;
-        let yr: Z = Into::<Z>::into(y[self.row]) * unit;
-        let anchor = xc.maxabs().min(yr.maxabs());
-        let disagree = !anchor.is_normal() || (xc - yr).maxabs() > 1e-5 * anchor;
-        if disagree && !self.high_growth {
-            return Ok((false, None));
-        }
-        let (sum, scale, mut retry) = if self.high_growth {
-            project::<T, true>(&x, &y, self.row, self.col, unit, entries.clone())
+        // Each candidate has two independent directions. Real triangular
+        // solves run serially, so a four-worker pool can serve both pairs.
+        let (mut x, mut y) = if let Some(p) = pool.filter(|p| n >= 4096 && p.num_threads() >= 4) {
+            let mut pair = [Ok(Vec::new()), Ok(Vec::new())];
+            crate::parallel::for_chunks_mut(p, &mut pair, 1, |i, out| {
+                let mut b = vec![T::default(); n];
+                b[if i == 0 { self.row } else { self.col }] = T::from(unit);
+                out[0] = solve(&b, i == 1);
+            });
+            let [x, y] = pair;
+            (x?, y?)
         } else {
-            project::<T, false>(&x, &y, self.row, self.col, unit, entries.clone())
+            let mut b = vec![T::default(); n];
+            b[self.row] = T::from(unit);
+            let x = solve(&b, false)?;
+            b[self.row] = T::default();
+            b[self.col] = T::from(unit);
+            (x, solve(&b, true)?)
         };
-        if disagree {
-            return Ok((retry, None));
-        }
-        // The compensated sum leaves a first-order error proportional
-        // to the absolute terms, including the two rounded products.
-        // Leave extra margin for the real and imaginary cross terms.
-        let screened =
-            sum.is_finite() && sum.maxabs() > 2e-5 * anchor + 128. * f64::EPSILON * scale;
-        // A pair can share a regular component even when each
-        // separate projection is small compared with its inverse entry.
-        let uncertain = !screened || (scale.is_normal() && anchor <= 1e-12 * scale);
-        if !screened {
-            let mut dot = Bilinear::default();
-            for (i, j, a) in entries.clone() {
-                dot.add(a.into(), x[j].into(), y[i].into());
+        let mut refined = false;
+        loop {
+            if x.iter().chain(&y).any(|&v| !v.into().is_finite()) {
+                return Ok((self.high_growth, None));
             }
-            if dot.confirms_loss(xc, yr, self.relative) {
-                return Err(LuError::Singular(format!(
-                    "cancelled pivot in row {} and column {}",
-                    self.row, self.col
-                )));
+            let xc: Z = Into::<Z>::into(x[self.col]) * unit;
+            let yr: Z = Into::<Z>::into(y[self.row]) * unit;
+            let anchor = xc.maxabs().min(yr.maxabs());
+            let disagree = !anchor.is_normal() || (xc - yr).maxabs() > 1e-5 * anchor;
+            if disagree && !self.high_growth {
+                return Ok((false, None));
             }
-            retry |= self.high_growth && dot.confirms_loss(xc, yr, 0.);
+            let Projection {
+                sum,
+                scale,
+                residuals,
+            } = if self.high_growth {
+                project::<T, true>(&x, &y, self.row, self.col, unit, entries.clone())
+            } else {
+                project::<T, false>(&x, &y, self.row, self.col, unit, entries.clone())
+            };
+            let mut retry = residuals.is_some();
+            if !refined && let Some([rx, ry]) = residuals {
+                refined = true;
+                // A high-growth panel can lose digits in just one inverse
+                // column. Correct both with the current factors, then repeat
+                // the two-sided test against the original matrix.
+                for (v, d) in x.iter_mut().zip(solve(&rx, false)?) {
+                    *v -= d;
+                }
+                for (v, d) in y.iter_mut().zip(solve(&ry, true)?) {
+                    *v -= d;
+                }
+                continue;
+            }
+            if disagree {
+                return Ok((retry || refined, None));
+            }
+            // The compensated sum leaves a first-order error proportional
+            // to the absolute terms, including the two rounded products.
+            // Leave extra margin for the real and imaginary cross terms.
+            let screened =
+                sum.is_finite() && sum.maxabs() > 2e-5 * anchor + 128. * f64::EPSILON * scale;
+            // A pair can share a regular component even when each
+            // separate projection is small compared with its inverse entry.
+            let uncertain = !screened || (scale.is_normal() && anchor <= 1e-12 * scale);
+            if !screened {
+                let mut dot = Bilinear::default();
+                for (i, j, a) in entries.clone() {
+                    dot.add(a.into(), x[j].into(), y[i].into());
+                }
+                if dot.confirms_loss(xc, yr, self.relative) {
+                    return Err(LuError::Singular(format!(
+                        "cancelled pivot in row {} and column {}",
+                        self.row, self.col
+                    )));
+                }
+                retry |= self.high_growth && dot.confirms_loss(xc, yr, 0.);
+            }
+            return Ok((
+                retry,
+                Some(Probe {
+                    x,
+                    y,
+                    unit,
+                    pivot: self,
+                    uncertain,
+                }),
+            ));
         }
-        Ok((
-            retry,
-            Some(Probe {
-                x,
-                y,
-                unit,
-                pivot: self,
-                uncertain,
-            }),
-        ))
     }
 }
 
-// Match the small-system limit used by the FP32 confirmation policy.
-// Larger systems retain the panel-growth screen without a full extra solve.
+// Larger complex factors may also qualify by work per stored entry.
 const PROBE_LIMIT: usize = 4096;
 
 pub(crate) fn probe_small_system(opts: &crate::LuOptions, n: usize) -> bool {
@@ -536,7 +590,7 @@ pub(crate) fn probe_rhs<T: Scalar>(n: usize, h: f64) -> Vec<T> {
         .collect()
 }
 
-fn probe_scale(peak: f64) -> f64 {
+pub(crate) fn probe_scale(peak: f64) -> f64 {
     let exp = ((peak.to_bits() >> 52) as i32 - 1023) / 2;
     f64::from_bits(((exp + 1023) as u64) << 52)
 }
@@ -545,15 +599,13 @@ fn probe_scale(peak: f64) -> f64 {
 // updates until every individual pivot looks ordinary. Probe the action
 // of the inverse on a nonconstant vector, weighting each response by the
 // largest original coefficient in its column. Check the transpose too:
-// a large off-diagonal entry can amplify just one direction. In FP32
-// two large responses warrant a double retry. In FP64 confirm with the
-// same two-sided projection as the pivot test.
+// a large off-diagonal entry can amplify just one direction. Confirm with the same
+// two-sided projection as the pivot test.
 // Amplification alone never establishes rank loss.
 pub(crate) fn check_inverse<T: Scalar>(
     n: usize,
     peak: f64,
-    single: bool,
-    solve: impl Fn(&[T], bool) -> Result<Vec<T>, LuError>,
+    solve: impl Fn(&[T], bool) -> Result<Vec<T>, LuError> + Sync,
     entries: impl Iterator<Item = (usize, usize, T)> + Clone,
 ) -> Result<(), LuError> {
     let h = probe_scale(peak);
@@ -568,16 +620,7 @@ pub(crate) fn check_inverse<T: Scalar>(
             c = j;
         }
     }
-    let cutoff = if single {
-        32. * f64::from(f32::EPSILON)
-    } else {
-        4096. * f64::EPSILON
-    };
-    if single && x.iter().any(|&v| !v.into().is_finite()) {
-        return Err(LuError::NumericalBreakdown(
-            "nonfinite FP32 inverse response".into(),
-        ));
-    }
+    let cutoff = 4096. * f64::EPSILON;
     if high * cutoff < h {
         return Ok(());
     }
@@ -592,14 +635,6 @@ pub(crate) fn check_inverse<T: Scalar>(
             high = v;
             row = i;
         }
-    }
-    if single {
-        if high * cutoff >= h || y.iter().any(|&v| !v.into().is_finite()) {
-            return Err(LuError::NumericalBreakdown(
-                "large FP32 inverse response".into(),
-            ));
-        }
-        return Ok(());
     }
     if high * cutoff >= h {
         let mut rc = 0.0f64;
@@ -621,7 +656,7 @@ pub(crate) fn check_inverse<T: Scalar>(
             score: rel,
             high_growth: false,
         }
-        .check(n, line, solve, entries)?;
+        .check(n, line, solve, entries, None)?;
     }
     Ok(())
 }

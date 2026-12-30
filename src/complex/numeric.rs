@@ -1,5 +1,5 @@
 use crate::kernel::z::{
-    C32, Coefficients, Stored, SymmetricScalar, extend_add, gemv_par, guard, panel, panel_from,
+    C32, Coefficients, Stored, SymmetricScalar, extend_add, gemv_par, guard, panel_from,
     rhs::{self, Row},
     symmetric_panel, trsv_par,
 };
@@ -1111,6 +1111,44 @@ impl Factors {
     }
 }
 
+#[inline]
+fn zmag(z: Z) -> f64 {
+    let s = z.re * z.re + z.im * z.im;
+    if s.is_normal() { s.sqrt() } else { z.norm() }
+}
+
+#[inline]
+fn unbiased_exp(m: f64) -> i32 {
+    let bits = m.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        -1022 - ((bits & ((1u64 << 52) - 1)).leading_zeros() as i32 - 11)
+    } else {
+        exp - 1023
+    }
+}
+
+#[inline]
+fn pow2_scale(m: f64, half: bool) -> f64 {
+    if m == 0.0 || !m.is_finite() {
+        return 1.0;
+    }
+    let e = unbiased_exp(m);
+    let shift = if half {
+        if e >= 1 {
+            -((e + 1) / 2)
+        } else if e <= -2 {
+            (-e) / 2
+        } else {
+            0
+        }
+    } else {
+        -e - 1
+    }
+    .clamp(-1022, 1023);
+    f64::from_bits(((shift + 1023) as u64) << 52)
+}
+
 fn dense(
     m: &crate::CscMatrix,
     data: &[Z],
@@ -1118,39 +1156,244 @@ fn dense(
     stats: &mut LuStats,
 ) -> Result<Factors> {
     let n = m.n_cols;
-    let mut dr = vec![0f64; n];
-    for (&r, z) in m.row_idx.iter().zip(data) {
-        dr[r] = dr[r].max(z.maxabs())
+    if n == 0 {
+        return Ok(Factors::Panels {
+            fronts: vec![],
+            tree: None,
+            symmetric_input: Symmetry::General,
+            pr: vec![],
+            pc: vec![],
+            dr: vec![],
+            dc: vec![],
+        });
     }
-    for d in &mut dr {
-        *d = 1. / d.max(f64::MIN_POSITIVE)
+    if data.iter().any(|z| !z.is_finite()) {
+        return Err(breakdown());
     }
+    // Power-of-two row/column equilibration removes row and column scale spread
+    // without introducing mantissa rounding that would obscure exact rank loss.
+    let mut dr = vec![1.0f64; n];
+    let mut dc = vec![1.0f64; n];
+    let mut r_max = vec![0.0f64; n];
+    let mut c_max = vec![0.0f64; n];
+    for sweep in 0..8 {
+        r_max.fill(0.0);
+        c_max.fill(0.0);
+        for j in 0..n {
+            for p in m.col_ptr[j]..m.col_ptr[j + 1] {
+                let i = m.row_idx[p];
+                let v = data[p].scale(dr[i], dc[j]).maxabs();
+                r_max[i] = r_max[i].max(v);
+                c_max[j] = c_max[j].max(v);
+            }
+        }
+        if sweep == 0
+            && opts.small_pivot_tol == 0.0
+            && (r_max.iter().any(|&v| v == 0.0) || c_max.iter().any(|&v| v == 0.0))
+        {
+            return Err(E::Singular(format!(
+                "zero row or column in dense complex block ({n}x{n})"
+            )));
+        }
+        let half = sweep > 0;
+        let mut changed = false;
+        for i in 0..n {
+            let s = pow2_scale(r_max[i], half);
+            let next = dr[i] * s;
+            if s != 1.0 && next.is_normal() {
+                dr[i] = next;
+                changed = true;
+            }
+        }
+        if half {
+            for j in 0..n {
+                let s = pow2_scale(c_max[j], true);
+                let next = dc[j] * s;
+                if s != 1.0 && next.is_normal() {
+                    dc[j] = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     let mut a = vec![Z::ZERO; front_len::<Z>(n, n)?];
-    let mut scale = vec![0f64; n];
+    let mut col_scale = vec![0.0f64; n];
     for j in 0..n {
         for p in m.col_ptr[j]..m.col_ptr[j + 1] {
             let i = m.row_idx[p];
-            let z = data[p] * dr[i];
+            let z = data[p].scale(dr[i], dc[j]);
+            if !z.is_finite() {
+                return Err(breakdown());
+            }
             a[j * n + i] = z;
-            scale[j] = scale[j].max(z.abs1())
+            col_scale[j] = col_scale[j].max(z.abs1());
         }
     }
+    let strict_rel_tol = if opts.small_pivot_tol == 0.0 {
+        crate::numeric::gp_lu::strict_singular_rel_tol(n)
+    } else {
+        0.0
+    };
     let id: Vec<_> = (0..n).collect();
     let mut rows = id.clone();
-    let mut cols = id.clone();
-    panel(
-        &mut a,
-        n,
-        &mut rows,
-        &mut cols,
-        n,
-        true,
-        &scale,
-        None,
-        opts,
-        &mut stats.tiny_pivots,
-        None,
-    )?;
+    let cols = id.clone();
+
+    // Port of real factor_dense_col_major entrywise cancellation tracking:
+    // stack-allocated for dim <= 64, catches catastrophic cancellation while
+    // preserving exact uncancelled trace-scale pivots.
+    let n2 = n * n;
+    let mut stack_mag = [0.0f64; 4096];
+    let mut heap_mag: Vec<f64> = Vec::new();
+    let entry_mag: &mut [f64] = if strict_rel_tol > 0.0 {
+        let buf = if n <= 64 {
+            &mut stack_mag[..n2]
+        } else {
+            heap_mag.resize(n2, 0.0);
+            &mut heap_mag[..n2]
+        };
+        for idx in 0..n2 {
+            buf[idx] = zmag(a[idx]);
+        }
+        buf
+    } else {
+        &mut []
+    };
+
+    for k in 0..n {
+        let col_k_base = k * n;
+        let mut piv_row = k;
+        let v0 = a[col_k_base + k];
+        if !v0.is_finite() {
+            return Err(breakdown());
+        }
+        let mut max_val = zmag(v0);
+        for i in (k + 1)..n {
+            let v = a[col_k_base + i];
+            if !v.is_finite() {
+                return Err(breakdown());
+            }
+            let av = zmag(v);
+            if av > max_val {
+                max_val = av;
+                piv_row = i;
+            }
+        }
+
+        let piv = if strict_rel_tol > 0.0 {
+            let p = a[col_k_base + piv_row];
+            let cancelled = max_val <= strict_rel_tol * entry_mag[col_k_base + piv_row];
+            if p == Z::ZERO || !p.recip().is_finite() || cancelled {
+                return Err(E::Singular(format!(
+                    "singular dense complex block ({n}x{n}) at pivot {k}: {max_val:e}"
+                )));
+            }
+            p
+        } else {
+            let p = guard(
+                a[col_k_base + piv_row],
+                col_scale[k],
+                opts,
+                &mut stats.tiny_pivots,
+            )?;
+            a[col_k_base + piv_row] = p;
+            p
+        };
+
+        if piv_row != k {
+            rows.swap(k, piv_row);
+            for j in 0..n {
+                a.swap(j * n + k, j * n + piv_row);
+            }
+            if strict_rel_tol > 0.0 {
+                for j in k..n {
+                    entry_mag.swap(j * n + k, j * n + piv_row);
+                }
+            }
+        }
+
+        let inv_piv_mag = if strict_rel_tol > 0.0 {
+            1.0 / max_val
+        } else {
+            0.0
+        };
+        let pivot_ratio = if strict_rel_tol > 0.0 {
+            (entry_mag[col_k_base + k] * inv_piv_mag).max(1.0)
+        } else {
+            1.0
+        };
+        for i in (k + 1)..n {
+            let x = a[col_k_base + i] / piv;
+            if !x.is_finite() {
+                return Err(breakdown());
+            }
+            a[col_k_base + i] = x;
+            if strict_rel_tol > 0.0 {
+                let idx = col_k_base + i;
+                entry_mag[idx] = if x == Z::ZERO {
+                    0.0
+                } else {
+                    (entry_mag[idx] * inv_piv_mag).max(zmag(x) * pivot_ratio)
+                };
+            }
+        }
+
+        if k + 1 < n {
+            let split_idx = (k + 1) * n;
+            let (left, right) = a.split_at_mut(split_idx);
+            let col_k = &left[col_k_base + k + 1..col_k_base + n];
+            let rem = n - (k + 1);
+            if strict_rel_tol > 0.0 {
+                let (mag_left, mag_right) = entry_mag.split_at_mut(split_idx);
+                let col_mag = &mag_left[col_k_base + k + 1..col_k_base + n];
+                for j_rel in 0..rem {
+                    let col_j = &mut right[j_rel * n..(j_rel + 1) * n];
+                    let u_kj = col_j[k];
+                    if u_kj == Z::ZERO {
+                        continue;
+                    }
+                    let u_abs = zmag(u_kj);
+                    let u_bound = u_abs.max(mag_right[j_rel * n + k]);
+                    let dst = &mut col_j[k + 1..n];
+                    let mdst = &mut mag_right[j_rel * n + k + 1..(j_rel + 1) * n];
+                    for i in 0..rem {
+                        let lk = col_k[i];
+                        dst[i] -= lk * u_kj;
+                        mdst[i] = mdst[i].max((col_mag[i] * u_abs).max(zmag(lk) * u_bound));
+                    }
+                }
+                for i_rel in 0..rem {
+                    if col_k[i_rel] == Z::ZERO {
+                        continue;
+                    }
+                    let row_i = k + 1 + i_rel;
+                    if (0..rem).all(|j_rel| {
+                        let idx = j_rel * n + row_i;
+                        zmag(right[idx]) <= strict_rel_tol * mag_right[idx]
+                    }) {
+                        return Err(E::Singular(format!(
+                            "singular dense complex block ({n}x{n}): row {row_i} vanished after step {k}"
+                        )));
+                    }
+                }
+            } else {
+                for j_rel in 0..rem {
+                    let col_j = &mut right[j_rel * n..(j_rel + 1) * n];
+                    let u_kj = col_j[k];
+                    if u_kj != Z::ZERO {
+                        let dst = &mut col_j[k + 1..n];
+                        for i in 0..rem {
+                            dst[i] -= col_k[i] * u_kj;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let f = Front {
         rows,
         cols,
@@ -1167,7 +1410,7 @@ fn dense(
         pr: id.clone(),
         pc: id,
         dr,
-        dc: vec![1.; n],
+        dc,
     })
 }
 
@@ -1186,20 +1429,26 @@ fn gp(
     stats: &mut LuStats,
 ) -> Result<Factors> {
     let n = order.len();
-    let mut row_max = unscaled_rows(opts, n);
-    if let Some(rows) = &mut row_max {
-        for (&i, z) in idx.iter().zip(v) {
-            rows[i] = rows[i].max(z.maxabs());
-        }
-    }
+    let strict_mode = opts.small_pivot_tol == 0.0;
+    let strict_rel_tol = if strict_mode {
+        crate::numeric::gp_lu::strict_singular_rel_tol(n)
+    } else {
+        0.0
+    };
     let mut pinv = vec![usize::MAX; n];
     let mut x = vec![Z::ZERO; n];
     let mut seen = vec![usize::MAX; n];
     let mut queue = BinaryHeap::new();
     let mut free = vec![];
+    let mut u_fronts: Vec<(usize, f64)> = vec![];
+    let mut row_term_max: Vec<f64> = vec![];
+    let mut max_multiplier = 1.0f64;
     let mut fronts: Vec<Front> = Vec::with_capacity(n);
     for (k, &j) in order.iter().enumerate() {
-        let mut scale = 0f64;
+        let mut col_a_max = 0f64;
+        let mut col_maxabs = 0f64;
+        let mut max_upper = 0f64;
+        u_fronts.clear();
         macro_rules! touch {
             ($i:expr) => {
                 if seen[$i] != k {
@@ -1216,7 +1465,8 @@ fn gp(
             let i = idx[p];
             touch!(i);
             x[i] = v[p].scale(dr[i], dc[j]);
-            scale = scale.max(x[i].maxabs())
+            col_a_max = col_a_max.max(zmag(x[i]));
+            col_maxabs = col_maxabs.max(x[i].maxabs());
         }
         while let Some(Reverse(h)) = queue.pop() {
             let f = &mut fronts[h];
@@ -1231,6 +1481,13 @@ fn gp(
             if !val.is_finite() {
                 return Err(breakdown());
             }
+            let val_mag = zmag(val);
+            if val_mag > max_upper {
+                max_upper = val_mag;
+            }
+            if strict_mode {
+                u_fronts.push((h, val_mag));
+            }
             f.cols.push(j);
             let Saved::Packed(p) = &mut f.saved else {
                 unreachable!("GP uses complex double panels")
@@ -1241,38 +1498,126 @@ fn gp(
                 x[i] -= a * val
             }
         }
-        let half = free.iter().any(|&i| x[i].abs1().is_infinite());
-        let mag = |i: usize| {
-            if half {
-                (x[i] * 0.5).abs1()
-            } else {
-                x[i].abs1()
-            }
-        };
-        let mut p = *free
-            .first()
-            .ok_or_else(|| E::Singular("empty sparse column".into()))?;
+        if free.is_empty() {
+            return Err(E::Singular("empty sparse column".into()));
+        }
+        let mut max_col = 0.0f64;
+        let mut best_row = usize::MAX;
         for &i in &free {
             if !x[i].is_finite() {
                 return Err(breakdown());
             }
-            if mag(i) > mag(p) {
-                p = i
+            let am = zmag(x[i]);
+            if am > max_col || (am == max_col && am > 0.0 && (i == matched_rows[j] || i < best_row))
+            {
+                max_col = am;
+                best_row = i;
             }
         }
+        let all_rows_max = max_col;
         let diag = matched_rows[j];
-        if diag < n
-            && seen[diag] == k
-            && pinv[diag] >= k
-            && mag(diag) >= opts.pivot_tol * mag(p)
-            && x[diag] != Z::ZERO
+        let strict_sing_thresh = if strict_mode {
+            strict_rel_tol * col_a_max.max(max_multiplier * max_upper)
+        } else {
+            0.0
+        };
+        let mut cold_checked = false;
+        let mut cold_diag_uncancelled = true;
+        if strict_sing_thresh > 0.0
+            && max_col > 0.0
+            && (max_col <= strict_sing_thresh
+                || (diag < n
+                    && seen[diag] == k
+                    && pinv[diag] >= k
+                    && zmag(x[diag]) >= opts.pivot_tol * max_col
+                    && zmag(x[diag]) <= strict_sing_thresh))
         {
-            p = diag
+            cold_checked = true;
+            if row_term_max.len() < n {
+                row_term_max.resize(n, 0.0);
+            }
+            for p in ptr[j]..ptr[j + 1] {
+                let i = idx[p];
+                if pinv[i] >= k {
+                    let av = zmag(v[p].scale(dr[i], dc[j]));
+                    if av > row_term_max[i] {
+                        row_term_max[i] = av;
+                    }
+                }
+            }
+            for &(h, axj) in &u_fronts {
+                let f = &fronts[h];
+                let Saved::Packed(pl) = &f.saved else {
+                    unreachable!("GP uses complex double panels")
+                };
+                for (&i, &lv) in f.rows[1..].iter().zip(&pl.l[1..]) {
+                    if pinv[i] >= k {
+                        let term = zmag(lv) * axj;
+                        if term > row_term_max[i] {
+                            row_term_max[i] = term;
+                        }
+                    }
+                }
+            }
+            max_col = 0.0;
+            best_row = usize::MAX;
+            cold_diag_uncancelled = false;
+            for &i in &free {
+                let av = zmag(x[i]);
+                let r_thresh = strict_rel_tol * row_term_max[i];
+                row_term_max[i] = 0.0;
+                if av > 0.0 && av > r_thresh {
+                    if i == diag {
+                        cold_diag_uncancelled = true;
+                    }
+                    if av > max_col || (av == max_col && (i == diag || i < best_row)) {
+                        max_col = av;
+                        best_row = i;
+                    }
+                }
+            }
         }
-        if let Some(rows) = &row_max {
-            scale = scale.min(rows[p]);
-        }
-        let d = guard(x[p], scale, opts, &mut stats.tiny_pivots)?;
+
+        let (p, d) = if strict_mode {
+            if best_row == usize::MAX || max_col == 0.0 {
+                return Err(E::Singular(format!(
+                    "zero or cancelled pivot in complex GP at column {k}"
+                )));
+            }
+            let diag_ok = diag < n
+                && seen[diag] == k
+                && pinv[diag] >= k
+                && (!cold_checked || cold_diag_uncancelled)
+                && zmag(x[diag]) >= opts.pivot_tol * max_col
+                && x[diag] != Z::ZERO;
+            let p = if diag_ok { diag } else { best_row };
+            let d = x[p];
+            if d == Z::ZERO || !d.recip().is_finite() {
+                return Err(E::Singular(format!(
+                    "underflow or singular pivot in complex GP at column {k}"
+                )));
+            }
+            let mult_bound = all_rows_max / zmag(d);
+            if mult_bound.is_finite() && mult_bound > max_multiplier {
+                max_multiplier = mult_bound;
+            }
+            (p, d)
+        } else {
+            let p = if best_row == usize::MAX {
+                free[0]
+            } else if diag < n
+                && seen[diag] == k
+                && pinv[diag] >= k
+                && zmag(x[diag]) >= opts.pivot_tol * max_col
+                && x[diag] != Z::ZERO
+            {
+                diag
+            } else {
+                best_row
+            };
+            let d = guard(x[p], col_maxabs, opts, &mut stats.tiny_pivots)?;
+            (p, d)
+        };
         let mut rows = vec![p];
         let mut l = vec![d];
         pinv[p] = k;
@@ -1299,7 +1644,7 @@ fn gp(
     for f in &fronts {
         f.record(stats)
     }
-    Ok(Factors::Panels {
+    let factors = Factors::Panels {
         fronts,
         tree: None,
         symmetric_input: Symmetry::General,
@@ -1307,7 +1652,14 @@ fn gp(
         pc: (0..n).collect(),
         dr: dr.to_vec(),
         dc: dc.to_vec(),
-    })
+    };
+    if crate::numeric::rank::probe_small_system(opts, n) {
+        let raw_peak = v.iter().map(|z| z.maxabs()).fold(0., f64::max);
+        let entries = (0..n).flat_map(|j| (ptr[j]..ptr[j + 1]).map(move |p| (idx[p], j, v[p])));
+        let apply = |b: &[Z], t: bool| Ok(factors.once_with_pool(b, t, None));
+        crate::numeric::rank::check_inverse(n, raw_peak, apply, entries)?;
+    }
+    Ok(factors)
 }
 
 // A large off-diagonal in an already eliminated row is not evidence
@@ -3522,14 +3874,99 @@ fn mf(
             );
         }
     }
-    if crate::numeric::rank::probe_small_system(opts, sym.n) {
-        crate::numeric::rank::check_inverse(
-            sym.n,
-            scale.iter().copied().fold(0., f64::max) / q,
-            use_single,
-            apply,
-            entries,
-        )?;
+    if opts.small_pivot_tol == 0. && sym.n >= 2 {
+        // Charge the extra triangular solve to this block alone. Earlier
+        // BTF blocks may have a very different factorization cost.
+        let work = stats.flops_factor - initial_stats.flops_factor;
+        let stored = (stats.nnz_l - initial_stats.nnz_l) + (stats.nnz_u - initial_stats.nnz_u);
+        if use_single {
+            check_single_inverse(sym.n, ptr, idx, v, &factors, pool)?;
+        } else if crate::numeric::rank::probe_small_system(opts, sym.n)
+            || work >= 64. * stored as f64
+        {
+            let raw_peak = v.iter().map(|z| z.maxabs()).fold(0., f64::max);
+            crate::numeric::rank::check_inverse(sym.n, raw_peak, apply, entries)?;
+        }
     }
     Ok(factors)
+}
+
+// Single-solve row-scaled inverse probe for complex FP32 factors.
+// Uses scaling-invariant rowwise residual and Skeel response bounds so
+// unbalanced nonsingular matrices remain in FP32 while singular or
+// beyond-FP32-resolution systems escalate cleanly to FP64.
+fn check_single_inverse(
+    n: usize,
+    ptr: &[usize],
+    idx: &[usize],
+    v: &[Z],
+    factors: &Factors,
+    pool: &DagPool,
+) -> Result<()> {
+    let mut row_scale = vec![0.0f64; n];
+    for (&i, &z) in idx.iter().zip(v) {
+        row_scale[i] = row_scale[i].max(z.maxabs());
+    }
+    let peak = row_scale.iter().copied().fold(0., f64::max);
+    if !peak.is_normal() || row_scale.contains(&0.) {
+        return Err(E::NumericalBreakdown(
+            "invalid row scale in complex FP32 inverse probe".into(),
+        ));
+    }
+    // Center b around sqrt(peak) to leave headroom for both b and x
+    // under extreme uniform scaling.
+    let g = crate::numeric::rank::probe_scale(peak).recip();
+    let mut b = crate::numeric::rank::probe_rhs::<Z>(n, 1.);
+    for (s, rhs) in row_scale.iter_mut().zip(&mut b) {
+        *s *= g;
+        *rhs = *rhs * *s;
+    }
+    let x = factors.once_with_pool(&b, false, Some(pool));
+    if x.iter().any(|z| !z.is_finite()) {
+        return Err(E::NumericalBreakdown(
+            "nonfinite complex FP32 inverse response".into(),
+        ));
+    }
+    let mut r = b;
+    let mut skeel = 0.0f64;
+    let min_den = f64::MIN_POSITIVE * 1e12;
+    for j in 0..n {
+        let xj = x[j];
+        let xm = xj.maxabs();
+        for p in ptr[j]..ptr[j + 1] {
+            let i = idx[p];
+            let aij = v[p];
+            r[i] -= aij * xj;
+            let den = row_scale[i];
+            if den >= min_den {
+                let ratio = (aij.maxabs() * xm) / den;
+                if !ratio.is_finite() {
+                    skeel = f64::INFINITY;
+                } else if ratio > skeel {
+                    skeel = ratio;
+                }
+            }
+        }
+    }
+    let mut scaled_res = 0.0f64;
+    for i in 0..n {
+        let den = row_scale[i];
+        if den >= min_den {
+            let rr = r[i].maxabs() / den;
+            if !rr.is_finite() {
+                scaled_res = f64::INFINITY;
+                break;
+            }
+            if rr > scaled_res {
+                scaled_res = rr;
+            }
+        }
+    }
+    let cutoff = 32.0 * (f32::EPSILON as f64);
+    if !scaled_res.is_finite() || scaled_res > 1e-2 || !skeel.is_finite() || skeel * cutoff >= 1.0 {
+        return Err(E::NumericalBreakdown(format!(
+            "complex FP32 inverse probe requires FP64 (res={scaled_res:e}, skeel={skeel:e})"
+        )));
+    }
+    Ok(())
 }
