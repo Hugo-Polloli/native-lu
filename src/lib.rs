@@ -749,6 +749,98 @@ impl LuSolver {
         self.solve_vector(rhs, x, true)
     }
 
+    /// Reverse-mode differentiation of `A x = b` reusing the cached LU factorization.
+    ///
+    /// Given forward solution `x` and upstream gradient `grad_x = dL/dx`, computes
+    /// `(grad_a_vals, grad_b)` with zero extra factorizations:
+    /// - Solves `A^T w = grad_x`
+    /// - `grad_b = w`
+    /// - `grad_a_vals[p] = -w[i] * x[j]` for each entry `(i, j)` in the analyzed CSC pattern.
+    pub fn backward(
+        &mut self,
+        x: &[f64],
+        grad_x: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>), LuError> {
+        let mut grad_a = vec![0.0; self.nnz()];
+        let mut grad_b = vec![0.0; self.n()];
+        self.backward_into(x, grad_x, &mut grad_a, &mut grad_b)?;
+        Ok((grad_a, grad_b))
+    }
+
+    /// Preallocated reverse-mode differentiation of `A x = b` into `grad_a_vals` and `grad_b`.
+    pub fn backward_into(
+        &mut self,
+        x: &[f64],
+        grad_x: &[f64],
+        grad_a_vals: &mut [f64],
+        grad_b: &mut [f64],
+    ) -> Result<(), LuError> {
+        self.backward_optional_into(Some(x), grad_x, Some(grad_a_vals), grad_b)
+    }
+
+    pub(crate) fn backward_optional_into(
+        &mut self,
+        x: Option<&[f64]>,
+        grad_x: &[f64],
+        grad_a_vals: Option<&mut [f64]>,
+        grad_b: &mut [f64],
+    ) -> Result<(), LuError> {
+        let n = self.n();
+        let nnz = self.nnz();
+        if !self.factored || self.factors.is_none() {
+            return Err(LuError::InvalidOption(
+                "backward called before factor".into(),
+            ));
+        }
+        if grad_x.len() != n || grad_b.len() != n {
+            return Err(LuError::DimensionMismatch(format!(
+                "backward buffer length mismatch: grad_x={}, grad_b={}, expected {n}",
+                grad_x.len(),
+                grad_b.len()
+            )));
+        }
+        if let Some(ga) = grad_a_vals.as_ref() {
+            let xv = x.ok_or_else(|| {
+                LuError::InvalidOption("backward requires x when grad_a_vals is requested".into())
+            })?;
+            if xv.len() != n || ga.len() != nnz {
+                return Err(LuError::DimensionMismatch(format!(
+                    "backward buffer length mismatch: x={} (expected {n}), grad_a={} (expected {nnz})",
+                    xv.len(),
+                    ga.len()
+                )));
+            }
+            validate_finite_slice(xv, "x")?;
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        self.solve_transpose_into(grad_x, grad_b)?;
+        if let Some(ga) = grad_a_vals {
+            let xv = x.expect("validated above");
+            let (col_ptr, row_idx) = match &self.inactive {
+                Some(full) => (&full.col_ptr[..], &full.row_idx[..]),
+                None => {
+                    let mat = self.matrix.as_ref().expect("matrix present");
+                    (&mat.col_ptr[..], &mat.row_idx[..])
+                }
+            };
+            for j in 0..n {
+                let xj = xv[j];
+                for p in col_ptr[j]..col_ptr[j + 1] {
+                    let g = -grad_b[row_idx[p]] * xj;
+                    if !g.is_finite() {
+                        return Err(LuError::NumericalBreakdown(
+                            "non-finite matrix gradient in backward".into(),
+                        ));
+                    }
+                    ga[p] = g;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Solve `A X = B` for `nrhs` column-major right-hand sides (`rhs.len() == n * nrhs`),
     /// returning column-major `X` of length `n * nrhs`.
     pub fn solve_multi_rhs(&mut self, rhs: &[f64], nrhs: usize) -> Result<Vec<f64>, LuError> {

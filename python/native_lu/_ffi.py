@@ -343,6 +343,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.native_lu_solve_transpose.argtypes = [c_void_p, c_double_p, c_double_p]
     lib.native_lu_solve_transpose.restype = c_int32
 
+    if hasattr(lib, "native_lu_backward"):
+        lib.native_lu_backward.argtypes = [
+            c_void_p, c_double_p, c_double_p, c_double_p, c_double_p
+        ]
+        lib.native_lu_backward.restype = c_int32
+
     lib.native_lu_solve_multi.argtypes = [c_void_p, c_int32, c_double_p, c_double_p]
     lib.native_lu_solve_multi.restype = c_int32
 
@@ -391,6 +397,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
             c_void_p, c_int32, c_int32, c_double_p, c_double_p
         ]
         lib.native_lu_z_solve_multi.restype = c_int32
+        if hasattr(lib, "native_lu_z_backward"):
+            lib.native_lu_z_backward.argtypes = [
+                c_void_p, c_double_p, c_double_p, c_double_p, c_double_p
+            ]
+            lib.native_lu_z_backward.restype = c_int32
 
     return lib
 
@@ -1088,6 +1099,64 @@ class NativeLuSolver(_HandleOwner):
             rc = self._fn("solve")(h, b_ptr, sol_ptr)
             check_status(rc, "native_lu_solve", self._lib)
         return [float(sol_buf[i]) for i in range(n)]
+
+    @_serialized
+    def backward(self, x: Any, grad_x: Any) -> Tuple[Any, Any]:
+        """Reverse-mode differentiation of `A x = b` reusing the cached LU factorization.
+
+        Returns `(grad_a_vals, grad_b)` on the analyzed CSC sparsity pattern.
+        For complex handles, uses the Euclidean / PyTorch Wirtinger convention
+        (`grad_z = dL/d(Re z) + i * dL/d(Im z)`): solves `A^H w = grad_x`,
+        `grad_b = w`, `grad_a_vals[p] = -w[row(p)] * conj(x[col(p)])`.
+        """
+        h = self._require_handle()
+        fn = self._fn("backward")
+        n = self._n
+        nnz = self._nnz
+        if _np is not None:
+            _x_k, x_ptr, x_len = self._values(x, self.is_complex)
+            _gx_k, gx_ptr, gx_len = self._values(grad_x, self.is_complex)
+            if x_len != n or gx_len != n:
+                raise ValueError(
+                    f"x ({x_len}) and grad_x ({gx_len}) lengths must match matrix dimension {n}"
+                )
+            grad_a = _np.empty(nnz, dtype=self.dtype)
+            grad_b = _np.empty(n, dtype=self.dtype)
+            ga_ptr = (
+                grad_a.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if nnz > 0
+                else ctypes.POINTER(ctypes.c_double)()
+            )
+            gb_ptr = (
+                grad_b.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if n > 0
+                else ctypes.POINTER(ctypes.c_double)()
+            )
+            check_status(fn(h, x_ptr, gx_ptr, ga_ptr, gb_ptr), "native_lu_backward", self._lib)
+            return grad_a, grad_b
+
+        if self.is_complex:
+            raise RuntimeError("complex backward requires NumPy")
+        _x_k, x_ptr, x_len = as_float64_ptr(x)
+        _gx_k, gx_ptr, gx_len = as_float64_ptr(grad_x)
+        if x_len != n or gx_len != n:
+            raise ValueError(
+                f"x ({x_len}) and grad_x ({gx_len}) lengths must match matrix dimension {n}"
+            )
+        ga_buf = (ctypes.c_double * nnz)()
+        gb_buf = (ctypes.c_double * n)()
+        ga_ptr = (
+            ctypes.cast(ga_buf, ctypes.POINTER(ctypes.c_double))
+            if nnz > 0
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        gb_ptr = (
+            ctypes.cast(gb_buf, ctypes.POINTER(ctypes.c_double))
+            if n > 0
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        check_status(fn(h, x_ptr, gx_ptr, ga_ptr, gb_ptr), "native_lu_backward", self._lib)
+        return [float(ga_buf[i]) for i in range(nnz)], [float(gb_buf[i]) for i in range(n)]
 
     @_serialized
     def extract_lu_csc(self) -> Tuple[Any, Any, Any, Any, Any, Any, int]:

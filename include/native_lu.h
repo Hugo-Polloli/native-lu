@@ -171,6 +171,18 @@ int32_t native_lu_solve_transpose(
     double *x
 );
 
+/* Reverse-mode differentiation of A * x = b reusing the cached LU factorization.
+ * Solves A^T * w = grad_x, writes grad_b[i] = w[i] (if non-NULL), and writes
+ * grad_a_vals[p] = -w[row(p)] * x[col(p)] on the caller's raw CSC pattern
+ * (if non-NULL; length equals nnz passed to analyze). grad_b may alias grad_x or x. */
+int32_t native_lu_backward(
+    NativeLuHandle *h,
+    const double *x,
+    const double *grad_x,
+    double *grad_a_vals,
+    double *grad_b
+);
+
 /*
  * Solve A * X = B for nrhs column-major (n x nrhs) right-hand sides
  * (B[k * n + i] is row i of RHS k). B and X may alias (B == X is safe).
@@ -250,6 +262,17 @@ int32_t native_lu_z_solve(NativeLuZHandle *h, const NativeLuComplex64 *b, Native
 int32_t native_lu_z_solve_in_place(NativeLuZHandle *h, NativeLuComplex64 *rhs_and_sol);
 int32_t native_lu_z_solve_transpose(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
 int32_t native_lu_z_solve_adjoint(NativeLuZHandle *h, const NativeLuComplex64 *b, NativeLuComplex64 *x);
+/* Complex reverse-mode differentiation of A * x = b for a real-valued loss L(x).
+ * Uses Euclidean / PyTorch Wirtinger convention: grad_z = dL/d(Re z) + i * dL/d(Im z),
+ * so dL = Re(grad_z^H * dz). Solves A^H * w = grad_x reusing cached LU factors,
+ * writes grad_b[i] = w[i] (if non-NULL), and grad_a_vals[p] = -w[row(p)] * conj(x[col(p)])
+ * on the caller's raw CSC pattern (if non-NULL). */
+int32_t native_lu_z_backward(
+    NativeLuZHandle *h,
+    const NativeLuComplex64 *x,
+    const NativeLuComplex64 *grad_x,
+    NativeLuComplex64 *grad_a_vals,
+    NativeLuComplex64 *grad_b);
 /* With a factored handle and valid trans, nrhs == 0 accepts null B and X. */
 int32_t native_lu_z_solve_multi(
     NativeLuZHandle *h, int32_t nrhs, int32_t trans,

@@ -525,6 +525,80 @@ impl ComplexLuSolver {
     pub fn solve_adjoint_into(&mut self, b: &[Z], x: &mut [Z]) -> Result<(), LuError> {
         self.solve_multi_rhs_adjoint_into(b, 1, x)
     }
+
+    /// Reverse-mode differentiation of complex `A x = b` for a real-valued loss `L(x)`,
+    /// reusing the cached LU factorization with zero extra factorizations.
+    ///
+    /// Uses the Euclidean / PyTorch Wirtinger gradient convention: for any complex variable
+    /// `z = u + i*v`, `grad_z = dL/du + i * dL/dv = 2 * dL/d(conj(z))`, so
+    /// `dL = Re(grad_z^H * dz)`.
+    ///
+    /// Given forward solution `x` and upstream gradient `grad_x`, computes `(grad_a_vals, grad_b)`:
+    /// - Solves `A^H w = grad_x`
+    /// - `grad_b = w`
+    /// - `grad_a_vals[p] = -w[i] * conj(x[j])` on the analyzed CSC sparsity pattern.
+    pub fn backward(&mut self, x: &[Z], grad_x: &[Z]) -> Result<(Vec<Z>, Vec<Z>), LuError> {
+        let mut grad_a = vec![Z::ZERO; self.nnz()];
+        let mut grad_b = vec![Z::ZERO; self.n()];
+        self.backward_into(x, grad_x, &mut grad_a, &mut grad_b)?;
+        Ok((grad_a, grad_b))
+    }
+
+    /// Preallocated reverse-mode differentiation of complex `A x = b` into `grad_a_vals` and `grad_b`.
+    pub fn backward_into(
+        &mut self,
+        x: &[Z],
+        grad_x: &[Z],
+        grad_a_vals: &mut [Z],
+        grad_b: &mut [Z],
+    ) -> Result<(), LuError> {
+        self.backward_optional_into(Some(x), grad_x, Some(grad_a_vals), grad_b)
+    }
+
+    pub(crate) fn backward_optional_into(
+        &mut self,
+        x: Option<&[Z]>,
+        grad_x: &[Z],
+        grad_a_vals: Option<&mut [Z]>,
+        grad_b: &mut [Z],
+    ) -> Result<(), LuError> {
+        let n = self.n();
+        let nnz = self.nnz();
+        if !self.is_factored() {
+            return Err(LuError::InvalidOption("not factored".into()));
+        }
+        if grad_x.len() != n || grad_b.len() != n {
+            return Err(shape());
+        }
+        if let Some(ga) = grad_a_vals.as_ref() {
+            let xv = x.ok_or_else(|| LuError::InvalidOption("backward requires x".into()))?;
+            if xv.len() != n || ga.len() != nnz {
+                return Err(shape());
+            }
+            if xv.iter().any(|z| !z.is_finite()) {
+                return Err(LuError::InvalidMatrix("nonfinite x in complex backward".into()));
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        self.solve_adjoint_into(grad_x, grad_b)?;
+        if let Some(ga) = grad_a_vals {
+            let xv = x.expect("validated above");
+            let a = self.matrix.as_ref().expect("matrix present");
+            for j in 0..n {
+                let xj_conj = xv[j].conj();
+                for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                    let g = -(grad_b[a.row_idx[p]] * xj_conj);
+                    if !g.is_finite() {
+                        return Err(breakdown());
+                    }
+                    ga[p] = g;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn solve_in_place(&mut self, x: &mut [Z]) -> Result<(), LuError> {
         let b = x.to_vec();
         self.solve_into(&b, x)

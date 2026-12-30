@@ -1063,6 +1063,137 @@ pub unsafe extern "C" fn native_lu_solve_transpose(
     ffi_guard(|| solve_single_impl(h, b, x, true))
 }
 
+/// Reverse-mode differentiation of `A x = b` reusing the cached LU factorization.
+///
+/// Solves `A^T w = grad_x`, writes `grad_b[i] = w[i]` (if non-NULL), and writes
+/// `grad_a_vals[p] = -w[row(p)] * x[col(p)]` on the caller's raw CSC pattern (if non-NULL).
+/// `grad_b` may alias `grad_x` or `x`.
+///
+/// # Safety
+/// - `h` must be a live handle not freed concurrently.
+/// - `grad_x` must point to `n` readable doubles; when `grad_a_vals` is non-NULL, `x` must
+///   point to `n` readable doubles and `grad_a_vals` to `nnz` writable doubles.
+/// - When `grad_b` is non-NULL, it must point to `n` writable doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_backward(
+    h: *mut NativeLuHandle,
+    x: *const f64,
+    grad_x: *const f64,
+    grad_a_vals: *mut f64,
+    grad_b: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        checked(h, 1)?;
+        let handle = unsafe { &*h };
+        let mut guard = handle.lock()?;
+        if !guard.solver.is_factored() {
+            return Err(err_not_factored(
+                "native_lu_backward called before successful factor",
+            ));
+        }
+        let n = guard.n;
+        let raw_nnz = guard.raw_nnz;
+        let canon_nnz = guard.canon_nnz;
+        checked(grad_x, n)?;
+        if !grad_b.is_null() {
+            checked(grad_b, n)?;
+        }
+        let want_a = !grad_a_vals.is_null();
+        if want_a {
+            checked(x, n)?;
+            if raw_nnz > 0 {
+                checked(grad_a_vals, raw_nnz)?;
+            }
+        }
+
+        let HandleInner {
+            solver,
+            value_map,
+            val_scratch,
+            rhs_scratch,
+            sol_scratch,
+            ..
+        } = &mut *guard;
+
+        // Copy inputs first so grad_b aliasing grad_x or x is always safe.
+        rhs_scratch.copy_from_slice(unsafe { std::slice::from_raw_parts(grad_x, n) });
+        if let Some((idx, &v)) = rhs_scratch.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(err_args(format!(
+                "non-finite grad_x value {v} at index {idx}"
+            )));
+        }
+        let x_copy = if want_a {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n)
+                .map_err(|_| err_oom(format!("failed to allocate x buffer of len {n}")))?;
+            v.extend_from_slice(unsafe { std::slice::from_raw_parts(x, n) });
+            if let Some((idx, &val)) = v.iter().enumerate().find(|(_, val)| !val.is_finite()) {
+                return Err(err_args(format!(
+                    "non-finite x value {val} at index {idx}"
+                )));
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let ga_buf = if want_a {
+            val_scratch
+                .try_reserve_exact(canon_nnz.saturating_sub(val_scratch.len()))
+                .map_err(|_| {
+                    err_oom(format!(
+                        "failed to allocate grad_a buffer of len {canon_nnz}"
+                    ))
+                })?;
+            val_scratch.resize(canon_nnz, 0.0);
+            Some(&mut val_scratch[..canon_nnz])
+        } else {
+            None
+        };
+
+        let t0 = Instant::now();
+        let res = solver.backward_optional_into(x_copy.as_deref(), rhs_scratch, ga_buf, sol_scratch);
+        let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        if let Err(e) = res {
+            handle.refresh_stats(&guard, 0.);
+            return Err((map_lu_error(&e), e.to_string()));
+        }
+        if sol_scratch.iter().any(|v| !v.is_finite()) {
+            handle.refresh_stats(&guard, 0.);
+            return Err(err_numeric("native_lu_backward produced non-finite grad_b"));
+        }
+
+        if want_a && raw_nnz > 0 {
+            match value_map {
+                None => unsafe {
+                    std::ptr::copy_nonoverlapping(val_scratch.as_ptr(), grad_a_vals, raw_nnz);
+                },
+                Some(ValueMap::Permute(src_idx)) => unsafe {
+                    for (canon_k, &raw_k) in src_idx.iter().enumerate() {
+                        grad_a_vals.add(raw_k).write(val_scratch[canon_k]);
+                    }
+                },
+                Some(ValueMap::Accumulate { dst_ptr, src_idx }) => unsafe {
+                    for (canon_k, w) in dst_ptr.windows(2).enumerate() {
+                        let g = val_scratch[canon_k];
+                        for &raw_k in &src_idx[w[0]..w[1]] {
+                            grad_a_vals.add(raw_k).write(g);
+                        }
+                    }
+                },
+            }
+        }
+        if !grad_b.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(sol_scratch.as_ptr(), grad_b, n);
+            }
+        }
+        handle.refresh_stats(&guard, solve_ms);
+        Ok(())
+    })
+}
+
 /// Solve `A X = B` for `nrhs` column-major `n x nrhs` right-hand sides
 /// (`B[k * n + i]` is row `i` of right-hand side `k`). `B` and `X` may alias (`B == X` is safe).
 ///

@@ -347,6 +347,30 @@ class NativeSuperLU(_HandleOwner):
             self._stats = self._solver.stats()
         return result
 
+    @_serialized
+    def backward(
+        self, x: ArrayLike, grad_x: ArrayLike
+    ) -> Tuple[sp.csc_matrix, NDArray[Any]]:
+        """Reverse-mode differentiation of `A x = b` reusing the cached LU factorization.
+
+        Returns `(grad_A, grad_b)` where `grad_A` is a `scipy.sparse.csc_matrix`
+        on `A`'s sparsity pattern. For complex systems, uses the Euclidean / PyTorch
+        Wirtinger convention (`grad_z = dL/d(Re z) + i * dL/d(Im z)`).
+        """
+        if self.closed:
+            raise RuntimeError("NativeSuperLU handle has already been closed")
+        try:
+            grad_a_vals, grad_b = self._solver.backward(x, grad_x)
+        except Exception:
+            self._refresh_after_error()
+            raise
+        self._stats = self._solver.stats()
+        grad_a = sp.csc_matrix(
+            (grad_a_vals, self._pattern_indices.copy(), self._pattern_indptr.copy()),
+            shape=self.shape,
+        )
+        return grad_a, grad_b
+
     def _refresh_after_error(self) -> None:
         # Keep the primary solver exception if the handle is also poisoned.
         try:

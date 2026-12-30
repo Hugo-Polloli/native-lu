@@ -223,6 +223,101 @@ solve!(native_lu_z_solve_adjoint, 2);
 pub unsafe extern "C" fn native_lu_z_solve_in_place(h: *mut NativeLuZHandle, x: *mut Z) -> i32 {
     unsafe { native_lu_z_solve(h, x, x) }
 }
+/// Complex reverse-mode differentiation of `A x = b` for a real-valued loss `L(x)`.
+///
+/// Uses the Euclidean / PyTorch Wirtinger convention (`grad_z = dL/d(Re z) + i * dL/d(Im z)`).
+/// Solves `A^H w = grad_x`, writes `grad_b = w` (if non-NULL), and writes
+/// `grad_a_vals[p] = -w[row(p)] * conj(x[col(p)])` on the caller's raw CSC pattern (if non-NULL).
+///
+/// # Safety
+/// `h` must be live; non-null buffers must be valid for `n` or `nnz` complex elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_lu_z_backward(
+    h: *mut NativeLuZHandle,
+    x: *const Z,
+    grad_x: *const Z,
+    grad_a_vals: *mut Z,
+    grad_b: *mut Z,
+) -> i32 {
+    ffi_guard(|| {
+        let mut s = unsafe { state(h)? };
+        if !s.solver.is_factored() {
+            return Err(err_not_factored("complex LU not factored"));
+        }
+        let n = s.solver.n();
+        let raw_nnz = s.raw;
+        let canon_nnz = s.solver.nnz();
+        checked(grad_x, n)?;
+        if !grad_b.is_null() {
+            checked(grad_b, n)?;
+        }
+        let want_a = !grad_a_vals.is_null();
+        if want_a {
+            checked(x, n)?;
+            if raw_nnz > 0 {
+                checked(grad_a_vals, raw_nnz)?;
+            }
+        }
+        let gx_copy: Vec<Z> = unsafe { std::slice::from_raw_parts(grad_x, n) }.to_vec();
+        let x_copy = if want_a {
+            Some(unsafe { std::slice::from_raw_parts(x, n) }.to_vec())
+        } else {
+            None
+        };
+        let mut ga_canon = if want_a {
+            let mut v = Vec::new();
+            v.try_reserve_exact(canon_nnz)
+                .map_err(|_| err_oom("complex backward grad_a"))?;
+            v.resize(canon_nnz, Z::ZERO);
+            Some(v)
+        } else {
+            None
+        };
+        let mut gb_buf = Vec::new();
+        gb_buf
+            .try_reserve_exact(n)
+            .map_err(|_| err_oom("complex backward grad_b"))?;
+        gb_buf.resize(n, Z::ZERO);
+
+        s.solver
+            .backward_optional_into(
+                x_copy.as_deref(),
+                &gx_copy,
+                ga_canon.as_deref_mut(),
+                &mut gb_buf,
+            )
+            .map_err(error)?;
+
+        if let Some(ga) = ga_canon
+            && raw_nnz > 0
+        {
+            match &s.map {
+                None => unsafe {
+                    std::ptr::copy_nonoverlapping(ga.as_ptr(), grad_a_vals, raw_nnz);
+                },
+                Some(ValueMap::Permute(src_idx)) => unsafe {
+                    for (canon_k, &raw_k) in src_idx.iter().enumerate() {
+                        grad_a_vals.add(raw_k).write(ga[canon_k]);
+                    }
+                },
+                Some(ValueMap::Accumulate { dst_ptr, src_idx }) => unsafe {
+                    for (canon_k, w) in dst_ptr.windows(2).enumerate() {
+                        let g = ga[canon_k];
+                        for &raw_k in &src_idx[w[0]..w[1]] {
+                            grad_a_vals.add(raw_k).write(g);
+                        }
+                    }
+                },
+            }
+        }
+        if !grad_b.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(gb_buf.as_ptr(), grad_b, n);
+            }
+        }
+        Ok(())
+    })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_lu_z_stats(
     h: *const NativeLuZHandle,
