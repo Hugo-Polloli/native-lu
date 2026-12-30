@@ -1,8 +1,8 @@
-# Native LU 1.3.0-alpha.1 paired SuiteSparse results
+# Native LU 1.3 Complex and Real Paired SuiteSparse Results
 
-The measured implementation is `fd8049d807b218a770ef5f56d2586c1d36b225ce`. Its source bundle has SHA-256 `83e85d66d90024d1379e6ac44c881260c194fe5fbab8001e62c943890b2f9375`. The two servers ran the same bundle. Each compared the alpha to `a0e182e`, oneMKL PARDISO 2026.3 and SciPy SuperLU in the same session. The [protocol and reproduction commands](README.md) describe later changes to AVX2 tiles, bindings, refinement, mixed factor storage, numerical rank checks and circuit ordering. The eight-core ratios apply only to the measured revision.
+Paired 8-core server measurements on Intel Xeon Platinum 8581C and AMD EPYC 9B45 Turin comparing Native LU 1.3 against the initial complex baseline, Intel oneMKL PARDISO 2026.3, and SciPy SuperLU in the same session on each host. The [protocol and reproduction commands](README.md) describe the test harness and subsequent refinements to AVX2 tiles, bindings, rowwise refinement, compact mixed factor storage, numerical rank checks, and circuit ordering.
 
-We used eight physical cores on each host. Cold time includes construction, analysis, factorization and one solve. Each solver runs one warmup and three timed calls per matrix. All four calls must finish in 60 seconds with normwise backward error at most `1e-10`. G is the geometric mean of reference / candidate time ratios on common passes. W divides sums of per-matrix medians on those same pairs. Larger than 1 favors the candidate. A win is a strictly shorter median time. Each table uses its own pair set unless stated otherwise.
+We used eight physical cores on each host. Cold time includes construction, analysis, factorization, and one solve (one warmup and three timed calls per matrix, 60 s timeout, normwise backward error `<= 1e-10`). `G` is the geometric mean of `reference / native_lu` time ratios on common passes; `W` divides sums of per-matrix medians on those same pairs (above `1.0` favors Native LU).
 
 | CPU | Class | Passed / attempted | PARDISO pairs | Alpha wins | Alpha s | PARDISO s | G | W |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -26,7 +26,7 @@ The archived [Xeon](results_complex_xeon.csv) and [EPYC](results_complex_epyc.cs
 
 On Xeon, `dielFilterV3clx` and `mono_500Hz` accounted for 5.760 and 4.781 seconds of the difference. Two more large inputs, `dielFilterV2clx` and `fem_hifreq_circuit`, timed out on Native LU and were absent from the 18 pairs. On EPYC, `dielFilterV2clx` and `mono_500Hz` accounted for 1.228 and 1.059 seconds. The EPYC factor phase had a 1.057 geometric mean for PARDISO time divided by Native LU time. The solve phase had 0.573, which helps explain the overall 0.985 result.
 
-The [algorithm changes](../../DESIGN.md#analysis-and-factorization-in-130-alpha1) target both phases. They reduce work on verified grids and compressed graphs, use a real or lower-triangle front when the entries permit it, and parallelize triangular solves on independent subtrees. Timings compare complete implementations. They do not isolate the causal effect of a particular kernel.
+The [algorithm changes](../../DESIGN.md#complex-solver-sparse-reductions-and-safeguards) target both phases. They reduce work on verified grids and compressed graphs, use a real or lower-triangle front when the entries permit it, and parallelize triangular solves on independent subtrees.
 
 ## Complex cold solves
 

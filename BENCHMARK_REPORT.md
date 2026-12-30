@@ -1,8 +1,8 @@
-# native-lu 1.0.0 Benchmark Report
+# Native LU Benchmark Report
 
-Dataset: 116 real unsymmetric SuiteSparse matrices (`benches/manifest_unsym_100.json`) + 48 previously held-out file-disjoint real unsymmetric SuiteSparse validation matrices (`benches/manifest_heldout_unsym.json`), both TRUE SEALED on AMD Ryzen 7 9800X3D (`quiet_verified=true`, pinned physical 8C).
-Source CSVs: `benches/results_116_v10.csv` (`run_tag = v10_sealed_same_session` for `native-lu` and `mkl_pardiso_8t`; `v1.0.0_sealed` for merged KLU/UMFPACK/`faer`/SuperLU/cuDSS rows), `benches/results_heldout_v10.csv` (`run_tag = v10_heldout_48_same_session` for `native-lu` and both MKL configs; `v10_heldout_48` for merged KLU/UMFPACK/`faer`/SuperLU rows).
-Host telemetry provenance: `benches/bench_env_v10.json` (`2026-12-27T19:06:21`, `quiet_verified=true`, `cpu_pct=6.3%`, `ram_free_gb=34.2`, `pinned_physical_8c=true`) and `benches/bench_env_heldout_v10.json` (`2026-12-27T21:14:30`, `quiet_verified=true`, `cpu_pct=1.4%`, `ram_free_gb=39.2`, `pinned_physical_8c=true`).
+This report covers the 116-matrix real unsymmetric SuiteSparse core corpus (`benches/manifest_unsym_100.json`) and 48-matrix file-disjoint validation corpus (`benches/manifest_heldout_unsym.json`) across AMD Ryzen 7 9800X3D, Intel Xeon Platinum 8581C (AVX-512), AMD EPYC 9B45 Turin, and GCP Axion ARM64 Neoverse-V2.
+
+Source CSVs: `benches/results_116_v10.csv`, `benches/results_heldout_v10.csv`, `benches/intel_xeon_8581c/`, `benches/amd_epyc_turin/`, and `benches/arm64_axion_c4a/`. Complex SuiteSparse paired benchmarks live in [benches/complex_suitesparse/RESULTS_ALPHA.md](benches/complex_suitesparse/RESULTS_ALPHA.md).
 
 ## Hardware and Intel MKL AMD AVX2 Dispatch Disclosure
 
@@ -97,9 +97,9 @@ Speedup = `baseline_ms / native_lu_8t_ms` (`> 1.00x` means default FP64 `native_
 
 On the 24 common PASS circuits vs KLU 1T (`benches/results_116_v10.csv`), `native_lu_8t` achieves **1.10x geomean Total** (`9/24` wins, median `0.82x`) / **1.42x Solve / 3.59x Factor / 5.96x Refactor** (`0.39x` Analyze); on the 9 common PASS validation circuits, `native_lu_8t` vs KLU is `1.00x` geomean Total (`3/9` wins, median `0.71x`).
 
-## 4. Intel Xeon Platinum 8581C Verification (MKL AVX-512, Core 116 + Validation 48, Commit `2f5ce6b`)
+## 4. Intel Xeon Platinum 8581C Verification (MKL AVX-512, Core 116 + Validation 48, 1.0.0 Baseline)
 
-To separate algorithmic behavior from Intel MKL's AVX2 dispatch on AMD, both the 116-matrix core corpus and the 48-matrix previously held-out file-disjoint validation corpus were benchmarked on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, Ubuntu 24.04 LTS, `rustc 1.101.0`, Intel oneMKL 2026.3 with AVX-512 DGEMM dispatch verified via `MKL_VERBOSE=1` at 614.2-619.6 GFLOP/s median / 636.6 GFLOP/s peak 8T DGEMM) on frozen commit `2f5ce6b`. All 5 solvers (`native_lu_1t`, `native_lu_8t`, `native_lu_8t_fp32`, `mkl_pardiso_8t` `iparm[23]=0`, and `mkl_pardiso_8t_ip24_10` `iparm[23]=10`) ran interleaved per matrix in a single session under an equal 60 s timeout and strict 3v3 refactor protocol (`1` warmup, `3` small/medium repeats / `1` large repeat, `3` timed refactor iterations with `0` exceptions across all passing rows). On Core 116, `pre2` FP64 8T solves in `73.5 ms` vs MKL `112.8 ms` (summed Solve vs MKL `iparm[23]=0` is `1.39x` at `0.83s` vs `1.16s`), and `native_lu_8t_fp32` achieves `113/116` GOLD (`40` `fp32` + `73` `fp64_fallback`). Raw artifacts live in `benches/intel_xeon_8581c/`.
+To separate algorithmic behavior from Intel MKL's AVX2 dispatch on AMD, both the 116-matrix core corpus and the 48-matrix file-disjoint validation corpus were benchmarked on an Intel Xeon Platinum 8581C (5th Gen Emerald Rapids, 8 physical cores / 16 vCPU, Ubuntu 24.04 LTS, `rustc 1.101.0`, Intel oneMKL 2026.3 with AVX-512 DGEMM dispatch verified via `MKL_VERBOSE=1` at 614.2-619.6 GFLOP/s median / 636.6 GFLOP/s peak 8T DGEMM). All 5 solvers (`native_lu_1t`, `native_lu_8t`, `native_lu_8t_fp32`, `mkl_pardiso_8t` `iparm[23]=0`, and `mkl_pardiso_8t_ip24_10` `iparm[23]=10`) ran interleaved per matrix in a single session under an equal 60 s timeout and 3v3 refactor protocol (`0` exceptions). On Core 116, `pre2` FP64 8T solves in `73.5 ms` vs MKL `112.8 ms` (summed Solve vs MKL `iparm[23]=0` is `1.39x` at `0.83s` vs `1.16s`), and `native_lu_8t_fp32` achieves `113/116` GOLD (`40` `fp32` + `73` `fp64_fallback`). See Section `1.1.0 Server Certification Update` below for the updated `1.1.0` Xeon numbers (`1.32x / 1.10x` Cold, `1.33x / 1.20x` `T10`). Raw artifacts live in `benches/intel_xeon_8581c/`.
 
 | Corpus & Comparison (`native_lu_8t` vs Baseline) | `native-lu` GOLD | Baseline PASS (GOLD) | Common PASS | Analyze | Factor | Refactor | Solve | Cold `G` / `W` / `min(G,W)` (Med, Wins) | Cold Wall (native vs base) | `T10` `G` / `W` / `min(G,W)` (Wins) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|

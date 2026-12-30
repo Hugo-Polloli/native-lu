@@ -1,6 +1,6 @@
 //! Parallel Multilevel Nested Dissection (METIS-class) fill-reducing ordering.
 //!
-//! Architecture (Gen 2 fusion of A01 + A02 + A04 + A14):
+//! Architecture:
 //! 1. Unified single-scope idle-aware worker pool (`SharedPool`) spawned once via
 //!    `std::thread::scope`, defaulting to physical cores (`detect_default_threads`):
 //!    - At shallow recursion depths (when workers are idle), large tasks offload `par_for`
@@ -713,7 +713,7 @@ impl Graph {
 // BBD-Aware Dense-Row Threshold (P99Hybrid: k_cap=8.0, min_floor=64, alpha=0.25, c=3.5)
 // =============================================================================
 
-/// Computes `(dense_thresh, max_deg)` using A14's `P99Hybrid` detector in `O(n + cap_thr)` time
+/// Computes `(dense_thresh, max_deg)` using the `P99Hybrid` detector in `O(n + cap_thr)` time
 /// with an L1-resident capped counting histogram (zero sorting, zero allocation when
 /// `max_deg <= min_floor`).
 ///
@@ -1392,7 +1392,7 @@ fn compute_vertex_separator(g: &Graph, rng: &mut Rng, pool: Option<&SharedPool>)
         if cur.n <= COARSE_LIMIT {
             break;
         }
-        // Coarse density guard (A02): stop before sparse graphs collapse into a near-clique,
+        // Coarse density guard: stop before sparse graphs collapse into a near-clique,
         // while staying within Dinic's exact 512-node bipartite vertex-cover budget.
         if cur.n <= DENSE_STOP_MAX_N && cur.n > 1 {
             let max_dir_edges = cur.n * (cur.n - 1);

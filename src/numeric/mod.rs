@@ -1,4 +1,4 @@
-//! Numeric LU factorization engines, workspaces, triangular solves, and IR (owned by Pod B).
+//! Numeric LU factorization engines, workspaces, triangular solves, and iterative refinement.
 
 pub(crate) mod assembly;
 pub mod fp32;

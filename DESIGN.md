@@ -1,8 +1,8 @@
-# Native LU design
+# Native LU Design
 
-## Analysis and factorization in 1.3.0-alpha.2
+## Complex Solver, Sparse Reductions, and Safeguards
 
-The original real solver design is below. This section describes the additional paths in the alpha. The choice of graph, arithmetic and pivot strategy is independent of matrix names and benchmark membership.
+This section documents the 1.3 complex solver, sparse-graph reductions, rowwise refinement, and numerical rank safeguards; the core 1.0 architecture follows below. Ordering, arithmetic, and pivoting decisions depend solely on matrix structure and values.
 
 ### Reusable sparse structure
 
