@@ -3841,20 +3841,271 @@ fn gmres_cycle<F: LinearFactor + ?Sized>(
     Ok((k_done, reorth_count, final_rel_res))
 }
 
-/// Core hybrid Classical IR + Carson-Higham DD-GMRES(`m`)-IR solver reusing `ws`.
+// A batched solve already has a direct solution in x. Keep it as the
+// starting iterate instead of solving the same column a second time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InitialSolve {
+    Direct,
+    WithReport,
+    Mixed,
+    FromBatch { mixed: bool },
+}
+
+#[derive(Clone, Copy)]
+enum Correction {
+    Classical,
+    Compensated,
+    UnresolvedRows(f64),
+}
+
+// Leave the candidate in r_buf for the caller's residual check. The
+// previous solution is untouched if either the solve or the check fails.
+// Return whether restricting the correction changed any nonzero entries.
 #[allow(clippy::too_many_arguments)]
-fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
+fn classical_trial<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &[f64],
+    transpose: bool,
+    correction: Correction,
+    pool: Option<&DagPool>,
+    ws: &mut SolveWorkspace,
+) -> Result<bool, LuError> {
+    let n = b.len();
+    let mut filtered = false;
+    let mut r = std::mem::take(&mut ws.r_buf);
+    let mut dx = std::mem::take(&mut ws.dx_buf);
+    if r.len() < n {
+        r.resize(n, 0.);
+    }
+    if dx.len() < n {
+        dx.resize(n, 0.);
+    }
+    if !matches!(correction, Correction::Classical) {
+        compute_residual_dd(a, x, b, &mut r[..n], &mut dx[..n], transpose);
+        for (hi, &lo) in r[..n].iter_mut().zip(&dx) {
+            *hi += lo;
+        }
+        if let Correction::UnresolvedRows(cutoff) = correction {
+            // Large absolute residuals can come from cancellation in rows
+            // that already meet the target. Exclude these from this correction
+            // only. Re-evaluate the trial against every original equation.
+            crate::refinement::row_scales(
+                &a.col_ptr,
+                &a.row_idx,
+                &a.values,
+                x,
+                b,
+                transpose,
+                cutoff,
+                |i| r[i].abs(),
+                f64::abs,
+                &mut ws.row_sums[..n],
+            );
+            for (ri, &den) in r[..n].iter_mut().zip(&ws.row_sums) {
+                if *ri != 0. && den >= 0. && ri.abs() <= cutoff * den.min(f64::MAX) {
+                    *ri = 0.;
+                    filtered = true;
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            r[i] = b[i] - ws.ax_buf[i];
+        }
+    }
+    let solved = if transpose {
+        factors.solve_transpose_once_par_ws(&r[..n], &mut dx[..n], true, pool, ws)
+    } else {
+        factors.solve_once_par_ws(&r[..n], &mut dx[..n], true, pool, ws)
+    };
+    ws.r_buf = r;
+    ws.dx_buf = dx;
+    solved?;
+    for (i, &xi) in x.iter().enumerate() {
+        ws.r_buf[i] = xi + ws.dx_buf[i];
+    }
+    Ok(filtered)
+}
+
+fn checked_rows(
+    a: &CscMatrix,
+    x: &[f64],
+    b: &[f64],
+    ax: &[f64],
+    transpose: bool,
+    tol: f64,
+    scale: &mut [f64],
+) -> crate::refinement::RowError {
+    // |b_i| alone is a lower bound for the full denominator. A check
+    // against max |b_i| would miss small, completely unsatisfied equations.
+    if b.iter()
+        .zip(ax)
+        .all(|(&bi, &ai)| (bi - ai).abs() <= tol * bi.abs())
+    {
+        return crate::refinement::RowError::default();
+    }
+    crate::refinement::row_error(
+        &a.col_ptr,
+        &a.row_idx,
+        &a.values,
+        x,
+        b,
+        transpose,
+        tol,
+        |i| (b[i] - ax[i]).abs(),
+        f64::abs,
+        scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     a: &CscMatrix,
     factors: &F,
     b: &[f64],
     x: &mut [f64],
     opts: &GmresIrOptions,
     transpose: bool,
-    skip_berr_when_zero_steps: bool,
+    start: InitialSolve,
     pool: Option<&DagPool>,
     cached_a_inf: Option<f64>,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
+    let (mut report, a_inf, b_inf) = solve_normwise(
+        a,
+        factors,
+        b,
+        x,
+        opts,
+        transpose,
+        start,
+        pool,
+        cached_a_inf,
+        ws,
+    )?;
+    let n = b.len();
+    let mut eta = report.final_berr;
+    let mut steps = report.classical_ir_steps + report.gmres_outer_steps;
+    let mixed = matches!(
+        start,
+        InitialSolve::Mixed | InitialSolve::FromBatch { mixed: true }
+    );
+    if n == 0
+        || !mixed && report.classical_ir_steps >= opts.max_classical_ir_steps
+        || !eta.is_finite()
+        || !(eta <= opts.ir_tol)
+    {
+        return Ok((steps, eta, report));
+    }
+    // A normwise pass always leaves ax_buf at the returned iterate, including
+    // after GMRES restores its best candidate. Use only the remaining budget.
+    let tol = crate::refinement::row_target(opts.ir_tol);
+    let mut row = checked_rows(
+        a,
+        x,
+        b,
+        &ws.ax_buf[..n],
+        transpose,
+        tol,
+        &mut ws.row_sums[..n],
+    );
+    if row.relative <= tol {
+        return Ok((steps, eta, report));
+    }
+    let started = Instant::now();
+    // A compensated residual can reveal rounding noise that was hidden by
+    // the initial sparse product. Keep already accurate equations out of
+    // the correction and retry with the full residual only on stagnation.
+    let restricted = Correction::UnresolvedRows(crate::refinement::correction_cutoff(tol));
+    let mut correction = restricted;
+    while report.classical_ir_steps < opts.max_classical_ir_steps {
+        let Ok(filtered) = classical_trial(a, factors, b, x, transpose, correction, pool, ws)
+        else {
+            break;
+        };
+        report.classical_ir_steps += 1;
+        steps += 1;
+        let trial = &ws.r_buf[..n];
+        let new_eta = compute_backward_error_with_norms(
+            a,
+            trial,
+            b,
+            &mut ws.ax_buf[..n],
+            a_inf,
+            b_inf,
+            transpose,
+        );
+        let next = if new_eta.is_finite() && new_eta <= opts.ir_tol {
+            checked_rows(
+                a,
+                trial,
+                b,
+                &ws.ax_buf[..n],
+                transpose,
+                tol,
+                &mut ws.row_sums[..n],
+            )
+        } else {
+            crate::refinement::RowError::INVALID
+        };
+        if !next.improves(row) {
+            if filtered {
+                // Both paths rebuild the residual at the last accepted x.
+                correction = Correction::Compensated;
+                continue;
+            }
+            break;
+        }
+        correction = restricted;
+        x.copy_from_slice(trial);
+        eta = new_eta;
+        row = next;
+        report.final_berr = eta;
+        if report.gmres_invoked {
+            report.final_berr_dd = compute_backward_error_dd_res(
+                a,
+                x,
+                b,
+                &mut ws.r_buf[..n],
+                &mut ws.row_sums[..n],
+                a_inf,
+                b_inf,
+                transpose,
+            );
+        } else {
+            report.post_classical_berr = eta;
+            report.final_berr_dd = eta;
+        }
+        if row.relative <= tol {
+            break;
+        }
+    }
+    report.classical_ir_ms += started.elapsed().as_secs_f64() * 1000.;
+    if mixed && row.relative > tol {
+        return Err(LuError::NumericalBreakdown(format!(
+            "FP32-IR stopped at row error {:e} above {tol:e}",
+            row.relative
+        )));
+    }
+    Ok((steps, eta, report))
+}
+
+/// Core hybrid Classical IR + Carson-Higham DD-GMRES(`m`)-IR solver reusing `ws`.
+#[allow(clippy::too_many_arguments)]
+fn solve_normwise<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &GmresIrOptions,
+    transpose: bool,
+    start: InitialSolve,
+    pool: Option<&DagPool>,
+    cached_a_inf: Option<f64>,
+    ws: &mut SolveWorkspace,
+) -> Result<(GmresIrReport, f64, f64), LuError> {
     let n = a.n_cols;
     if !a.is_square() || factors.dim() != n || b.len() != n || x.len() != n {
         return Err(LuError::DimensionMismatch(format!(
@@ -3869,28 +4120,30 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
 
     let mut report = GmresIrReport::default();
     if n == 0 {
-        return Ok((0, 0.0, report));
+        return Ok((report, 0., 0.));
     }
     check_rhs_finite(b)?;
 
     // ------------------------------------------------------------------------
     // Stage 1: Initial direct solve (zero-overhead fast path when ir_max_iters == 0)
     // ------------------------------------------------------------------------
-    let zero_steps_fast = skip_berr_when_zero_steps && opts.max_classical_ir_steps == 0;
+    let zero_steps_fast = start == InitialSolve::Direct && opts.max_classical_ir_steps == 0;
     let t_direct = if zero_steps_fast {
         None
     } else {
         Some(Instant::now())
     };
 
-    if transpose {
-        factors.solve_transpose_once_par_ws(b, x, true, pool, ws)?;
-    } else {
-        factors.solve_once_par_ws(b, x, true, pool, ws)?;
+    if !matches!(start, InitialSolve::FromBatch { .. }) {
+        if transpose {
+            factors.solve_transpose_once_par_ws(b, x, true, pool, ws)?;
+        } else {
+            factors.solve_once_par_ws(b, x, true, pool, ws)?;
+        }
     }
 
     if zero_steps_fast {
-        return Ok((0, 0.0, report));
+        return Ok((report, 0., 0.));
     }
 
     ws.ensure_ir(n, 0);
@@ -3927,7 +4180,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
 
     // Fast exit: zero IR/GMRES overhead when direct solve already meets `ir_tol`!
     if best_berr <= opts.ir_tol {
-        return Ok((0, best_berr, report));
+        return Ok((report, a_inf, b_inf));
     }
 
     // ------------------------------------------------------------------------
@@ -3940,40 +4193,14 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
         for _ in 0..opts.max_classical_ir_steps {
             let prev_berr = best_berr;
 
-            // `ws.ax_buf[..n]` holds `op(A) * x` from the last accepted iterate.
-            // Use `r_buf` to hold `r = b - op(A) * x`, then solve into `dx_buf`.
-            let mut r_tmp = std::mem::take(&mut ws.r_buf);
-            let mut dx_tmp = std::mem::take(&mut ws.dx_buf);
-            if r_tmp.len() < n {
-                r_tmp.resize(n, 0.0);
-            }
-            if dx_tmp.len() < n {
-                dx_tmp.resize(n, 0.0);
-            }
-            for i in 0..n {
-                r_tmp[i] = b[i] - ws.ax_buf[i];
-            }
-
-            let solve_res = if transpose {
-                factors.solve_transpose_once_par_ws(&r_tmp[..n], &mut dx_tmp[..n], true, pool, ws)
-            } else {
-                factors.solve_once_par_ws(&r_tmp[..n], &mut dx_tmp[..n], true, pool, ws)
-            };
-
-            if solve_res.is_err() {
-                ws.r_buf = r_tmp;
-                ws.dx_buf = dx_tmp;
+            if classical_trial(a, factors, b, x, transpose, Correction::Classical, pool, ws)
+                .is_err()
+            {
                 break;
             }
-
-            // Form `x_trial = x + dx` inside `r_tmp` (zero extra allocation).
-            for i in 0..n {
-                r_tmp[i] = x[i] + dx_tmp[i];
-            }
-
             let trial_berr = compute_backward_error_with_norms(
                 a,
-                &r_tmp[..n],
+                &ws.r_buf[..n],
                 b,
                 &mut ws.ax_buf[..n],
                 a_inf,
@@ -3983,10 +4210,8 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
             classical_steps += 1;
 
             if trial_berr < best_berr {
-                x.copy_from_slice(&r_tmp[..n]);
+                x.copy_from_slice(&ws.r_buf[..n]);
                 best_berr = trial_berr;
-                ws.r_buf = r_tmp;
-                ws.dx_buf = dx_tmp;
 
                 if best_berr <= opts.ir_tol {
                     break;
@@ -3999,9 +4224,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
                     break;
                 }
             } else {
-                // Reject step that worsened or failed to improve residual.
-                ws.r_buf = r_tmp;
-                ws.dx_buf = dx_tmp;
+                // Reject steps that do not improve the residual.
                 break;
             }
         }
@@ -4022,7 +4245,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
         || best_berr <= opts.gmres_trigger_tol
         || opts.max_gmres_outer_steps == 0
     {
-        return Ok((classical_steps, best_berr, report));
+        return Ok((report, a_inf, b_inf));
     }
 
     // ------------------------------------------------------------------------
@@ -4303,7 +4526,7 @@ fn solve_with_gmres_ir_core<F: LinearFactor + ?Sized>(
     report.final_berr = final_berr_f64;
     report.final_berr_dd = best_berr_work;
 
-    Ok((classical_steps + outer_steps, final_berr_f64, report))
+    Ok((report, a_inf, b_inf))
 }
 
 // ============================================================================
@@ -4321,7 +4544,18 @@ pub fn solve_with_gmres_ir_ws<F: LinearFactor + ?Sized>(
     transpose: bool,
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
-    solve_with_gmres_ir_core(a, factors, b, x, opts, transpose, false, None, None, ws)
+    solve_with_gmres_ir_core(
+        a,
+        factors,
+        b,
+        x,
+        opts,
+        transpose,
+        InitialSolve::WithReport,
+        None,
+        None,
+        ws,
+    )
 }
 
 /// Parallel-aware [`solve_with_gmres_ir_ws`] accepting an optional [`DagPool`] and cached
@@ -4346,7 +4580,7 @@ pub fn solve_with_gmres_ir_par_ws<F: LinearFactor + ?Sized>(
         x,
         opts,
         transpose,
-        false,
+        InitialSolve::WithReport,
         pool,
         cached_a_inf,
         ws,
@@ -4409,8 +4643,18 @@ pub(crate) fn solve_with_ir_par_ws_report<F: LinearFactor + ?Sized>(
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
     let gmres_opts = GmresIrOptions::from_lu_options(opts);
-    let (steps, berr, report) =
-        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, false, true, pool, cached_a_inf, ws)?;
+    let (steps, berr, report) = solve_with_gmres_ir_core(
+        a,
+        factors,
+        b,
+        x,
+        &gmres_opts,
+        false,
+        InitialSolve::Direct,
+        pool,
+        cached_a_inf,
+        ws,
+    )?;
     check_ir_converged(berr, opts)?;
     Ok((steps, berr, report))
 }
@@ -4444,8 +4688,18 @@ pub(crate) fn solve_transpose_with_ir_par_ws_report<F: LinearFactor + ?Sized>(
     ws: &mut SolveWorkspace,
 ) -> Result<(usize, f64, GmresIrReport), LuError> {
     let gmres_opts = GmresIrOptions::from_lu_options(opts);
-    let (steps, berr, report) =
-        solve_with_gmres_ir_core(a, factors, b, x, &gmres_opts, true, true, pool, cached_a_one, ws)?;
+    let (steps, berr, report) = solve_with_gmres_ir_core(
+        a,
+        factors,
+        b,
+        x,
+        &gmres_opts,
+        true,
+        InitialSolve::Direct,
+        pool,
+        cached_a_one,
+        ws,
+    )?;
     check_ir_converged(berr, opts)?;
     Ok((steps, berr, report))
 }
@@ -4502,7 +4756,7 @@ pub fn solve_transpose_with_ir<F: LinearFactor + ?Sized>(
 }
 
 /// Solve `A X = B` for `nrhs` column-major right-hand sides using BLAS-3 multi-RHS solve
-/// followed by per-column iterative refinement / GMRES-IR for any column exceeding `opts.ir_tol`.
+/// followed by independent normwise and row checks for each column.
 ///
 /// Returns `(max_ir_iters, worst_berr)` across all `nrhs` columns.
 pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
@@ -4513,6 +4767,20 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
     nrhs: usize,
     opts: &LuOptions,
     ws: &mut SolveWorkspace,
+) -> Result<(usize, f64), LuError> {
+    solve_batch_with_ir(a, factors, b, x, nrhs, opts, ws, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_batch_with_ir<F: LinearFactor + ?Sized>(
+    a: &CscMatrix,
+    factors: &F,
+    b: &[f64],
+    x: &mut [f64],
+    nrhs: usize,
+    opts: &LuOptions,
+    ws: &mut SolveWorkspace,
+    mixed: bool,
 ) -> Result<(usize, f64), LuError> {
     let n = a.n_cols;
     let total = n.saturating_mul(nrhs);
@@ -4530,7 +4798,7 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
         return Ok((0, 0.0));
     }
     check_rhs_finite(b)?;
-    if nrhs == 1 {
+    if nrhs == 1 && !mixed {
         return solve_with_ir_ws(a, factors, b, x, opts, ws);
     }
 
@@ -4547,19 +4815,10 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
     let mut max_steps = 0usize;
     let mut worst_berr = 0.0_f64;
 
-    // 2. Check each column; only run IR / GMRES-IR on columns exceeding `opts.ir_tol`.
+    // 2. Check each column and use its existing solution for any corrections.
     for c in 0..nrhs {
         let b_col = &b[c * n..(c + 1) * n];
         let x_col = &mut x[c * n..(c + 1) * n];
-        let berr0 = compute_backward_error(a, x_col, b_col, &mut ws.ax_buf[..n], a_inf, false);
-        if berr0 <= opts.ir_tol {
-            if berr0 > worst_berr {
-                worst_berr = berr0;
-            }
-            continue;
-        }
-
-        // Run classical IR + GMRES-IR starting from the already-computed BLAS-3 solution.
         let (steps, berr, _) = solve_with_gmres_ir_core(
             a,
             factors,
@@ -4567,7 +4826,7 @@ pub fn solve_multi_rhs_with_ir_ws<F: LinearFactor + ?Sized>(
             x_col,
             &gmres_opts,
             false,
-            false,
+            InitialSolve::FromBatch { mixed },
             None,
             Some(a_inf),
             ws,

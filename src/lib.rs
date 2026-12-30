@@ -10,6 +10,7 @@ pub mod numeric;
 pub mod ordering;
 pub mod parallel;
 pub mod preproc;
+mod refinement;
 pub mod symbolic;
 pub mod types;
 
@@ -835,7 +836,7 @@ impl LuSolver {
                 opts.use_gmres_ir = true;
                 opts.ir_tol = opts.ir_tol.min(crate::numeric::fp32::FP32_IR_TARGET_TOL);
                 opts.ir_max_iters = opts.ir_max_iters.max(4);
-                match solve_multi_rhs_with_ir_ws(
+                match crate::numeric::solve::solve_batch_with_ir(
                     mat,
                     factors.linear(),
                     rhs,
@@ -843,6 +844,7 @@ impl LuSolver {
                     nrhs,
                     &opts,
                     &mut self.solve_ws,
+                    true,
                 ) {
                     Ok((i, be)) if fp32_ir_converged(be, self.options.ir_tol) => break (i, be),
                     Ok(_) => {}

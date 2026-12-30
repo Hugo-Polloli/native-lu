@@ -43,6 +43,27 @@ One RHS uses triangular solves and matrix-vector updates. Blocks of four or eigh
 
 The default is double precision. `PrecisionMode::Fp32Ir` requests a single-precision preconditioner and double-precision refinement. Real BTF can use a mixed dominant diagonal block while retaining double precision elsewhere. Complex multifrontal panels and their dense updates run in complex single precision for this mode, then widen for assembly and solves. Other complex plans use double precision. Refinement evaluates the original full system. The solver retries in double precision when a guarded factor or solve fails, including numerical rank and dynamic-range checks. Large inexpensive real factors have a short GMRES cycle to bound the cost before retrying. The FP32 acceptance target is no looser than `1e-12`. A double retry uses the caller's tolerance.
 
+### Refining small equations
+
+A normwise check can miss an entire equation. For example, take rows `(2,0,1)`, `(0,2,1)` and `(1,1,0)` with right-hand side `(1,1,1e-20)`. The vector `(0,0,1)` has normwise backward error `2.5e-21`, but its last equation has relative error one. The first two solution components should each be close to `5e-21`.
+
+With refinement enabled, the solver also checks the following componentwise measure after meeting the normwise target. Here `M` is the original operator for the requested normal, transpose or adjoint solve. Absolute values for complex numbers denote moduli.
+
+```text
+r     = b - M x
+s_i   = |b_i| + sum_j |M_ij| |x_j|
+omega = max_i |r_i| / s_i
+tau   = max(ir_tol, 1e-10) for real products, ir_tol for compensated complex products
+```
+
+This follows the componentwise approach of [Arioli, Demmel and Duff](https://epubs.siam.org/doi/10.1137/0610013). The denominator is similar to the one in [LAPACK DGERFS](https://netlib.org/lapack/explore-html/df/d32/dgerfs_8f_source.html). The safeguards differ. A zero residual passes even for an empty row. A nonzero residual with a zero denominator fails. An overflowing sum is recomputed in units of the largest finite double. A subnormal right-hand side can remain significant. The `1e-10` floor applies only to the extra real row check. It limits work due to rounding in the ordinary sparse product. The complex path already accumulates the products with compensation.
+
+The test `|r_i| <= tau |b_i|` for all rows suffices to skip a sparse pass. The complex screen uses an upper bound on the residual modulus and a lower bound on the right-hand side modulus. For transposed products a partial column sum can already certify a row. A correction must keep the normwise error within the requested tolerance and reduce the row error. For a tie within 32 binary64 machine epsilons in relative terms, the solver can also retain a step that more than halves the largest absolute residual among equations still failing the row test. This happens when both the residual and its denominator shrink while their ratio still rounds to one. Each right-hand side has its own check and uses only its remaining classical refinement steps.
+
+For both real and complex systems the solver first suppresses residuals at or below one hundredth of the row target in the correction right-hand side. On stagnation it can try the full residual if the restriction changed any entries and the caller's budget permits. This helps when the largest absolute residual comes from cancellation in an already accurate equation. Both the full and restricted corrections use compensated residuals, and acceptance always retests every original equation. If the single-precision factors cannot satisfy the row check, the high-level solve retries in double precision. A double solve can keep the best normwise solution when a correction stalls. The row test improves that solution where possible. It does not certify forward accuracy or numerical rank.
+
+### Pivot and update safeguards
+
 Dense real BTF blocks of order at least three use powers of two for strict local row scaling. Within the normal range this preserves exact binary ratios. Multipliers use division directly. Multiplying by a rounded reciprocal can perturb an exact ratio such as one half and create a spurious residual larger than an independent trace entry. The largest pivot candidate still has to pass the entrywise cancellation test. The scale used to judge cancellation follows the numerator, the pivot and both factors of a trailing update. This matters when an earlier pivot or multiplier has already lost significant digits. Tests cover a genuine trace pivot and dependent rows that otherwise gain apparently large pivots.
 
 The design follows the distinction between factor, solve and residual arithmetic in [Carson and Higham](https://epubs.siam.org/doi/abs/10.1137/17M1140819) and the [five-precision GMRES refinement analysis](https://www-pequan.lip6.fr/~tmary/doc/GMRESIR5.pdf). The implementation provides the modes above. It does not expose five independently configurable precisions.

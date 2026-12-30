@@ -38,8 +38,8 @@ use crate::matrix::CscMatrix;
 use crate::numeric::klu_block::LargeBlockFactor;
 use crate::numeric::multifrontal::{FrontMeta, SolveSchedule, build_solve_schedule};
 use crate::numeric::solve::{
-    GmresIrOptions, GmresIrReport, LinearFactor, SolveWorkspace, check_rhs_finite,
-    solve_with_gmres_ir_par_ws,
+    GmresIrOptions, GmresIrReport, InitialSolve, LinearFactor, SolveWorkspace, check_rhs_finite,
+    solve_with_gmres_ir_core,
 };
 use crate::numeric::workspace::UnsymPermMap;
 use crate::parallel::{DagPool, current_worker_id};
@@ -3454,13 +3454,14 @@ pub(crate) fn solve_mixed_ir(
         min_full_cycle_improvement: 10.0,
     };
 
-    let (iters, berr, report) = solve_with_gmres_ir_par_ws(
+    let (iters, berr, report) = solve_with_gmres_ir_core(
         a,
         factors,
         b,
         x,
         &gmres_opts,
         transpose,
+        InitialSolve::Mixed,
         pool,
         cached_norm,
         ws,

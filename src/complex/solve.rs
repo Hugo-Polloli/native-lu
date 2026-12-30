@@ -275,19 +275,119 @@ struct Refinement<'a> {
     norm: &'a mut Option<f64>,
 }
 
+#[derive(Clone, Default)]
+struct Assessment {
+    // Always the full residual when GMRES may run. Once the normwise
+    // tolerance is met, choose the next classical correction RHS instead.
+    residual: Vec<Z>,
+    alternative: Option<Vec<Z>>,
+    eta: f64,
+    row: crate::refinement::RowError,
+    attempts: usize,
+}
+
+fn magnitude(z: Z) -> f64 {
+    let squared = z.re * z.re + z.im * z.im;
+    if squared.is_normal() {
+        squared.sqrt()
+    } else {
+        z.norm()
+    }
+}
+
+impl Assessment {
+    fn new(
+        a: &Matrix,
+        x: &[Z],
+        b: &[Z],
+        t: bool,
+        result: (Vec<Z>, f64),
+        opts: &crate::LuOptions,
+    ) -> Self {
+        let (mut residual, eta) = result;
+        // Compensated products resolve row errors at the requested tolerance.
+        let tol = opts.ir_tol;
+        let mut alternative = None;
+        // abs1(r) >= |r| and max(|Re b|,|Im b|) <= |b|. Most columns
+        // need no additional pass over the matrix or scratch allocation.
+        let row = if opts.ir_max_iters != 0
+            && eta <= opts.ir_tol
+            && residual
+                .iter()
+                .zip(b)
+                .any(|(&r, &bi)| r.abs1() > tol * bi.re.abs().max(bi.im.abs()))
+        {
+            let cutoff = crate::refinement::correction_cutoff(tol);
+            let mut scales = vec![0.; x.len()];
+            let row = crate::refinement::row_error(
+                &a.col_ptr,
+                &a.row_idx,
+                &a.values,
+                x,
+                b,
+                t,
+                tol,
+                |i| magnitude(residual[i]),
+                magnitude,
+                &mut scales,
+            );
+            if row.relative > tol && row.relative.is_finite() {
+                // Compensation can expose noise from a large, already
+                // accurate equation. Propagating it through the factors may
+                // completely erase a tiny equation. Keep the opposite RHS
+                // for one retry, charged to the same per-column budget.
+                for (i, den) in scales.into_iter().enumerate() {
+                    let abs = magnitude(residual[i]);
+                    if abs > 0. && abs <= cutoff * den.min(f64::MAX) {
+                        if alternative.is_none() {
+                            alternative = Some(residual.clone());
+                        }
+                        residual[i] = Z::ZERO;
+                    }
+                }
+            }
+            row
+        } else {
+            crate::refinement::RowError::default()
+        };
+        Self {
+            residual,
+            alternative,
+            eta,
+            row,
+            attempts: 0,
+        }
+    }
+
+    fn retry_other_rhs(&mut self) -> bool {
+        if let Some(rhs) = self.alternative.take() {
+            self.residual = rhs;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn improves(&self, prior: &Self, tol: f64) -> bool {
+        if prior.eta > tol {
+            self.eta < prior.eta
+        } else {
+            self.eta <= tol && self.row.improves(prior.row)
+        }
+    }
+
+    fn needs_correction(&self, tol: f64) -> bool {
+        self.eta > tol || self.row.relative > tol
+    }
+}
+
 impl Refinement<'_> {
-    fn evaluate(&mut self, x: &[Z], indices: &[usize]) -> Vec<(Vec<Z>, f64)> {
+    fn evaluate(&mut self, x: &[Z], indices: &[usize], opts: &crate::LuOptions) -> Vec<Assessment> {
         let n = self.a.n();
         if let [j] = indices {
             let b = &self.b[j * n..][..n];
-            return vec![parallel_residual(
-                self.a,
-                x,
-                b,
-                self.by_column,
-                self.norm,
-                self.pool,
-            )];
+            let result = parallel_residual(self.a, x, b, self.by_column, self.norm, self.pool);
+            return vec![Assessment::new(self.a, x, b, self.by_column, result, opts)];
         }
         let norm = *self.norm.get_or_insert_with(|| {
             if self.by_column {
@@ -296,12 +396,14 @@ impl Refinement<'_> {
                 self.a.inf_norm()
             }
         });
-        let mut results = vec![(Vec::new(), 0.); indices.len()];
+        let mut results = vec![Assessment::default(); indices.len()];
         for_chunks_mut(self.pool, &mut results, 1, |off, part| {
             for (p, r) in part.iter_mut().enumerate() {
                 let i = off + p;
                 let b = &self.b[indices[i] * n..][..n];
-                *r = residual(self.a, &x[i * n..][..n], b, self.by_column, norm);
+                let xi = &x[i * n..][..n];
+                let result = residual(self.a, xi, b, self.by_column, norm);
+                *r = Assessment::new(self.a, xi, b, self.by_column, result, opts);
             }
         });
         results
@@ -312,11 +414,11 @@ impl Refinement<'_> {
         x: &mut [Z],
         opts: &crate::LuOptions,
         steps: &mut usize,
-    ) -> Vec<(Vec<Z>, f64)> {
+    ) -> Vec<Assessment> {
         let n = self.a.n();
         let mut active: Vec<_> = (0..x.len() / n).collect();
-        let mut best = self.evaluate(x, &active);
-        active.retain(|&j| best[j].1 > opts.ir_tol);
+        let mut best = self.evaluate(x, &active, opts);
+        active.retain(|&j| best[j].needs_correction(opts.ir_tol));
         let mut right = Vec::new();
         let mut trial = Vec::new();
         for step in 1..=opts.ir_max_iters {
@@ -327,12 +429,12 @@ impl Refinement<'_> {
             trial.resize(n * active.len(), Z::ZERO);
             if let [j] = active.as_slice() {
                 self.factors
-                    .initial_solve(&best[*j].0, 1, self.t, &mut trial, self.pool);
+                    .initial_solve(&best[*j].residual, 1, self.t, &mut trial, self.pool);
             } else {
                 right.clear();
                 right.reserve(n * active.len());
                 for &j in &active {
-                    right.extend_from_slice(&best[j].0);
+                    right.extend_from_slice(&best[j].residual);
                 }
                 self.factors
                     .initial_solve(&right, active.len(), self.t, &mut trial, self.pool);
@@ -342,19 +444,27 @@ impl Refinement<'_> {
                     *value += old;
                 }
             }
-            let errors = self.evaluate(&trial, &active);
+            let errors = self.evaluate(&trial, &active, opts);
             let mut next = 0;
-            for (i, (r, eta)) in errors.into_iter().enumerate() {
+            for (i, mut candidate) in errors.into_iter().enumerate() {
                 let j = active[i];
-                let prior = best[j].1;
-                if eta < prior {
+                let prior = &mut best[j];
+                prior.attempts = step;
+                if candidate.improves(prior, opts.ir_tol) {
+                    candidate.attempts = step;
                     x[j * n..][..n].copy_from_slice(&trial[i * n..][..n]);
-                    best[j] = (r, eta);
-                    // A stalled column goes to GMRES independently.
-                    if eta > opts.ir_tol && eta <= prior * 0.5 {
+                    // A normwise stall goes to GMRES. Once the normwise
+                    // target is met, rank subsequent corrections by row error.
+                    if candidate.needs_correction(opts.ir_tol)
+                        && (candidate.eta <= opts.ir_tol || candidate.eta <= prior.eta * 0.5)
+                    {
                         active[next] = j;
                         next += 1;
                     }
+                    best[j] = candidate;
+                } else if prior.retry_other_rhs() {
+                    active[next] = j;
+                    next += 1;
                 }
             }
             active.truncate(next);
@@ -541,29 +651,64 @@ impl ComplexLuSolver {
                 norm,
             };
             let best = refinement.classical(dst, opts, &mut self.stats.ir_iters);
-            for ((b, x), (mut r, mut eta)) in b.chunks(n).zip(dst.chunks_mut(n)).zip(best) {
-                if opts.ir_max_iters > 0 && opts.use_gmres_ir {
-                    for _ in 0..8 {
-                        if eta <= opts.ir_tol {
-                            break;
-                        }
-                        let Some(mut next) =
-                            cycle(a, f, &r, t, pool, &mut self.stats.gmres_inner_iters)
-                        else {
-                            break;
+            for ((b, x), mut best) in b.chunks(n).zip(dst.chunks_mut(n)).zip(best) {
+                if opts.ir_max_iters > 0 && opts.use_gmres_ir && best.eta > opts.ir_tol {
+                    let mut cycles = 0;
+                    let mut steps = best.attempts;
+                    while best.needs_correction(opts.ir_tol) {
+                        let mut next = if best.eta > opts.ir_tol {
+                            if cycles == 8 {
+                                break;
+                            }
+                            cycles += 1;
+                            let Some(dx) = cycle(
+                                a,
+                                f,
+                                &best.residual,
+                                t,
+                                pool,
+                                &mut self.stats.gmres_inner_iters,
+                            ) else {
+                                break;
+                            };
+                            dx
+                        } else {
+                            // A Krylov correction reached the normwise target.
+                            // Use only this column's remaining classical steps
+                            // if a smaller equation is still unsatisfied.
+                            if steps >= opts.ir_max_iters {
+                                break;
+                            }
+                            steps += 1;
+                            self.stats.ir_iters = self.stats.ir_iters.max(steps);
+                            let mut dx = vec![Z::ZERO; n];
+                            f.initial_solve(&best.residual, 1, t, &mut dx, pool);
+                            dx
                         };
                         for i in 0..n {
                             next[i] += x[i]
                         }
-                        let (res, e) = parallel_residual(a, &next, b, by_column, norm, pool);
-                        if !(e < eta) {
+                        let result = parallel_residual(a, &next, b, by_column, norm, pool);
+                        let candidate = Assessment::new(a, &next, b, by_column, result, opts);
+                        if !candidate.improves(&best, opts.ir_tol) {
+                            if best.retry_other_rhs() {
+                                continue;
+                            }
                             break;
                         }
                         x.copy_from_slice(&next);
-                        r = res;
-                        eta = e;
+                        best = candidate;
                     }
                 }
+                if self.stats.precision_used == crate::ActualPrecision::Fp32
+                    && best.row.relative > opts.ir_tol
+                {
+                    return Err(LuError::NumericalBreakdown(format!(
+                        "complex FP32-IR stopped at row error {:e}",
+                        best.row.relative
+                    )));
+                }
+                let eta = best.eta;
                 if !eta.is_finite() || x.iter().any(|z| !z.is_finite()) {
                     self.stats.backward_err = f64::INFINITY;
                     return Err(breakdown());
