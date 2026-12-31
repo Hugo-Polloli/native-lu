@@ -200,7 +200,7 @@ def verify_handle_ownership(native_lu) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify an installed native-lu wheel.")
-    ap.add_argument("--expected-version", default="1.3.0-alpha.2")
+    ap.add_argument("--expected-version", default="1.3.0")
     ap.add_argument("--expected-simd", default="", help="Optional required simd_level() value (e.g. neon)")
     ap.add_argument("--repo-root", default="", help="Optional repo root that must NOT be loaded")
     args = ap.parse_args()
