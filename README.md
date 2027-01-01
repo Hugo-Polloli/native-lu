@@ -179,6 +179,6 @@ Run the standalone Matrix Market benchmark and verification CLI (`native-lu-benc
 
 ## License and Provenance
 
-Native LU is source-available under [PolyForm Noncommercial 1.0.0](LICENSE). Contact Hugo Polloli for commercial evaluation or production licensing.
+Native LU is source-available under [PolyForm Noncommercial 1.0.0](LICENSE).
 
 Independent clean-room Rust implementation based on [published literature](THIRD_PARTY_NOTICES.md), not affiliated with, endorsed by, or derived from Intel oneMKL PARDISO, SuiteSparse, SuperLU, MUMPS, NVIDIA cuDSS, or `faer`. The solver, tests, scripts, and documentation were written with AI coding agents.
